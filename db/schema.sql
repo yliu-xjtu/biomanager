@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS patent_files_link (
 -- 软著表
 CREATE TABLE IF NOT EXISTS softwares (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    software_name TEXT,
     title TEXT NOT NULL,
     registration_number TEXT,
     version TEXT,
@@ -171,8 +172,10 @@ CREATE TABLE IF NOT EXISTS software_tags (
 );
 
 -- 索引
+CREATE INDEX IF NOT EXISTS idx_pdf_files_sha256 ON pdf_files(sha256);
 CREATE INDEX IF NOT EXISTS idx_pdf_files_path ON pdf_files(path);
 CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi);
+CREATE INDEX IF NOT EXISTS idx_papers_doi_nocase ON papers(doi COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_papers_title ON papers(title);
 CREATE INDEX IF NOT EXISTS idx_papers_publication_type ON papers(publication_type);
 CREATE INDEX IF NOT EXISTS idx_patents_number ON patents(patent_number);
