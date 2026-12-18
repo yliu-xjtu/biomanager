@@ -1,13 +1,17 @@
 import logging
+import re
 from typing import List, Dict
 from xml.etree import ElementTree as ET
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+def _bibtex_key(paper: Dict) -> str:
+    return (paper.get('bibtex_key') or '').strip() or 'unknown0000'
+
 def generate_bibtex_entry(paper: Dict) -> str:
-    key = paper.get('bibtex_key') or 'unknown0000'
-    entry_type = paper.get('entry_type', 'article')
+    key = _bibtex_key(paper)
+    entry_type = paper.get('entry_type') or 'article'
     
     fields = []
     if paper.get('title'):
@@ -19,7 +23,8 @@ def generate_bibtex_entry(paper: Dict) -> str:
     if paper.get('year'):
         fields.append(f"  year = {{{paper['year']}}}")
     if paper.get('venue'):
-        fields.append(f"  journal = {{{paper['venue']}}}")
+        field = 'booktitle' if entry_type.lower() == 'inproceedings' else 'journal'
+        fields.append(f"  {field} = {{{paper['venue']}}}")
     if paper.get('doi'):
         fields.append(f"  doi = {{{paper['doi']}}}")
     if paper.get('url'):
@@ -29,15 +34,27 @@ def generate_bibtex_entry(paper: Dict) -> str:
     if paper.get('issue'):
         fields.append(f"  number = {{{paper['issue']}}}")
     if paper.get('pages'):
-        pages = paper['pages']
-        if '--' in pages:
-            pages = pages.replace('--', '--')
+        pages = re.sub(r'(?<=\d)\s*(?:--?|[–—])\s*(?=\d)', '--', str(paper['pages']))
         fields.append(f"  pages = {{{pages}}}")
     
     return f"@{entry_type}{{{key},\n" + ",\n".join(fields) + "\n}"
 
 def export_bibtex(papers: List[Dict]) -> str:
-    entries = [generate_bibtex_entry(p) for p in papers]
+    # 对重名键仅在导出时加后缀，保留其他论文已有的键。
+    papers = list(papers)
+    reserved = {_bibtex_key(p).casefold() for p in papers}
+    counts = {}
+    entries = []
+    for paper in papers:
+        key = _bibtex_key(paper)
+        base = key.casefold()
+        number = counts.get(base, 0) + 1
+        if number > 1:
+            while f'{base}_{number}' in reserved:
+                number += 1
+            paper = dict(paper, bibtex_key=f'{key}_{number}')
+        counts[base] = number
+        entries.append(generate_bibtex_entry(paper))
     return '\n\n'.join(entries)
 
 def parse_citation_style(csl_path: str) -> ET.Element:
@@ -57,8 +74,7 @@ def parse_author_name(author: str) -> tuple:
     支持多种格式：
     - "LIU Y." -> ("LIU", "Y")
     - "LIU, Y." -> ("LIU", "Y")
-    - "Liu Yang" -> ("LIU", "Yang")
-    - "Yang Liu" -> ("LIU", "Yang")
+    - "Yang Liu" -> ("LIU", "Y")
     - 中文名直接返回原名
     """
     author = author.strip()
@@ -71,12 +87,13 @@ def parse_author_name(author: str) -> tuple:
     
     parts = author.replace(',', ' ').split()
     if len(parts) >= 2:
-        part0 = parts[0].upper()
+        part0 = parts[0]
         part1 = parts[1]
         part0_is_upper = part0.isupper() and part0.isalpha()
         part1_is_upper = part1[0].isupper() if part1 else False
         
-        if ',' in author or (part0_is_upper and len(part0) > 1 and part1_is_upper):
+        initial_last = len(parts) == 2 and re.fullmatch(r'[A-Z]\.?', part1)
+        if ',' in author or initial_last or (part0_is_upper and len(part0) > 1 and part1_is_upper):
             if ',' in author:
                 idx = author.find(',')
                 surname = author[:idx].strip().upper()
@@ -114,7 +131,7 @@ def render_gbt7714(paper: Dict, style_root: ET.Element) -> str:
     
     authors = paper.get('authors', '')
     if authors:
-        author_list = [a.strip() for a in authors.split(';')]
+        author_list = [a.strip() for a in re.split('[;；]', authors) if a.strip()]
         formatted_authors = [format_author_gbt7714(a) for a in author_list]
         parts.append(' '.join(formatted_authors))
     
