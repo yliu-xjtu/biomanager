@@ -5,7 +5,7 @@ import re
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt
 
-COLUMNS = ['序号', '标题', '作者', '年份', '刊物', '文件名', '识别状态', '识别分数']
+COLUMNS = ['序号', '标题', '作者', '年份', '刊物', '文件名', '附件解析', '匹配分']
 COL_WIDTHS = [68, 280, 160, 50, 120, 160, 80, 70]
 _STATUS = {
     'pending': '等待解析',
@@ -37,8 +37,10 @@ def _number(value):
     return number if math.isfinite(number) else None
 
 
-def format_confidence(value) -> str:
+def format_confidence(value, source=None) -> str:
     score = _number(value)
+    if source in ("pdf", "review", "none") and score == 0:
+        return "—"
     return f'{score:.1f}' if score is not None else ''
 
 
@@ -69,7 +71,7 @@ class RecordTableModel(QAbstractTableModel):
         if field == 'parse_status':
             return str(_STATUS.get(value, value or ''))
         if field == 'confidence':
-            return format_confidence(value)
+            return format_confidence(value, item.get("source"))
         return str(value) if value is not None else ''
 
     def data(self, index, role=_DISPLAY):
@@ -84,6 +86,8 @@ class RecordTableModel(QAbstractTableModel):
             return str(row + 1) if column == 0 else self._display(item, self.fields[column])
         if self.score_column is None or column == self.score_column:
             score = _number(item.get('confidence'))
+            if self.score_column is not None and format_confidence(score, item.get('source')) == "—":
+                return None
             if score is not None and score < 80:
                 return Qt.lightGray if score < 50 else Qt.yellow
         return None
@@ -162,6 +166,8 @@ class PaperTableModel(RecordTableModel):
     score_column = 7
 
     def data(self, index, role=_DISPLAY):
+        if role == Qt.ToolTipRole and index.column() == self.score_column:
+            return "在线题录匹配分，不代表 OCR 准确率。破折号表示没有可用的匹配分。"
         if (role in (_DISPLAY, Qt.ToolTipRole) and index.column() == 5
                 and 0 <= index.row() < len(self._data)):
             paper = self._data[index.row()]

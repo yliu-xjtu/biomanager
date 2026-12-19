@@ -25,18 +25,21 @@ _TITLES = {
     "find": "查找 DOI", "doi": "按 DOI 补全", "impact": "核对影响因子",
     "format": "规范作者和出版物", "bibkey": "核对 BibTeX 键",
     "pdf": "从 PDF 重新提取题录",
+    "online": "联网核对论文题录",
+    "model": "用大模型核对论文题录",
 }
 
 
 class _Lookup(QThread):
     progress = Signal(int)
 
-    def __init__(self, papers, mode, parent, dirty):
+    def __init__(self, papers, mode, parent, dirty, model_settings=None):
         super().__init__(parent)
         self.dirty = dirty
         self.papers = papers
         self.db, self.batch = parent.db, parent.batch
         self.mode = mode
+        self.model_settings = model_settings
         self.results = []
 
     def run(self):
@@ -48,15 +51,23 @@ class _Lookup(QThread):
                     result = Suggestion(paper, {}, "本篇有未保存的编辑，已跳过。请先保存，再进行批量核对。")
                 elif self.mode == "pdf":
                     result = suggest_pdf(self.db, self.batch, paper)
+                elif self.mode == "online":
+                    from core.online_review import suggest_online
+                    result = suggest_online(self.db, paper)
+                elif self.mode == "model":
+                    if not self.model_settings:
+                        raise ValueError("未确认模型服务。")
+                    result = suggest_pdf(self.db, self.batch, paper, model_settings=self.model_settings)
                 else:
                     result = suggest(paper, self.mode)
             except Exception as exc:
                 message = "未能提取题录。" if self.mode == "pdf" else "查询失败，请稍后重试。"
-                result = Suggestion(paper, {}, f"{message}\n{exc}")
+                result = Suggestion(paper, {}, message if self.mode in ("online", "model") else f"{message}\n{exc}")
             self.results.append(result)
             self.progress.emit(len(self.results))
-        if self.mode == "pdf":
-            exclude_duplicate_dois(self.results)
+        self.model_settings = None
+        if self.mode in ("pdf", "online"):
+            exclude_duplicate_dois(self.results, online=self.mode == "online")
 
 
 def _label(text=""):
@@ -77,7 +88,7 @@ def _button(text, action):
 class MetadataDialog(QDialog):
     """单篇只返回表单改动。批量模式需要数据库快照，确认后直接写入。"""
 
-    def __init__(self, mode, parent=None, *, form=None, db=None, batch=None, dirty=None):
+    def __init__(self, mode, parent=None, *, form=None, db=None, batch=None, dirty=None, model_settings=None):
         super().__init__(parent)
         self.mode, self.db, self.batch = mode, db, batch
         self.updates = {}
@@ -96,6 +107,10 @@ class MetadataDialog(QDialog):
         hint = "默认只勾选空缺字段。已有值需逐项勾选才会替换。"
         if mode == "pdf":
             hint = "仅在本机读取已关联的 PDF。默认只勾选可补充的空缺字段。"
+        elif mode == "online":
+            hint = "Crossref / OpenAlex · 优先按 DOI 核对。近似匹配、来源有差异或替换已有值时，需手动勾选。"
+        elif mode == "model":
+            hint = "请与原文核对模型建议，逐项勾选。模型不能修改 DOI 或链接。"
         hint += " 写入前自动备份数据库。" if batch else " 应用后仍需在详情中保存。"
         layout.addWidget(_label(hint))
 
@@ -151,7 +166,7 @@ class MetadataDialog(QDialog):
         self.summary = _label("正在准备建议，取消不会修改数据。")
         layout.addWidget(self.summary)
         footer = QHBoxLayout()
-        self.reset = _button("仅勾选空缺", self._defaults)
+        self.reset = _button("清空选择" if mode == "model" else "仅勾选空缺", self._defaults)
         self.reset.setEnabled(False)
         footer.addWidget(self.reset)
         self.select_format = _button("勾选全部格式修正", self._all_format)
@@ -164,7 +179,7 @@ class MetadataDialog(QDialog):
         self.apply_button.setEnabled(False)
         footer.addWidget(self.apply_button)
         layout.addLayout(footer)
-        self.worker = _Lookup(papers, mode, self, dirty)
+        self.worker = _Lookup(papers, mode, self, dirty, model_settings)
         self.worker.progress.connect(self.progress.setValue)
         self.worker.finished.connect(self._finished)
         self.worker.start()
@@ -290,10 +305,10 @@ class MetadataDialog(QDialog):
             if answer != QMessageBox.Yes:
                 return
             try:
-                if self.mode == "pdf":
+                if self.mode in ("pdf", "model", "online"):
                     from ui.paper_files_dialog import _Busy
                     self.backup = _Busy(self).run(
-                        "正在核对 PDF、备份文献库并保存题录…",
+                        "正在复核记录、备份文献库并保存题录…",
                         lambda: apply_batch(self.db, self.batch, self.mode, self.updates, reviewed=self.results))
                 else:
                     self.backup = apply_batch(self.db, self.batch, self.mode, self.updates)
