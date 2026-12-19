@@ -1,4 +1,3 @@
-import json
 import time
 import logging
 import requests
@@ -6,6 +5,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
 import re
 import config
+from core.doi import normalize_doi
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -58,52 +58,52 @@ def format_author_from_parts(family: str, given: str) -> str:
         return given
     return ''
 
+def _crossref_year(item: Dict, field: str) -> Optional[int]:
+    dates = (item.get(field) or {}).get('date-parts')
+    if dates and dates[0]:
+        year = str(dates[0][0])
+        if year.isdigit() and int(year):
+            return int(year)
+    return None
+
+
+def _crossref_paper(item: Dict) -> Dict:
+    authors = []
+    for author in item.get('author') or []:
+        if author:
+            name = format_author_from_parts(author.get('family'), author.get('given')) or author.get('name')
+            if name:
+                authors.append(name)
+    online = _crossref_year(item, 'published-online')
+    return {
+        'doi': normalize_doi(item.get('DOI')),
+        'title': (item.get('title') or [''])[0] or '',
+        'authors': '; '.join(authors),
+        'year': (_crossref_year(item, 'published-print') or online
+                 or _crossref_year(item, 'published') or _crossref_year(item, 'issued')),
+        'year_online': online,
+        'venue': (item.get('container-title') or [''])[0] or '',
+        'url': item.get('URL') or '',
+        'type': item.get('type', 'article'),
+        'volume': str(item.get('volume') or '') or None,
+        'issue': str(item.get('issue') or '') or None,
+        'pages': str(item.get('page') or '') or None,
+        'score': item.get('score', 0),
+    }
+
+
 def query_crossref_by_doi(doi: str) -> Optional[Dict]:
     """通过DOI直接查询Crossref获取完整元数据"""
+    doi = normalize_doi(doi)
     if not doi:
         return None
-    url = f"{config.CROSSREF_API_URL}/{quote(doi)}"
-    result = make_request(url)
-    if result and 'message' in result:
-        item = result['message']
-        authors_list = []
-        for a in item.get('author', []):
-            if a:
-                formatted = format_author_from_parts(a.get('family', ''), a.get('given', ''))
-                if formatted:
-                    authors_list.append(formatted)
-        
-        # 获取卷、期、页码
-        volume = None
-        issue = None
-        pages = None
-        
-        volume_info = item.get('volume', '')
-        if volume_info:
-            volume = str(volume_info)
-        
-        issue_info = item.get('issue', '')
-        if issue_info:
-            issue = str(issue_info)
-        
-        page_info = item.get('page', '')
-        if page_info:
-            pages = str(page_info)
-        
-        return {
-            'doi': item.get('DOI'),
-            'title': item.get('title', [''])[0] if item.get('title') else '',
-            'authors': '; '.join(authors_list),
-            'year': int(item.get('published-print', {}).get('date-parts', [[0]])[0][0]) if item.get('published-print') else None,
-            'year_online': int(item.get('published-online', {}).get('date-parts', [[0]])[0][0]) if item.get('published-online') else None,
-            'venue': item.get('container-title', [''])[0] if item.get('container-title') else '',
-            'url': item.get('URL', ''),
-            'type': item.get('type', 'article'),
-            'volume': volume,
-            'issue': issue,
-            'pages': pages
-        }
+    result = make_request(f"{config.CROSSREF_API_URL}/{quote(doi)}")
+    if result and result.get('message'):
+        paper = _crossref_paper(result['message'])
+        paper['doi'] = paper['doi'] or doi
+        return paper
     return None
+
 
 def query_crossref(title: str = None, authors: str = None, year: int = None, 
                    venue: str = None) -> List[Dict]:
@@ -112,8 +112,9 @@ def query_crossref(title: str = None, authors: str = None, year: int = None,
     if title:
         query_parts.append(title)
     if authors:
-        first_author = authors.split(';')[0].strip().split()[-1]
-        query_parts.append(first_author)
+        first_author = authors.split(';')[0].split(',')[0].split()
+        if first_author:
+            query_parts.append(first_author[-1])
     if year:
         query_parts.append(str(year))
     
@@ -129,26 +130,9 @@ def query_crossref(title: str = None, authors: str = None, year: int = None,
     }
     
     result = make_request(url, params)
-    if result and 'message' in result and 'items' in result['message']:
-        items = []
-        for item in result['message']['items'][:5]:
-            authors_list = []
-            for a in item.get('author', []):
-                if a:
-                    formatted = format_author_from_parts(a.get('family', ''), a.get('given', ''))
-                    if formatted:
-                        authors_list.append(formatted)
-            items.append({
-                'doi': item.get('DOI'),
-                'title': item.get('title', [''])[0] if item.get('title') else '',
-                'authors': '; '.join(authors_list),
-                'year': int(item.get('published-print', {}).get('date-parts', [[0]])[0][0]) if item.get('published-print') else None,
-                'venue': item.get('container-title', [''])[0] if item.get('container-title') else '',
-                'score': item.get('score', 0),
-                'url': item.get('URL', '')
-            })
-        return items
-    return []
+    items = ((result or {}).get('message') or {}).get('items') or []
+    return [_crossref_paper(item) for item in items[:5] if item]
+
 
 def format_author_from_display_name(name: str) -> str:
     """格式化OpenAlex显示名称：'FirstName LastName' → 'LastName, FirstName'
@@ -172,31 +156,30 @@ def query_openalex(title: str = None, year: int = None) -> List[Dict]:
     
     query = f'title.search:"{title}"'
     if year:
-        query += f' AND publication_year:{year}'
-    
-    url = f"{config.OPENALEX_API_URL}?filter={quote(query)}&per-page=5"
-    
-    result = make_request(url)
-    if result and 'results' in result:
-        items = []
-        for work in result['results'][:5]:
-            authors_list = []
-            for a in work.get('authorships', [])[:3]:
-                display_name = a.get('display_name', '')
-                formatted = format_author_from_display_name(display_name)
-                if formatted:
-                    authors_list.append(formatted)
-            items.append({
-                'doi': work.get('doi'),
-                'title': work.get('title'),
-                'authors': '; '.join(authors_list),
-                'year': work.get('publication_year'),
-                'venue': work.get('host_venue', {}).get('display_name', '') if work.get('host_venue') else '',
-                'score': work.get('relevance_score', 0),
-                'url': work.get('doi') or work.get('id', '')
-            })
-        return items
-    return []
+        query += f',publication_year:{year}'
+    result = make_request(config.OPENALEX_API_URL, {'filter': query, 'per-page': 5})
+    items = []
+    for work in ((result or {}).get('results') or [])[:5]:
+        if not work:
+            continue
+        authors = []
+        for entry in work.get('authorships') or []:
+            if entry:
+                name = (entry.get('author') or {}).get('display_name') or entry.get('display_name')
+                if name:
+                    authors.append(format_author_from_display_name(name))
+        source = (work.get('primary_location') or {}).get('source') or work.get('host_venue') or {}
+        items.append({
+            'doi': normalize_doi(work.get('doi')),
+            'title': work.get('title') or '',
+            'authors': '; '.join(authors),
+            'year': work.get('publication_year'),
+            'venue': source.get('display_name') or '',
+            'score': work.get('relevance_score', 0),
+            'url': work.get('doi') or work.get('id') or '',
+        })
+    return items
+
 
 def normalize_title(title: str) -> str:
     if not title:

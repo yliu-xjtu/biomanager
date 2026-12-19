@@ -1,9 +1,9 @@
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                                 QTableView, QPushButton, QLabel, QLineEdit, 
-                                QFileDialog, QProgressBar, QMessageBox, QMenuBar,
-                                QStatusBar, QSplitter, QApplication, QInputDialog, QDialog, QGroupBox, QFormLayout, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QStackedWidget, QFrame, QListWidget, QListWidgetItem, QProgressDialog, QMenu, QTextEdit)
-from PySide6.QtCore import Qt, QThread, Signal, Slot
-from PySide6.QtGui import QFont, QAction, QKeySequence, QShortcut, QIcon
+                                QFileDialog, QProgressBar, QMessageBox, QSplitter, QApplication, QInputDialog, QDialog, QGroupBox, QFormLayout, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QStackedWidget, QFrame, QListWidget, QListWidgetItem, QProgressDialog, QMenu, QTextEdit)
+from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker
+from PySide6.QtGui import QAction, QKeySequence, QShortcut, QIcon
+from ui.file_opener import open_local_path
 from ui.table_model import PaperTableModel
 from ui.patent_table_model import PatentTableModel
 from ui.software_table_model import SoftwareTableModel
@@ -11,7 +11,6 @@ from ui.detail_panel import DetailPanel
 from ui.patent_detail_panel import PatentDetailPanel
 from ui.software_detail_panel import SoftwareDetailPanel
 import os
-import sqlite3
 import subprocess
 import logging
 import json
@@ -54,105 +53,56 @@ class ScanThread(QThread):
         super().__init__()
         self.db = db
         self.root_dir = root_dir
-        from core.scanner import scan_directory, get_file_info
-        self.scan = scan_directory
-        self.get_info = get_file_info
-        from core.extractor import extract_metadata_from_pdf, needs_ocr, extract_certificate_info
-        self.extract_pdf = extract_metadata_from_pdf
-        self.extract_cert = extract_certificate_info
-        self.needs_ocr = needs_ocr
-        from core.resolver import resolve_doi
-        self.resolve = resolve_doi
-        from core.extractor import generate_bibtex_key
-        self.gen_key = generate_bibtex_key
-    
-    def _check_pdf_has_paper(self, rel_path):
-        """检查PDF文件是否有关联的论文"""
-        try:
-            conn = self.db.get_connection()
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute("""
-                SELECT COUNT(*) as cnt FROM paper_files pf
-                JOIN pdf_files f ON pf.pdf_file_id = f.id
-                WHERE f.path = ?
-            """, (rel_path,))
-            result = cursor.fetchone()
-            count = result['cnt'] if result else 0
-            conn.close()
-            return count > 0
-        except Exception as e:
-            logger.error(f"Error checking PDF-paper link: {e}")
-            return True
-    
-    def _check_file_has_patent(self, rel_path):
-        """检查文件是否已关联专利"""
-        try:
-            conn = self.db.get_connection()
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute("SELECT COUNT(*) as cnt FROM patents WHERE file_path = ?", (rel_path,))
-            result = cursor.fetchone()
-            count = result['cnt'] if result else 0
-            conn.close()
-            return count > 0
-        except Exception as e:
-            logger.error(f"Error checking patent link: {e}")
-            return True
-    
-    def _check_file_has_software(self, rel_path):
-        """检查文件是否已关联软著"""
-        try:
-            conn = self.db.get_connection()
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute("SELECT COUNT(*) as cnt FROM softwares WHERE file_path = ?", (rel_path,))
-            result = cursor.fetchone()
-            count = result['cnt'] if result else 0
-            conn.close()
-            return count > 0
-        except Exception as e:
-            logger.error(f"Error checking software link: {e}")
-            return True
-    
+        self.library_dir = os.path.dirname(os.path.abspath(db.db_path))
+        self.errors = []
+        self.cancelled = False
+
     def run(self):
+        from core.scanner import import_paper, library_path, scan_directory
+
+        updated = []
         try:
-            files = self.scan(self.root_dir)
+            files = scan_directory(self.root_dir)
             total = len(files)
-            updated = []
-            
-            for i, path in enumerate(files):
-                self.status.emit(f"扫描 {i+1}/{total}: {os.path.basename(path)}")
-                self.progress.emit(int((i+1)/total*100))
-                
-                rel_path = os.path.relpath(path, self.root_dir)
-                info = self.get_info(path)
-                filename = os.path.basename(path).lower()
-                is_image = path.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.tiff'))
-                is_certificate_pdf = any(kw in filename for kw in ['专利', '软著', '证书', 'certificate', 'patent'])
-                
-                if is_image or is_certificate_pdf:
-                    self._process_certificate(path, rel_path, info, updated)
-                else:
-                    self._process_pdf(path, rel_path, info, updated)
-            
-            logger.info(f"[DEBUG] Scan finished: {len(updated)} items updated")
-            self.status.emit(f"扫描完成，新增/更新 {len(updated)} 项")
+            for i, path in enumerate(files, 1):
+                if self.isInterruptionRequested():
+                    self.cancelled = True
+                    break
+                filename = os.path.basename(path)
+                self.status.emit(f"扫描 {i}/{total}: {filename}")
+                self.progress.emit(int(i / total * 100))
+                try:
+                    rel_path = library_path(path, self.library_dir)
+                    # 已绑定的文件按库内类别处理，文件名仅用于判断新文件。
+                    if self.db.has_certificate(rel_path):
+                        continue
+                    is_pdf = filename.lower().endswith(".pdf")
+                    certificate_name = any(kw in filename.lower() for kw in
+                                           ("专利", "软著", "证书", "certificate", "patent"))
+                    if not is_pdf or (certificate_name and not self.db.get_pdf_by_path(rel_path)):
+                        self._process_certificate(path, rel_path, updated)
+                    else:
+                        paper_id = import_paper(self.db, path, rel_path)
+                        if paper_id is not None:
+                            updated.append({"path": rel_path, "type": "paper", "id": paper_id})
+                except Exception as exc:
+                    self.errors.append(f"{filename}: {exc}")
+                    logger.error("Failed to process %s: %s", filename, exc)
+            if not self.cancelled:
+                self.status.emit(f"扫描完成，新增/更新 {len(updated)} 项")
+        except Exception as exc:
+            self.errors.append(str(exc))
+            self.status.emit(f"扫描错误: {exc}")
+        finally:
             self.finished.emit(updated)
-        
-        except Exception as e:
-            self.status.emit(f"扫描错误: {e}")
-            self.finished.emit([])
-    
-    def _process_certificate(self, path, rel_path, info, updated):
-        """处理证书图片文件"""
+
+    def _process_certificate(self, path, rel_path, updated):
+        """处理证书图片和 PDF 文件"""
+        from core.extractor import extract_certificate_info
+
         try:
-            has_patent = self._check_file_has_patent(rel_path)
-            has_software = self._check_file_has_software(rel_path)
-            
-            if has_patent or has_software:
-                logger.info(f"Skip already linked: {os.path.basename(path)}")
-                return
-            
             logger.info(f"[DEBUG] Extracting certificate info from {os.path.basename(path)}")
-            result = self.extract_cert(path)
+            result = extract_certificate_info(path)
             
             if result.get('type') == 'patent':
                 data = result['data']
@@ -188,115 +138,8 @@ class ScanThread(QThread):
                 logger.info(f"[DEBUG] No certificate detected: {os.path.basename(path)}")
         
         except Exception as e:
+            self.errors.append(f"{os.path.basename(path)}: {e}")
             logger.error(f"[ERROR] Failed to process certificate {os.path.basename(path)}: {e}")
-    
-    def _process_pdf(self, path, rel_path, info, updated):
-        """处理PDF文献文件"""
-        try:
-            existing = self.db.get_pdf_by_path(rel_path)
-            
-            needs_scan = True
-            logger.info(f"[DEBUG] Scan {rel_path}: existing={existing is not None}")
-            
-            if existing:
-                if existing.get('sha256') == info['sha256']:
-                    has_paper = self._check_pdf_has_paper(rel_path)
-                    logger.info(f"[DEBUG] PDF exists, sha256 matches, has_paper={has_paper}")
-                    if has_paper:
-                        needs_scan = False
-                        logger.info(f"Skip unchanged: {os.path.basename(path)}")
-                    else:
-                        needs_scan = True
-                        logger.info(f"PDF exists but no paper, will re-scan: {os.path.basename(path)}")
-                elif existing.get('size') != info['size'] or existing.get('mtime') != info['mtime']:
-                    needs_scan = True
-                    logger.info(f"[DEBUG] PDF size/mtime changed, will re-scan")
-            
-            logger.info(f"[DEBUG] needs_scan={needs_scan} for {os.path.basename(path)}")
-            
-            if needs_scan:
-                logger.info(f"[DEBUG] Extracting metadata from {os.path.basename(path)}")
-                meta = self.extract_pdf(path)
-                logger.info(f"[DEBUG] Extracted OK, title={meta.get('title', 'N/A')[:30] if meta.get('title') else 'N/A'}")
-                
-                pdf_id = self.db.upsert_pdf_file(
-                    rel_path, info['sha256'], info['size'], info['mtime'],
-                    parse_status='pending',
-                    filename=info.get('filename')
-                )
-                
-                if self.needs_ocr(meta.get('text', '')):
-                    self.db.update_pdf_status(pdf_id, 'needs_ocr', 'Text too short')
-                    paper_id = self.db.upsert_paper(
-                        title=meta.get('title') or os.path.basename(path),
-                        authors=meta.get('authors') or '',
-                        year=meta.get('year'),
-                        venue=meta.get('venue') or '',
-                        doi=meta.get('doi') or '',
-                        url=meta.get('url') or '',
-                        entry_type='article',
-                        publication_type='other',
-                        bibtex_key='',
-                        confidence=0,
-                        source='pdf'
-                    )
-                    self.db.link_paper_pdf(paper_id, pdf_id)
-                    updated.append({'path': rel_path, 'type': 'paper', 'id': paper_id})
-                    logger.info(f"[DEBUG] Added paper (OCR): {rel_path}")
-                else:
-                    doi, conf, source, full_meta = self.resolve({
-                        'title': meta.get('title'),
-                        'authors': meta.get('authors'),
-                        'year': meta.get('year'),
-                        'venue': meta.get('venue'),
-                        'doi': meta.get('doi')
-                    })
-                    
-                    final_title = full_meta.get('title') or meta.get('title')
-                    final_authors = full_meta.get('authors') or meta.get('authors')
-                    final_year = full_meta.get('year') or meta.get('year')
-                    final_venue = full_meta.get('venue') or meta.get('venue')
-                    final_url = full_meta.get('url') or meta.get('url')
-                    
-                    entry_type = 'article'
-                    venue_lower = (final_venue or '').lower()
-                    if any(kw in venue_lower for kw in ['proceedings', 'conference', 'ccs', 'ndss', 'symposium']):
-                        entry_type = 'inproceedings'
-                    
-                    from core.resolver import detect_publication_type
-                    publication_type = detect_publication_type(final_venue)
-                    
-                    bibtex_key = self.gen_key({
-                        'authors': final_authors,
-                        'year': final_year,
-                        'title': final_title
-                    })
-                    
-                    paper_id = self.db.upsert_paper(
-                        title=final_title,
-                        authors=final_authors,
-                        year=final_year,
-                        venue=final_venue,
-                        doi=doi,
-                        url=final_url,
-                        entry_type=entry_type,
-                        publication_type=publication_type,
-                        bibtex_key=bibtex_key,
-                        confidence=conf,
-                        source=source
-                    )
-                    self.db.link_paper_pdf(paper_id, pdf_id)
-                    
-                    status = 'success' if conf >= 80 else ('needs_review' if conf > 0 else 'needs_ocr')
-                    self.db.update_pdf_status(pdf_id, status)
-                    updated.append({'path': rel_path, 'type': 'paper', 'id': paper_id})
-                    logger.info(f"[DEBUG] Added paper: {rel_path}, conf={conf}, doi={doi}")
-        
-        except Exception as e:
-            logger.error(f"[ERROR] Failed to process {os.path.basename(path)}: {e}")
-            self.db.upsert_pdf_file(rel_path, info['sha256'], info['size'], info['mtime'],
-                                    parse_status='failed', parse_error=str(e)[:500],
-                                    filename=info.get('filename'))
 
 
 def get_resource_path(relative_path):
@@ -322,6 +165,7 @@ class MainWindow(QMainWindow):
         # 启用拖放
         self.setAcceptDrops(True)
         
+        self.scan_thread = None
         self._setup_ui()
         self._setup_menu()
         self._connect_signals()
@@ -347,9 +191,12 @@ class MainWindow(QMainWindow):
         
         toolbar = QHBoxLayout()
         self.btn_scan = QPushButton("扫描文件夹")
-        self.btn_scan.setEnabled(False)
-        self.btn_scan.setToolTip("扫描功能在创建数据库时自动启用")
         toolbar.addWidget(self.btn_scan)
+        self.btn_stop_scan = QPushButton("停止扫描")
+        self.btn_stop_scan.setToolTip("处理完当前文件后停止，保留已导入内容")
+        self.btn_stop_scan.clicked.connect(self._stop_scan)
+        self.btn_stop_scan.hide()
+        toolbar.addWidget(self.btn_stop_scan)
         
         spacer = QWidget()
         spacer.setFixedWidth(20)
@@ -702,14 +549,16 @@ class MainWindow(QMainWindow):
     
     def _connect_signals(self):
         self.btn_scan.clicked.connect(self._start_scan)
-        self.search_edit.textChanged.connect(self._on_search)
-        self.tag_filter.currentTextChanged.connect(self._on_tag_filter)
-        self.year_filter.currentTextChanged.connect(self._on_year_filter)
+        self.search_edit.textChanged.connect(self._on_filter_changed)
+        self.tag_filter.currentIndexChanged.connect(self._on_filter_changed)
+        self.year_filter.currentIndexChanged.connect(self._on_filter_changed)
         self.detail_panel.data_changed.connect(lambda p: self.refresh_table())
         self.patent_detail_panel.data_changed.connect(lambda p: self.refresh_patents())
         self.software_detail_panel.data_changed.connect(lambda p: self.refresh_softwares())
         self.paper_table_view.selectionModel().currentChanged.connect(self._on_paper_current_changed)
         self.paper_table_view.selectionModel().selectionChanged.connect(self._on_paper_selection_changed)
+        # Qt 重置模型时会清空选区，但不触发 selectionChanged。
+        self.paper_model.modelReset.connect(lambda: self.detail_panel.set_selected_papers([]))
         self.patent_table_view.selectionModel().currentChanged.connect(self._on_patent_current_changed)
         self.software_table_view.selectionModel().currentChanged.connect(self._on_software_current_changed)
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
@@ -720,10 +569,13 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+1"), self, lambda: self.tab_widget.setCurrentIndex(0))
         QShortcut(QKeySequence("Ctrl+2"), self, lambda: self.tab_widget.setCurrentIndex(1))
         QShortcut(QKeySequence("Ctrl+3"), self, lambda: self.tab_widget.setCurrentIndex(2))
-        QShortcut(QKeySequence("Return"), self, self._open_selected_file)
-        QShortcut(QKeySequence("Enter"), self, self._open_selected_file)
+        for table in (self.paper_table_view, self.patent_table_view, self.software_table_view):
+            for key, handler in (("Return", self._open_selected_file),
+                                 ("Enter", self._open_selected_file),
+                                 ("Ctrl+E", self._open_selected_folder)):
+                shortcut = QShortcut(QKeySequence(key), table, handler)
+                shortcut.setContext(Qt.WidgetShortcut)
         QShortcut(QKeySequence("Ctrl+C"), self, self._copy_selected_citation)
-        QShortcut(QKeySequence("Ctrl+E"), self, self._open_selected_folder)
         QShortcut(QKeySequence("Ctrl+S"), self, self._save_current_detail)
         QShortcut(QKeySequence("Escape"), self, self._clear_search)
         QShortcut(QKeySequence("Ctrl+Up"), self, self._move_item_up)
@@ -769,157 +621,51 @@ class MainWindow(QMainWindow):
         self._process_dropped_files(pdf_files)
     
     def _process_dropped_files(self, pdf_files):
-        """处理拖入的PDF文件"""
-        import shutil
-        import hashlib
-        
+        """处理拖入的 PDF 文件"""
+        from core.scanner import copy_dropped_pdf, import_paper, library_path
+
+        if self._scan_in_progress():
+            return
+
         current_tab = self.tab_widget.currentIndex()
-        added_count = 0
+        added_count = skipped_count = 0
         errors = []
-        
         for pdf_path in pdf_files:
             try:
-                filename = os.path.basename(pdf_path)
-                dest_path = os.path.join(self.root_dir, filename)
-                
-                # 如果文件已存在，添加数字后缀
-                if os.path.exists(dest_path) and os.path.abspath(pdf_path) != os.path.abspath(dest_path):
-                    base, ext = os.path.splitext(filename)
-                    counter = 1
-                    while os.path.exists(dest_path):
-                        dest_path = os.path.join(self.root_dir, f"{base}_{counter}{ext}")
-                        counter += 1
-                    filename = os.path.basename(dest_path)
-                
-                # 如果源文件不在根目录，则复制
-                if os.path.abspath(pdf_path) != os.path.abspath(dest_path):
-                    shutil.copy2(pdf_path, dest_path)
-                    self.statusBar().showMessage(f"已复制: {filename}")
-                
-                # 计算文件信息
-                with open(dest_path, 'rb') as f:
-                    sha256 = hashlib.sha256(f.read()).hexdigest()
-                
-                stat = os.stat(dest_path)
-                rel_path = os.path.relpath(dest_path, self.root_dir)
-                
-                # 根据当前标签页处理
+                dest_path = copy_dropped_pdf(pdf_path, self.root_dir, self.db if current_tab == 0 else None)
+                rel_path = library_path(dest_path, self.root_dir)
+                if self.db.has_certificate(rel_path):
+                    skipped_count += 1
+                    continue
                 if current_tab == 0:
-                    # 论文标签页 - 解析PDF并添加论文
-                    self._add_paper_from_pdf(dest_path, rel_path, sha256, stat)
+                    if import_paper(self.db, dest_path, rel_path) is None:
+                        skipped_count += 1
+                        continue
+                elif self.db.get_paper_by_pdf_path(rel_path):
+                    skipped_count += 1
+                    continue
                 elif current_tab == 1:
-                    # 专利标签页 - 尝试识别专利证书
                     self._add_patent_from_pdf(dest_path, rel_path)
-                elif current_tab == 2:
-                    # 软著标签页 - 尝试识别软著证书
+                else:
                     self._add_software_from_pdf(dest_path, rel_path)
-                
                 added_count += 1
-                
-            except Exception as e:
-                logger.error(f"Failed to process dropped file {pdf_path}: {e}")
-                errors.append(f"{os.path.basename(pdf_path)}: {str(e)}")
-        
-        # 刷新表格
-        if current_tab == 0:
-            self.refresh_table()
-        elif current_tab == 1:
-            self.refresh_patents()
-        elif current_tab == 2:
-            self.refresh_softwares()
-        
-        # 显示结果
-        if added_count > 0:
-            tab_names = ["论文", "专利", "软著"]
-            msg = f"已添加 {added_count} 个{tab_names[current_tab]}文件"
-            if errors:
-                msg += f"\n\n{len(errors)} 个文件处理失败"
-            QMessageBox.information(self, "完成", msg)
-        elif errors:
-            QMessageBox.warning(self, "错误", f"所有文件处理失败:\n" + "\n".join(errors[:5]))
-    
-    def _add_paper_from_pdf(self, pdf_path, rel_path, sha256, stat):
-        """从PDF添加论文"""
-        from core.extractor import extract_metadata_from_pdf, needs_ocr, generate_bibtex_key
-        from core.resolver import resolve_doi, detect_publication_type
-        
-        # 提取元数据
-        meta = extract_metadata_from_pdf(pdf_path)
-        
-        # 添加PDF记录
-        pdf_id = self.db.upsert_pdf_file(
-            path=rel_path,
-            sha256=sha256,
-            size=stat.st_size,
-            mtime=stat.st_mtime,
-            parse_status='pending',
-            filename=os.path.basename(pdf_path)
-        )
-        
-        # 尝试解析DOI
-        if not needs_ocr(meta.get('text', '')):
-            doi, conf, source, full_meta = resolve_doi({
-                'title': meta.get('title'),
-                'authors': meta.get('authors'),
-                'year': meta.get('year'),
-                'venue': meta.get('venue'),
-                'doi': meta.get('doi')
-            })
-            
-            final_title = full_meta.get('title') or meta.get('title') or os.path.basename(pdf_path)
-            final_authors = full_meta.get('authors') or meta.get('authors') or ''
-            final_year = full_meta.get('year') or meta.get('year')
-            final_venue = full_meta.get('venue') or meta.get('venue') or ''
-            final_url = full_meta.get('url') or meta.get('url') or ''
-            
-            entry_type = 'article'
-            venue_lower = (final_venue or '').lower()
-            if any(kw in venue_lower for kw in ['proceedings', 'conference', 'symposium']):
-                entry_type = 'inproceedings'
-            
-            publication_type = detect_publication_type(final_venue)
-            
-            bibtex_key = generate_bibtex_key({
-                'authors': final_authors,
-                'year': final_year,
-                'title': final_title
-            })
-            
-            paper_id = self.db.upsert_paper(
-                title=final_title,
-                authors=final_authors,
-                year=final_year,
-                venue=final_venue,
-                doi=doi,
-                url=final_url,
-                entry_type=entry_type,
-                publication_type=publication_type,
-                bibtex_key=bibtex_key,
-                confidence=conf,
-                source=source
-            )
-            
-            status = 'success' if conf >= 80 else ('needs_review' if conf > 0 else 'needs_ocr')
-            self.db.update_pdf_status(pdf_id, status)
+            except Exception as exc:
+                logger.error("Failed to process dropped file %s: %s", pdf_path, exc)
+                errors.append(f"{os.path.basename(pdf_path)}: {exc}")
+
+        if added_count:
+            (self.refresh_table, self.refresh_patents, self.refresh_softwares)[current_tab]()
+
+        tab_name = ("论文", "专利", "软著")[current_tab]
+        msg = f"新增或更新 {added_count} 个{tab_name}文件"
+        if skipped_count:
+            msg += f"，跳过已关联文件 {skipped_count} 个"
+        if errors:
+            msg += f"，处理失败 {len(errors)} 个\n" + "\n".join(errors[:5])
+            QMessageBox.warning(self, "导入结果", msg)
         else:
-            # 需要OCR
-            paper_id = self.db.upsert_paper(
-                title=meta.get('title') or os.path.basename(pdf_path),
-                authors=meta.get('authors') or '',
-                year=meta.get('year'),
-                venue=meta.get('venue') or '',
-                doi=meta.get('doi') or '',
-                url=meta.get('url') or '',
-                entry_type='article',
-                publication_type='other',
-                bibtex_key='',
-                confidence=0,
-                source='pdf'
-            )
-            self.db.update_pdf_status(pdf_id, 'needs_ocr', 'Text too short')
-        
-        self.db.link_paper_pdf(paper_id, pdf_id)
-    
+            QMessageBox.information(self, "完成", msg)
+
     def _add_patent_from_pdf(self, pdf_path, rel_path):
         """从PDF添加专利"""
         from core.extractor import extract_certificate_info
@@ -988,7 +734,6 @@ class MainWindow(QMainWindow):
     
     def _clear_search(self):
         self.search_edit.clear()
-        self._on_search_changed('')
     
     def _save_current_detail(self):
         """Ctrl+S: 保存当前详情面板的修改"""
@@ -1000,6 +745,14 @@ class MainWindow(QMainWindow):
         elif current_tab == 2:
             self.software_detail_panel._save()
     
+    def _refresh_moved_item(self, table_view, item_id):
+        """保留筛选条件，按实际主键重新定位移动的记录。"""
+        self._on_filter_changed()
+        for row, item in enumerate(table_view.model()._data):
+            if item['id'] == item_id:
+                table_view.selectRow(row)
+                break
+
     def _move_item_up(self):
         """Ctrl+Up: 将选中项上移"""
         if not self.db:
@@ -1017,11 +770,7 @@ class MainWindow(QMainWindow):
             
             item_id = self.paper_model._data[row]['id']
             if self.db.move_item_up('papers', item_id, self.paper_model._data):
-                # 刷新数据
-                papers = self.db.get_all_papers()
-                self.paper_model.update_data(papers)
-                # 重新选中移动后的行
-                self.paper_table_view.selectRow(row - 1)
+                self._refresh_moved_item(self.paper_table_view, item_id)
                 self.statusBar().showMessage(f"已上移", 2000)
         
         elif current_tab == 1:
@@ -1034,9 +783,7 @@ class MainWindow(QMainWindow):
             
             item_id = self.patent_model._data[row]['id']
             if self.db.move_item_up('patents', item_id, self.patent_model._data):
-                patents = self.db.get_all_patents()
-                self.patent_model.update_data(patents)
-                self.patent_table_view.selectRow(row - 1)
+                self._refresh_moved_item(self.patent_table_view, item_id)
                 self.statusBar().showMessage(f"已上移", 2000)
         
         elif current_tab == 2:
@@ -1049,9 +796,7 @@ class MainWindow(QMainWindow):
             
             item_id = self.software_model._data[row]['id']
             if self.db.move_item_up('softwares', item_id, self.software_model._data):
-                softwares = self.db.get_all_softwares()
-                self.software_model.update_data(softwares)
-                self.software_table_view.selectRow(row - 1)
+                self._refresh_moved_item(self.software_table_view, item_id)
                 self.statusBar().showMessage(f"已上移", 2000)
     
     def _move_item_down(self):
@@ -1071,9 +816,7 @@ class MainWindow(QMainWindow):
             
             item_id = self.paper_model._data[row]['id']
             if self.db.move_item_down('papers', item_id, self.paper_model._data):
-                papers = self.db.get_all_papers()
-                self.paper_model.update_data(papers)
-                self.paper_table_view.selectRow(row + 1)
+                self._refresh_moved_item(self.paper_table_view, item_id)
                 self.statusBar().showMessage(f"已下移", 2000)
         
         elif current_tab == 1:
@@ -1086,9 +829,7 @@ class MainWindow(QMainWindow):
             
             item_id = self.patent_model._data[row]['id']
             if self.db.move_item_down('patents', item_id, self.patent_model._data):
-                patents = self.db.get_all_patents()
-                self.patent_model.update_data(patents)
-                self.patent_table_view.selectRow(row + 1)
+                self._refresh_moved_item(self.patent_table_view, item_id)
                 self.statusBar().showMessage(f"已下移", 2000)
         
         elif current_tab == 2:
@@ -1101,75 +842,28 @@ class MainWindow(QMainWindow):
             
             item_id = self.software_model._data[row]['id']
             if self.db.move_item_down('softwares', item_id, self.software_model._data):
-                softwares = self.db.get_all_softwares()
-                self.software_model.update_data(softwares)
-                self.software_table_view.selectRow(row + 1)
+                self._refresh_moved_item(self.software_table_view, item_id)
                 self.statusBar().showMessage(f"已下移", 2000)
     
-    def _open_selected_file(self):
-        """Enter: 打开选中文件"""
-        current_tab = self.tab_widget.currentIndex()
-        if current_tab == 0:
-            indexes = self.paper_table_view.selectionModel().selectedRows()
-            if indexes:
-                row = indexes[0].row()
-                paper = self.paper_model.get_paper_at(row)
-                if paper:
-                    file_path = paper.get('file_path', '')
-                    if file_path:
-                        abs_path = self._get_abs_path(file_path)
-                        if abs_path and os.path.exists(abs_path):
-                            os.startfile(abs_path)
-        elif current_tab == 1:
-            indexes = self.patent_table_view.selectionModel().selectedRows()
-            if indexes:
-                row = indexes[0].row()
-                patent = self.patent_model.get_patent_at(row)
-                if patent:
-                    file_path = patent.get('file_path', '')
-                    if file_path:
-                        abs_path = self._get_abs_path(file_path)
-                        if abs_path and os.path.exists(abs_path):
-                            os.startfile(abs_path)
-        elif current_tab == 2:
-            indexes = self.software_table_view.selectionModel().selectedRows()
-            if indexes:
-                row = indexes[0].row()
-                software = self.software_model.get_software_at(row)
-                if software:
-                    file_path = software.get('file_path', '')
-                    if file_path:
-                        abs_path = self._get_abs_path(file_path)
-                        if abs_path and os.path.exists(abs_path):
-                            os.startfile(abs_path)
-    
+    def _open_attachment(self, record, *, folder=False):
+        if record is not None:
+            open_local_path(self, self._get_abs_path(record.get('file_path')), containing_folder=folder)
+
+    def _open_selected_file(self, *, folder=False):
+        tables = (self.paper_table_view, self.patent_table_view, self.software_table_view)
+        table = tables[self.tab_widget.currentIndex()]
+        selection = table.selectionModel()
+        index = table.currentIndex()
+        if not selection.isSelected(index):
+            selected = selection.selectedRows()
+            if not selected:
+                return
+            index = selected[0]
+        self._open_attachment(table.model()._data[index.row()], folder=folder)
+
     def _open_selected_folder(self):
-        """Ctrl+E: 打开选中文件所在文件夹"""
-        current_tab = self.tab_widget.currentIndex()
-        rel_path = None
-        
-        if current_tab == 0:
-            indexes = self.paper_table_view.selectionModel().selectedRows()
-            if indexes:
-                row = indexes[0].row()
-                rel_path = self.paper_model._data[row].get('rel_path', '')
-        elif current_tab == 1:
-            indexes = self.patent_table_view.selectionModel().selectedRows()
-            if indexes:
-                row = indexes[0].row()
-                rel_path = self.patent_model._data[row].get('pdf_path', '')
-        elif current_tab == 2:
-            indexes = self.software_table_view.selectionModel().selectedRows()
-            if indexes:
-                row = indexes[0].row()
-                rel_path = self.software_model._data[row].get('pdf_path', '')
-        
-        if rel_path:
-            abs_path = self._get_abs_path(rel_path)
-            if abs_path and os.path.exists(abs_path):
-                folder = os.path.dirname(abs_path)
-                os.startfile(folder)
-    
+        self._open_selected_file(folder=True)
+
     def _copy_selected_citation(self):
         """Ctrl+C: 复制选中项的引用"""
         current_tab = self.tab_widget.currentIndex()
@@ -1184,70 +878,54 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("已复制引用到剪贴板")
     
     def _update_scan_button_state(self):
-        has_db = self.db is not None
-        self.btn_scan.setEnabled(not has_db)
-        self.btn_scan.setToolTip("请先打开或创建数据库" if not has_db else "扫描功能在创建数据库时自动启用")
-    
+        self.btn_scan.setEnabled(self.db is not None and self.scan_thread is None)
+        self.btn_stop_scan.setVisible(self.scan_thread is not None)
+        self.btn_stop_scan.setEnabled(self.scan_thread is not None)
+        self.btn_scan.setToolTip("扫描文件夹，跳过已导入的文件" if self.db else "请先打开或创建数据库")
+
+    def _scan_in_progress(self):
+        if self.scan_thread is not None:
+            self.statusBar().showMessage("正在扫描，请等待扫描完成后再操作")
+            return True
+        return False
+
+    def _library_busy(self):
+        if self._scan_in_progress():
+            return True
+        for panel in (self.detail_panel, self.patent_detail_panel, self.software_detail_panel):
+            thread = getattr(panel, "ocr_thread", None)
+            if getattr(panel, "ocr_in_progress", False) or (thread is not None and thread.isRunning()):
+                self.statusBar().showMessage("正在识别，请等待识别完成后再操作")
+                return True
+        return False
+
+    def closeEvent(self, event):
+        if self._library_busy():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     @Slot()
     def refresh_table(self):
-        current_tag = self.tag_filter.currentText()
-        if current_tag and current_tag != "全部标签":
-            papers = self.db.get_papers_by_tag_name(current_tag)
-        else:
-            papers = self.db.get_all_papers()
-        
-        # 应用年份筛选
-        papers = self._apply_year_filter(papers)
-        self.paper_model.update_data(papers)
-        
-        self._refresh_tag_filter()
-        self._update_year_filter()
-    
+        self._refresh_list(0)
+
     def refresh_patents(self):
-        if self.db:
-            current_tag = self.tag_filter.currentText()
-            if current_tag and current_tag != "全部标签":
-                patents = self.db.get_patents_by_tag_name(current_tag)
-            else:
-                patents = self.db.get_all_patents()
-            
-            # 应用年份筛选
-            patents = self._apply_year_filter(patents, year_field='grant_date')
-            self.patent_model.update_data(patents)
-    
+        self._refresh_list(1)
+
     def refresh_softwares(self):
-        if self.db:
-            current_tag = self.tag_filter.currentText()
-            if current_tag and current_tag != "全部标签":
-                softwares = self.db.get_softwares_by_tag_name(current_tag)
-            else:
-                softwares = self.db.get_all_softwares()
-            
-            # 应用年份筛选
-            softwares = self._apply_year_filter(softwares, year_field='development_date')
-            self.software_model.update_data(softwares)
-    
+        self._refresh_list(2)
+
     def _on_tab_changed(self, index):
         self.stacked_detail.setCurrentIndex(index)
-        
-        # 更新搜索框占位符
         placeholders = ["搜索论文...", "搜索专利...", "搜索软著..."]
         self.search_edit.setPlaceholderText(placeholders[index])
-        self.search_edit.clear()
-        
-        # 刷新标签筛选
-        self._refresh_tag_filter()
-        
-        # 刷新年份筛选
-        self._update_year_filter()
-        
-        if index == 0:
-            self.refresh_table()
-        elif index == 1:
-            self.refresh_patents()
-        elif index == 2:
-            self.refresh_softwares()
-    
+        # 切换类别时清空旧条件，仅查询一次新列表。
+        with QSignalBlocker(self.search_edit), QSignalBlocker(self.tag_filter), QSignalBlocker(self.year_filter):
+            self.search_edit.clear()
+            self.tag_filter.setCurrentIndex(0)
+            self.year_filter.setCurrentIndex(0)
+        self._refresh_list(index)
+
     def _on_paper_current_changed(self, current, previous):
         if current.isValid():
             row = current.row()
@@ -1281,466 +959,232 @@ class MainWindow(QMainWindow):
                 self.software_detail_panel.load_software(software)
     
     def _on_patent_double_click(self, index):
-        row = index.row()
-        patent = self.patent_model.get_patent_at(row)
-        if patent:
-            file_path = patent.get('file_path')
-            if file_path:
-                abs_path = self._get_abs_path(file_path)
-                if abs_path and os.path.exists(abs_path):
-                    try:
-                        os.startfile(abs_path)
-                    except Exception as e:
-                        QMessageBox.warning(self, "错误", f"无法打开文件: {e}")
-    
+        self._open_attachment(self.patent_model.get_patent_at(index.row()))
+
     def _on_software_double_click(self, index):
-        row = index.row()
-        software = self.software_model.get_software_at(row)
-        if software:
-            file_path = software.get('file_path')
-            if file_path:
-                abs_path = self._get_abs_path(file_path)
-                if abs_path and os.path.exists(abs_path):
-                    try:
-                        os.startfile(abs_path)
-                    except Exception as e:
-                        QMessageBox.warning(self, "错误", f"无法打开文件: {e}")
-    
-    def _refresh_tag_filter(self):
-        """刷新标签筛选下拉框（根据当前标签页）"""
-        current_text = self.tag_filter.currentText()
-        self.tag_filter.blockSignals(True)
-        self.tag_filter.clear()
-        self.tag_filter.addItem("全部标签")
-        
-        if self.db:
-            current_tab = self.tab_widget.currentIndex()
-            if current_tab == 0:
-                # 论文标签
-                tags = self.db.get_all_tags()
-            elif current_tab == 1:
-                # 专利标签
-                tags = self.db.get_all_patent_tags()
-            else:
-                # 软著标签
-                tags = self.db.get_all_software_tags()
-            
-            for tag in tags:
-                self.tag_filter.addItem(tag['name'])
-        
-        # 恢复之前选中的标签（如果存在）
-        index = self.tag_filter.findText(current_text)
-        if index >= 0:
-            self.tag_filter.setCurrentIndex(index)
-        else:
-            self.tag_filter.setCurrentIndex(0)
-        
-        self.tag_filter.blockSignals(False)
-    
-    def _on_tag_filter(self, tag_name):
-        """按标签筛选（根据当前标签页）"""
+        self._open_attachment(self.software_model.get_software_at(index.row()))
+
+    @staticmethod
+    def _extract_year(value):
+        match = re.search(r'\d{4}', str(value or ''))
+        return match.group() if match else None
+
+    @staticmethod
+    def _set_filter_options(combo, default, options):
+        """保留有效选项，失效时先恢复默认值再筛选数据。"""
+        selected = combo.currentText()
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItem(default)
+            combo.addItems(options)
+            combo.setCurrentIndex(max(0, combo.findText(selected)))
+
+    @Slot()
+    def _on_filter_changed(self):
+        self._refresh_list(self.tab_widget.currentIndex(), update_options=False)
+
+    def _refresh_list(self, tab, *, update_options=True):
+        """搜索、切换条件和保存后刷新均取标签、年份、关键词的交集。"""
         if not self.db:
             return
-        
-        current_tab = self.tab_widget.currentIndex()
-        
-        if current_tab == 0:
-            # 论文
-            if tag_name == "全部标签" or not tag_name:
-                papers = self.db.get_all_papers()
-            else:
-                papers = self.db.get_papers_by_tag_name(tag_name)
-            # 应用年份筛选
-            papers = self._apply_year_filter(papers)
-            self.paper_model.update_data(papers)
-            self.statusBar().showMessage(f"筛选: {tag_name} ({len(papers)} 篇)")
-        
-        elif current_tab == 1:
-            # 专利
-            if tag_name == "全部标签" or not tag_name:
-                patents = self.db.get_all_patents()
-            else:
-                patents = self.db.get_patents_by_tag_name(tag_name)
-            # 应用年份筛选
-            patents = self._apply_year_filter(patents, year_field='grant_date')
-            self.patent_model.update_data(patents)
-            self.statusBar().showMessage(f"筛选: {tag_name} ({len(patents)} 项)")
-        
+
+        if tab == 0:
+            model = self.paper_model
+            get_all = self.db.get_all_papers
+            get_tagged = self.db.get_papers_by_tag_name
+            get_tags = self.db.get_all_paper_tags
+            year_field = 'year'
+            fields = ('title', 'authors', 'doi', 'venue')
+        elif tab == 1:
+            model = self.patent_model
+            get_all = self.db.get_all_patents
+            get_tagged = self.db.get_patents_by_tag_name
+            get_tags = self.db.get_all_patent_tags
+            year_field = 'grant_date'
+            fields = ('title', 'patent_number', 'inventors', 'patentee', 'grant_number')
         else:
-            # 软著
-            if tag_name == "全部标签" or not tag_name:
-                softwares = self.db.get_all_softwares()
-            else:
-                softwares = self.db.get_softwares_by_tag_name(tag_name)
-            # 应用年份筛选
-            softwares = self._apply_year_filter(softwares, year_field='development_date')
-            self.software_model.update_data(softwares)
-            self.statusBar().showMessage(f"筛选: {tag_name} ({len(softwares)} 个)")
-    
-    def _on_year_filter(self, year_text):
-        """按年份筛选"""
-        if not self.db:
+            model = self.software_model
+            get_all = self.db.get_all_softwares
+            get_tagged = self.db.get_softwares_by_tag_name
+            get_tags = self.db.get_all_software_tags
+            year_field = 'development_date'
+            fields = ('software_name', 'title', 'registration_number', 'copyright_holder')
+
+        # 扫描或切库会依次刷新三张表，工具栏只属于当前页。
+        if tab != self.tab_widget.currentIndex():
+            model.update_data(get_all())
             return
-        
-        # 重新应用标签筛选（会自动应用年份筛选）
-        self._on_tag_filter(self.tag_filter.currentText())
-    
-    def _apply_year_filter(self, items, year_field='year'):
-        """应用年份筛选"""
-        year_text = self.year_filter.currentText()
-        if year_text == "全部年份" or not year_text:
-            return items
-        
-        try:
-            filter_year = int(year_text)
-            filtered = []
-            for item in items:
-                item_year = item.get(year_field)
-                # 处理不同格式的年份
-                if item_year:
-                    if isinstance(item_year, int):
-                        if item_year == filter_year:
-                            filtered.append(item)
-                    elif isinstance(item_year, str):
-                        # 从日期字符串中提取年份
-                        import re
-                        year_match = re.search(r'(\d{4})', str(item_year))
-                        if year_match and int(year_match.group(1)) == filter_year:
-                            filtered.append(item)
-            return filtered
-        except ValueError:
-            return items
-    
-    def _update_year_filter(self):
-        """更新年份筛选下拉列表"""
-        if not self.db:
-            return
-        
-        current_tab = self.tab_widget.currentIndex()
-        years = set()
-        
-        if current_tab == 0:
-            # 论文年份
-            papers = self.db.get_all_papers()
-            for p in papers:
-                year = p.get('year')
-                if year:
-                    years.add(int(year))
-        elif current_tab == 1:
-            # 专利年份（从授权日期提取）
-            patents = self.db.get_all_patents()
-            import re
-            for p in patents:
-                date = p.get('grant_date', '')
-                if date:
-                    match = re.search(r'(\d{4})', str(date))
-                    if match:
-                        years.add(int(match.group(1)))
+
+        items = None
+        if update_options:
+            items = get_all()
+            self._set_filter_options(self.tag_filter, "全部标签", [t['name'] for t in get_tags()])
+            years = {self._extract_year(item.get(year_field)) for item in items}
+            self._set_filter_options(self.year_filter, "全部年份", sorted(years - {None}, reverse=True))
+
+        if self.tag_filter.currentIndex() > 0:
+            items = get_tagged(self.tag_filter.currentText())
+        elif items is None:
+            items = get_all()
+
+        if self.year_filter.currentIndex() > 0:
+            year = self.year_filter.currentText()
+            items = [item for item in items if self._extract_year(item.get(year_field)) == year]
+
+        keyword = self.search_edit.text().strip().casefold()
+        if keyword:
+            items = [item for item in items if any(
+                keyword in str(item.get(field) or '').casefold() for field in fields
+            )]
+
+        model.update_data(items)
+        # 避免继续编辑、删除已被筛选掉的条目。
+        if tab == 0:
+            current, load = self.detail_panel.current_paper, self.detail_panel.load_paper
+        elif tab == 1:
+            current, load = self.patent_detail_panel.current_patent, self.patent_detail_panel.load_patent
         else:
-            # 软著年份（从开发完成日期提取）
-            softwares = self.db.get_all_softwares()
-            import re
-            for s in softwares:
-                date = s.get('development_date', '')
-                if date:
-                    match = re.search(r'(\d{4})', str(date))
-                    if match:
-                        years.add(int(match.group(1)))
-        
-        # 更新下拉列表
-        self.year_filter.blockSignals(True)
-        current_year = self.year_filter.currentText()
-        self.year_filter.clear()
-        self.year_filter.addItem("全部年份")
-        for year in sorted(years, reverse=True):
-            self.year_filter.addItem(str(year))
-        
-        # 恢复之前的选择
-        idx = self.year_filter.findText(current_year)
-        if idx >= 0:
-            self.year_filter.setCurrentIndex(idx)
-        self.year_filter.blockSignals(False)
-    
+            current, load = self.software_detail_panel.current_software, self.software_detail_panel.load_software
+        if current and not any(item['id'] == current['id'] for item in items):
+            load(None)
+
+        unit = ("篇", "项", "个")[tab]
+        self.statusBar().showMessage(f"筛选结果: {len(items)} {unit}")
+
     @Slot()
     def _start_scan(self):
-        if not self.db:
-            QMessageBox.warning(self, "警告", "请先打开或创建数据库")
+        if self._scan_in_progress() or not self.db:
             return
-        
-        directory = QFileDialog.getExistingDirectory(self, "选择包含PDF的文件夹", self.root_dir)
-        if not directory:
+        directory = QFileDialog.getExistingDirectory(self, "选择包含 PDF 的文件夹", self.root_dir)
+        if directory:
+            self._scan_directory(directory)
+
+    def _refresh_database(self):
+        if self.db and self.root_dir:
+            self._scan_directory(self.root_dir)
+
+    def _scan_directory(self, directory):
+        if self._scan_in_progress():
             return
-        
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
         self.statusBar().showMessage("扫描中...")
-        
         self.scan_thread = ScanThread(self.db, directory)
+        self._update_scan_button_state()
         self.scan_thread.progress.connect(self.progress_bar.setValue)
         self.scan_thread.status.connect(self.statusBar().showMessage)
         self.scan_thread.finished.connect(self._on_scan_finished)
         self.scan_thread.start()
-    
-    def _refresh_database(self):
-        print(f"[DEBUG] _refresh_database called: db={self.db is not None}, root_dir={self.root_dir}")
-        if not self.db or not self.root_dir:
-            print("[DEBUG] _refresh_database: db or root_dir is None, returning")
-            QMessageBox.warning(self, "警告", "请先打开或创建数据库")
-            return
-        
-        directory = self.root_dir
-        print(f"[DEBUG] _refresh_database: starting scan on {directory}")
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        self.statusBar().showMessage("刷新中...")
-        
-        self.scan_thread = ScanThread(self.db, directory)
-        self.scan_thread.progress.connect(self.progress_bar.setValue)
-        self.scan_thread.status.connect(self.statusBar().showMessage)
-        self.scan_thread.finished.connect(self._on_scan_finished)
-        self.scan_thread.start()
-    
+
+    def _stop_scan(self):
+        if self.scan_thread is not None:
+            self.scan_thread.requestInterruption()
+            self.btn_stop_scan.setEnabled(False)
+            self.statusBar().showMessage("正在停止，当前文件处理完成后将保留已导入内容")
+
     def _rebuild_database(self):
-        """重建数据库：删除现有数据库并重新扫描"""
-        if not self.db or not self.root_dir:
-            QMessageBox.warning(self, "警告", "请先打开数据库")
+        from db.backup import reset_database
+
+        if not self.db or self._library_busy():
             return
-        
         reply = QMessageBox.question(
-            self,
-            "重建数据库",
-            "确定要重建数据库吗？\n这将删除现有数据库文件并重新扫描文件夹中的所有PDF文件。\n此操作不可撤销！",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
+            self, "重建数据库",
+            "将先在原目录自动备份，再清空当前库并重新扫描。\n手工修改、标签、笔记和无附件条目需要从备份恢复。\n确定继续吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
-        if reply == QMessageBox.No:
+        if reply != QMessageBox.Yes:
             return
-        
         try:
-            self.statusBar().showMessage("正在重建数据库...")
-            QApplication.processEvents()
-            
-            original_db_path = self.db.db_path
-            root_dir = self.root_dir
-            
-            self.db = None
-            
-            if os.path.exists(original_db_path):
-                os.remove(original_db_path)
-                logger.info(f"Removed old database: {original_db_path}")
-            
-            from db.database import Database
-            self.db = Database(original_db_path)
-            self.db_path = original_db_path
-            
-            self.detail_panel.set_database(self.db, self._get_abs_path)
-            self.patent_detail_panel.set_database(self.db, self._get_abs_path, self.patent_model)
-            self.software_detail_panel.set_database(self.db, self._get_abs_path, self.software_model)
-            
-            self.paper_model.update_data([])
-            self.patent_model.update_data([])
-            self.software_model.update_data([])
-            
-            QApplication.processEvents()
-            
+            previous = reset_database(self.db)
+            self._reload_library()
+            QMessageBox.information(self, "重建数据库", f"原库已备份到：\n{previous}\n即将开始重新扫描。")
             self._refresh_database()
-            self.statusBar().showMessage("数据库已重建")
-        
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"重建数据库失败:\n{e}")
-    
+            QMessageBox.critical(self, "错误", f"重建数据库失败：\n{e}")
+
+    @Slot(list)
     def _on_scan_finished(self, updated):
+        # ScanThread 的自定义 finished 在 run() 返回前发出，不提前释放正在运行的线程。
+        worker = self.scan_thread
+        worker.wait()
+        self.scan_thread = None
+        self._update_scan_button_state()
         self.progress_bar.setVisible(False)
         self.refresh_table()
         self.refresh_patents()
         self.refresh_softwares()
-        if updated:
-            paper_count = sum(1 for u in updated if u.get('type') == 'paper')
-            patent_count = sum(1 for u in updated if u.get('type') == 'patent')
-            software_count = sum(1 for u in updated if u.get('type') == 'software')
-            msg = f"扫描完成，新增/更新: {paper_count} 篇文献, {patent_count} 项专利, {software_count} 项软著"
+        counts = [sum(u.get("type") == kind for u in updated) for kind in ("paper", "patent", "software")]
+        state = "扫描已停止" if worker.cancelled else "扫描完成"
+        msg = f"{state}，新增或更新 {counts[0]} 个论文附件、{counts[1]} 项专利、{counts[2]} 项软著"
+        if worker.errors:
+            msg += f"，失败 {len(worker.errors)} 项"
+            QMessageBox.warning(self, "扫描结果", msg + "\n" + "\n".join(worker.errors[:5]))
+        elif updated and not worker.cancelled:
             QMessageBox.information(self, "完成", msg)
-        else:
-            self.statusBar().showMessage("扫描完成，无新增内容")
-    
+        self.statusBar().showMessage(msg)
+
     def _backup_database(self):
-        if not self.db or not self.db_path:
-            QMessageBox.warning(self, "警告", "没有打开的数据库")
-            return
-        
         from datetime import datetime
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        default_name = f"literature_backup_{timestamp}.sql"
-        
-        path, _ = QFileDialog.getSaveFileName(
-            self, "备份数据库", default_name, "SQL Files (*.sql)"
+        from db.backup import save_backup
+
+        if not self.db or self._scan_in_progress():
+            return
+        default_name = datetime.now().strftime("literature_backup_%Y%m%d_%H%M%S")
+        path, selected = QFileDialog.getSaveFileName(
+            self, "备份数据库", os.path.join(self.root_dir, default_name),
+            "SQLite 备份 (*.db);;SQL 备份 (*.sql)",
         )
         if not path:
             return
-        
+        if not os.path.splitext(path)[1]:
+            path += ".sql" if "*.sql" in selected else ".db"
         try:
-            self.statusBar().showMessage("正在备份数据库...")
-            QApplication.processEvents()
-            
-            conn = self.db.get_connection()
-            cursor = conn.cursor()
-            
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write("-- 数据库备份\n")
-                f.write(f"-- 备份时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-                f.write("-- =====================\n\n")
-                
-                for table in ['papers', 'pdf_files', 'paper_files', 'patents', 'softwares', 'tags', 'paper_tags']:
-                    cursor.execute(f"SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,))
-                    table_sql = cursor.fetchone()
-                    if table_sql:
-                        f.write(f"-- 表: {table}\n")
-                        f.write(table_sql[0] + ';\n\n')
-                
-                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-                tables = [row[0] for row in cursor.fetchall()]
-                
-                for table in tables:
-                    cursor.execute(f"SELECT * FROM {table}")
-                    columns = [desc[0] for desc in cursor.description]
-                    rows = cursor.fetchall()
-                    
-                    if rows:
-                        f.write(f"-- 数据: {table}\n")
-                        for row in rows:
-                            values = []
-                            for val in row:
-                                if val is None:
-                                    values.append('NULL')
-                                elif isinstance(val, (int, float)):
-                                    values.append(str(val))
-                                elif isinstance(val, bytes):
-                                    values.append(repr(val))
-                                else:
-                                    values.append("'" + str(val).replace("'", "''") + "'")
-                            f.write(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join(values)});\n")
-                        f.write('\n')
-                
-                conn.close()
-            
-            self.statusBar().showMessage(f"备份完成: {path}")
-            QMessageBox.information(self, "完成", f"数据库已备份到:\n{path}")
-            
+            save_backup(self.db, path)
+            QMessageBox.information(self, "备份完成", f"数据库已备份到：\n{path}\n请另行备份 PDF 和证书原件。")
         except Exception as e:
-            self.statusBar().showMessage("备份失败")
-            QMessageBox.critical(self, "错误", f"备份失败:\n{e}")
-    
+            QMessageBox.critical(self, "错误", f"备份失败：\n{e}")
+
     def _restore_database(self):
+        from db.backup import restore_backup
+
+        if not self.db or self._library_busy():
+            return
         path, _ = QFileDialog.getOpenFileName(
-            self, "恢复数据库", "", "SQL Files (*.sql)"
+            self, "恢复数据库", self.root_dir, "BioManager 备份 (*.db *.sql)"
         )
         if not path:
             return
-        
         reply = QMessageBox.question(
             self, "确认恢复",
-            "恢复数据库将覆盖当前数据！\n确定要继续吗？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            f"将从以下文件恢复数据库：\n{path}\n\n校验通过后会自动备份当前库并替换数据，原始附件不受影响。确定继续吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
-        if reply == QMessageBox.No:
+        if reply != QMessageBox.Yes:
             return
-        
         try:
-            self.statusBar().showMessage("正在恢复数据库...")
-            QApplication.processEvents()
-            
-            with open(path, 'r', encoding='utf-8') as f:
-                sql_content = f.read()
-            
-            conn = self.db.get_connection()
-            cursor = conn.cursor()
-            
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            tables = [row[0] for row in cursor.fetchall() if not row[0].startswith('sqlite_')]
-            
-            for table in tables:
-                cursor.execute(f"DROP TABLE IF EXISTS {table}")
-            
-            conn.commit()
-            
-            cursor.executescript(sql_content)
-            conn.commit()
-            conn.close()
-            
-            self.refresh_table()
-            self.refresh_patents()
-            self.refresh_softwares()
-            
-            self.statusBar().showMessage("恢复完成")
-            QMessageBox.information(self, "完成", "数据库已恢复")
-            
+            def confirm_cleanup(count):
+                return QMessageBox.question(
+                    self, "备份中存在失效关联",
+                    f"旧库中有 {count} 条关联或全文索引找不到对应记录。\n"
+                    "是否仅在恢复副本中跳过这些无效行？原备份将保持不变。",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                ) == QMessageBox.Yes
+
+            previous = restore_backup(self.db, path, confirm_cleanup=confirm_cleanup)
+            self._reload_library()
+            QMessageBox.information(self, "恢复完成", f"数据库已恢复。恢复前的副本保存在：\n{previous}")
         except Exception as e:
-            self.statusBar().showMessage("恢复失败")
-            QMessageBox.critical(self, "错误", f"恢复失败:\n{e}")
-    
+            QMessageBox.critical(self, "错误", f"恢复失败：\n{e}")
+
     def _open_database_folder(self):
         """打开数据库所在文件夹"""
         if not self.db:
             QMessageBox.warning(self, "警告", "请先打开或创建数据库")
             return
         
-        db_path = self.db.db_path
-        if db_path:
-            folder = os.path.dirname(os.path.abspath(db_path))
-            if os.path.exists(folder):
-                os.startfile(folder)
-            else:
-                QMessageBox.warning(self, "警告", f"文件夹不存在: {folder}")
-        else:
-            QMessageBox.warning(self, "警告", "无法获取数据库路径")
-    
+        open_local_path(self, self.db.db_path, containing_folder=True)
+
     @Slot()
-    def _on_search(self, text):
-        """搜索（根据当前标签页）"""
-        current_tab = self.tab_widget.currentIndex()
-        
-        if current_tab == 0:
-            # 论文搜索
-            if not text:
-                self.refresh_table()
-                return
-            papers = self.db.get_all_papers()
-            text_lower = text.lower()
-            filtered = [p for p in papers if any(
-                text_lower in (str(p.get(f, '')) or '').lower() 
-                for f in ['title', 'authors', 'doi', 'venue']
-            )]
-            self.paper_model.update_data(filtered)
-            self.statusBar().showMessage(f"搜索结果: {len(filtered)} 篇")
-        
-        elif current_tab == 1:
-            # 专利搜索
-            if not text:
-                self.refresh_patents()
-                return
-            patents = self.db.get_all_patents()
-            text_lower = text.lower()
-            filtered = [p for p in patents if any(
-                text_lower in (str(p.get(f, '')) or '').lower() 
-                for f in ['title', 'patent_number', 'inventors', 'patentee', 'grant_number']
-            )]
-            self.patent_model.update_data(filtered)
-            self.statusBar().showMessage(f"搜索结果: {len(filtered)} 项")
-        
-        else:
-            # 软著搜索
-            if not text:
-                self.refresh_softwares()
-                return
-            softwares = self.db.get_all_softwares()
-            text_lower = text.lower()
-            filtered = [s for s in softwares if any(
-                text_lower in (str(s.get(f, '')) or '').lower() 
-                for f in ['software_name', 'title', 'registration_number', 'copyright_holder']
-            )]
-            self.software_model.update_data(filtered)
-            self.statusBar().showMessage(f"搜索结果: {len(filtered)} 个")
-    
     def _on_row_click(self, index):
         row = index.row()
         paper = self.paper_model.get_paper_at(row)
@@ -1748,185 +1192,93 @@ class MainWindow(QMainWindow):
             self.detail_panel.load_paper(paper)
     
     def _on_double_click(self, index):
-        row = index.row()
-        paper = self.paper_model.get_paper_at(row)
-        if paper:
-            file_path = paper.get('file_path')
-            if file_path:
-                abs_path = self._get_abs_path(file_path)
-                if abs_path and os.path.exists(abs_path):
-                    try:
-                        os.startfile(abs_path)
-                    except Exception as e:
-                        QMessageBox.warning(self, "错误", f"无法打开文件: {e}")
-                else:
-                    QMessageBox.warning(self, "错误", f"文件不存在: {abs_path}")
-    
-    def _open_database(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择数据库文件",
-            self.root_dir,
-            "SQLite Database (*.db);;All Files (*)"
-        )
-        if path and os.path.exists(path):
-            try:
-                from db.database import Database
-                self.db = Database(path)
-                self.db_path = path
-                self.root_dir = os.path.dirname(os.path.abspath(path))
-                
-                db_name = os.path.basename(path)
-                self.setWindowTitle(f"本地 PDF 文献管理器 - {db_name}")
-                
-                self.detail_panel.set_database(self.db, self._get_abs_path)
-                self.patent_detail_panel.set_database(self.db, self._get_abs_path, self.patent_model)
-                self.software_detail_panel.set_database(self.db, self._get_abs_path, self.software_model)
-                self._update_scan_button_state()
-                self.refresh_table()
-                self.statusBar().showMessage(f"已打开: {path}")
-                
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"无法打开数据库:\n{e}")
-    
-    def _load_existing_db(self):
-        """加载已存在的数据库"""
+        self._open_attachment(self.paper_model.get_paper_at(index.row()))
+
+    def _reload_library(self):
+        # 两个库中可能存在相同 ID，必须同时清空详情和批量编辑对象。
+        self.detail_panel.set_selected_papers([])
+        self.detail_panel.load_paper(None)
+        self.patent_detail_panel.load_patent(None)
+        self.software_detail_panel.load_software(None)
+        with QSignalBlocker(self.search_edit), QSignalBlocker(self.tag_filter), QSignalBlocker(self.year_filter):
+            self.search_edit.clear()
+            self.tag_filter.setCurrentIndex(0)
+            self.year_filter.setCurrentIndex(0)
+        self.refresh_table()
+        self.refresh_patents()
+        self.refresh_softwares()
+
+    def _switch_database(self, path, *, create=False):
+        from db.database import Database
+        from startup_dialog import save_last_db_path
+
+        if self._library_busy():
+            return
         try:
-            from db.database import Database
-            self.db = Database(self.db_path)
-            self.root_dir = os.path.dirname(os.path.abspath(self.db_path))
-            
-            db_name = os.path.basename(self.db_path)
-            self.setWindowTitle(f"本地 PDF 文献管理器 - {db_name}")
-            
-            self.detail_panel.set_database(self.db, self._get_abs_path)
-            self.patent_detail_panel.set_database(self.db, self._get_abs_path, self.patent_model)
-            self.software_detail_panel.set_database(self.db, self._get_abs_path, self.software_model)
+            if not create and not os.path.isfile(path):
+                raise FileNotFoundError(path)
+            db = Database(path)
+            self.db = db
+            self.db_path = path
+            self.root_dir = os.path.dirname(os.path.abspath(path))
+            self.setWindowTitle(f"本地 PDF 文献管理器 - {os.path.basename(path)}")
+            self.detail_panel.set_database(db, self._get_abs_path)
+            self.patent_detail_panel.set_database(db, self._get_abs_path, self.patent_model)
+            self.software_detail_panel.set_database(db, self._get_abs_path, self.software_model)
             self._update_scan_button_state()
-            self.refresh_table()
-            self.statusBar().showMessage(f"已打开: {self.db_path}")
-            
+            self._reload_library()
+            save_last_db_path(path)
+            self.statusBar().showMessage(f"已打开：{path}")
+            if create:
+                self._refresh_database()
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"无法打开数据库:\n{e}")
-    
-    def _new_database(self):
-        directory = QFileDialog.getExistingDirectory(
-            self,
-            "选择文献文件夹（将创建新数据库）",
-            self.root_dir
+            QMessageBox.critical(self, "错误", f"无法打开数据库：\n{e}")
+
+    def _open_database(self):
+        if self._library_busy():
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择数据库文件", self.root_dir, "SQLite Database (*.db);;All Files (*)"
         )
+        if path:
+            self._switch_database(path)
+
+    def _new_database(self):
+        from startup_dialog import DEFAULT_DB_NAME, confirm_open_existing
+
+        if self._library_busy():
+            return
+        directory = QFileDialog.getExistingDirectory(self, "选择文献文件夹（将创建新数据库）", self.root_dir)
         if not directory:
             return
-        
-        db_path = os.path.join(directory, 'literature.db')
-        
-        if os.path.exists(db_path):
-            reply = QMessageBox.question(
-                self,
-                "数据库已存在",
-                f"该文件夹下已存在数据库文件：\nliterature.db\n\n请选择：",
-                QMessageBox.Open | QMessageBox.Retry | QMessageBox.Cancel,
-                QMessageBox.Retry
-            )
-            
-            if reply == QMessageBox.Cancel:
-                return
-            elif reply == QMessageBox.Open:
-                self.db_path = db_path
-                self._load_existing_db()
-                return
-            elif reply == QMessageBox.Retry:
-                try:
-                    os.remove(db_path)
-                except Exception as e:
-                    QMessageBox.critical(self, "错误", f"无法删除现有数据库:\n{e}")
-                    return
-        
-        self.db_path = db_path
-        self.root_dir = directory
-        
-        try:
-            from db.database import Database
-            self.db = Database(self.db_path)
-            
-            db_name = os.path.basename(self.db_path)
-            self.setWindowTitle(f"本地 PDF 文献管理器 - {db_name}")
-            
-            self.detail_panel.set_database(self.db, self._get_abs_path)
-            self.patent_detail_panel.set_database(self.db, self._get_abs_path, self.patent_model)
-            self.software_detail_panel.set_database(self.db, self._get_abs_path, self.software_model)
-            self._update_scan_button_state()
-            self.refresh_table()
-            
-            print(f"[DEBUG] _new_database: db={self.db is not None}, root_dir={self.root_dir}")
-            
-            # 直接调用刷新方法来执行扫描
-            self._refresh_database()
-            
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"无法创建数据库:\n{e}")
-    
-    def _close_database(self):
-        reply = QMessageBox.question(
-            self,
-            "关闭数据库",
-            "是否关闭当前数据库？",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
-        )
-        if reply == QMessageBox.No:
+        path = os.path.join(directory, DEFAULT_DB_NAME)
+        exists = os.path.exists(path)
+        if exists and not confirm_open_existing(self, path):
             return
-        
-        self.db = None
-        self.db_path = None
-        self.root_dir = None
-        
-        self.paper_model.update_data([])
-        self.detail_panel.set_database(None, None)
-        self.detail_panel.load_paper(None)
-        self._update_scan_button_state()
-        self.setWindowTitle("本地 PDF 文献管理器")
-        self.statusBar().showMessage("数据库已关闭，请选择打开或新建数据库")
-        
-        import sys
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        from startup_dialog import StartupDialog
+        self._switch_database(path, create=not exists)
+
+    def _close_database(self):
+        from startup_dialog import StartupDialog, save_last_db_path
+
+        if self._library_busy():
+            return
+        reply = QMessageBox.question(
+            self, "关闭数据库", "是否关闭当前数据库？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
         dialog = StartupDialog()
         if dialog.exec() == QDialog.Accepted and dialog.result_path:
-            try:
-                from db.database import Database
-                self.db_path = dialog.result_path
-                self.db = Database(self.db_path)
-                self.root_dir = os.path.dirname(os.path.abspath(self.db_path))
-                
-                db_name = os.path.basename(self.db_path)
-                self.setWindowTitle(f"本地 PDF 文献管理器 - {db_name}")
-                
-                self.detail_panel.set_database(self.db, self._get_abs_path)
-                self.patent_detail_panel.set_database(self.db, self._get_abs_path, self.patent_model)
-                self.software_detail_panel.set_database(self.db, self._get_abs_path, self.software_model)
-                self._update_scan_button_state()
-                self.refresh_table()
-                self.statusBar().showMessage(f"已打开: {self.db_path}")
-                
-                # 如果是新建数据库，触发扫描
-                print(f"[DEBUG] _close_database: is_new_db={dialog.is_new_db}")
-                if dialog.is_new_db:
-                    print("[DEBUG] _close_database: triggering scan")
-                    self._refresh_database()
-                
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"无法打开数据库:\n{e}")
-                self.paper_model.update_data([])
-                self.detail_panel.set_database(None, None)
-                self.detail_panel.load_paper(None)
-                self._update_scan_button_state()
-                self._update_scan_button_state()
+            self._switch_database(dialog.result_path, create=dialog.is_new_db)
         else:
+            save_last_db_path(None)
             self.close()
-    
+
     def _delete_selected_items(self):
         """删除当前选中标签页的选中项目"""
+        if self._scan_in_progress():
+            return
         current_tab = self.tab_widget.currentIndex()
         
         if current_tab == 0:
@@ -2027,6 +1379,11 @@ class MainWindow(QMainWindow):
     
     def _export(self, mode):
         current_tab = self.tab_widget.currentIndex()
+        required_tab = {'bibtex': 0, 'ris': 0, 'patents_csv': 1, 'softwares_csv': 2}.get(mode)
+        if required_tab is not None and current_tab != required_tab:
+            name = self.tab_widget.tabText(required_tab)
+            QMessageBox.information(self, "提示", f"请切换到“{name}”标签页后导出")
+            return
         
         if current_tab == 0:
             selected = self.paper_table_view.selectionModel().selectedRows()
@@ -2105,7 +1462,7 @@ class MainWindow(QMainWindow):
                 content = export_patents_csv(patents)
                 path, _ = QFileDialog.getSaveFileName(self, "保存专利CSV", "patents.csv", "CSV Files (*.csv)")
                 if path:
-                    with open(path, 'w', encoding='utf-8-sig') as f:
+                    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
                         f.write(content)
                     QMessageBox.information(self, "完成", "专利 CSV 已导出")
         
@@ -2141,12 +1498,14 @@ class MainWindow(QMainWindow):
                 content = export_softwares_csv(softwares)
                 path, _ = QFileDialog.getSaveFileName(self, "保存软著CSV", "softwares.csv", "CSV Files (*.csv)")
                 if path:
-                    with open(path, 'w', encoding='utf-8-sig') as f:
+                    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
                         f.write(content)
                     QMessageBox.information(self, "完成", "软著 CSV 已导出")
     
     def _show_add_paper_dialog(self):
         """显示添加论文对话框"""
+        if self._scan_in_progress():
+            return
         if not self.db:
             QMessageBox.warning(self, "警告", "请先打开或创建数据库")
             return
@@ -2221,12 +1580,13 @@ class MainWindow(QMainWindow):
         
         menu = QMenu(self)
         
-        open_action = QAction("打开文件", self)
-        open_action.triggered.connect(lambda: self._context_open_file(table_view, model, item_type))
+        record = model._data[index.row()]
+        open_action = QAction("打开文件", menu)
+        open_action.triggered.connect(lambda: self._open_attachment(record))
         menu.addAction(open_action)
         
-        open_folder_action = QAction("打开所在文件夹", self)
-        open_folder_action.triggered.connect(lambda: self._context_open_folder(table_view, model, item_type))
+        open_folder_action = QAction("打开所在文件夹", menu)
+        open_folder_action.triggered.connect(lambda: self._open_attachment(record, folder=True))
         menu.addAction(open_folder_action)
         
         menu.addSeparator()
@@ -2281,49 +1641,6 @@ class MainWindow(QMainWindow):
         
         menu.exec(table_view.viewport().mapToGlobal(pos))
     
-    def _context_open_file(self, table_view, model, item_type):
-        """右键菜单：打开文件"""
-        indexes = table_view.selectionModel().selectedRows()
-        if not indexes:
-            return
-        row = indexes[0].row()
-        if item_type == 'paper':
-            data = model._data[row]
-            rel_path = data.get('rel_path', '')
-        elif item_type == 'patent':
-            data = model._data[row]
-            rel_path = data.get('pdf_path', '')
-        else:
-            data = model._data[row]
-            rel_path = data.get('pdf_path', '')
-        
-        if rel_path:
-            abs_path = self._get_abs_path(rel_path)
-            if abs_path and os.path.exists(abs_path):
-                os.startfile(abs_path)
-    
-    def _context_open_folder(self, table_view, model, item_type):
-        """右键菜单：打开所在文件夹"""
-        indexes = table_view.selectionModel().selectedRows()
-        if not indexes:
-            return
-        row = indexes[0].row()
-        if item_type == 'paper':
-            data = model._data[row]
-            rel_path = data.get('rel_path', '')
-        elif item_type == 'patent':
-            data = model._data[row]
-            rel_path = data.get('pdf_path', '')
-        else:
-            data = model._data[row]
-            rel_path = data.get('pdf_path', '')
-        
-        if rel_path:
-            abs_path = self._get_abs_path(rel_path)
-            if abs_path and os.path.exists(abs_path):
-                folder = os.path.dirname(abs_path)
-                os.startfile(folder)
-    
     def _context_copy_title(self, table_view, model, item_type):
         """右键菜单：复制标题"""
         indexes = table_view.selectionModel().selectedRows()
@@ -2332,12 +1649,9 @@ class MainWindow(QMainWindow):
         row = indexes[0].row()
         data = model._data[row]
         
-        if item_type == 'paper':
-            title = data.get('title', '')
-        elif item_type == 'patent':
-            title = data.get('patent_name', '')
-        else:
-            title = data.get('software_name', '')
+        title = data.get('title')
+        if item_type == 'software':
+            title = data.get('software_name') or title
         
         if title:
             QApplication.clipboard().setText(title)
@@ -2356,6 +1670,8 @@ class MainWindow(QMainWindow):
     
     def _context_bind_pdf(self, table_view, model):
         """右键菜单：绑定PDF文件到论文"""
+        if self._scan_in_progress():
+            return
         indexes = table_view.selectionModel().selectedRows()
         if not indexes:
             return
@@ -2389,38 +1705,21 @@ class MainWindow(QMainWindow):
             return
         
         try:
-            import hashlib
-            
-            # 计算文件信息
-            with open(pdf_path, 'rb') as f:
-                sha256 = hashlib.sha256(f.read()).hexdigest()
-            
-            stat = os.stat(pdf_path)
-            rel_path = os.path.relpath(pdf_path, self.root_dir)
-            filename = os.path.basename(pdf_path)
-            
-            # 添加或更新PDF记录
-            pdf_id = self.db.upsert_pdf_file(
-                path=rel_path,
-                sha256=sha256,
-                size=stat.st_size,
-                mtime=stat.st_mtime,
-                parse_status='success',
-                filename=filename
-            )
-            
-            # 如果已有关联，先删除旧的关联
-            if existing_path:
-                self.db.unlink_paper_pdfs(paper_id)
-            
-            # 关联论文和PDF
-            self.db.link_paper_pdf(paper_id, pdf_id)
-            
+            from core.scanner import get_file_info, library_path
+
+            pdf = get_file_info(pdf_path)
+            if pdf.get("error"):
+                raise OSError(pdf["error"])
+            pdf["path"] = library_path(pdf_path, self.root_dir)
+            pdf["parse_status"] = "success"
+            filename = pdf["filename"]
+            self.db.save_import(pdf, paper_id=paper_id, replace_path=existing_path)
+
             # 刷新表格
             self.refresh_table()
             
             self.statusBar().showMessage(f"已绑定PDF: {filename}")
-            QMessageBox.information(self, "成功", f"已将PDF文件绑定到论文:\n{paper.get('title', '')[:50]}...")
+            QMessageBox.information(self, "成功", f"已将PDF文件绑定到论文:\n{(paper.get('title') or '(无标题)')[:50]}...")
             
         except Exception as e:
             logger.error(f"Failed to bind PDF: {e}")
@@ -2428,6 +1727,8 @@ class MainWindow(QMainWindow):
     
     def _context_rename_pdf(self, table_view, model):
         """右键菜单：重命名PDF文件"""
+        if self._scan_in_progress():
+            return
         indexes = table_view.selectionModel().selectedRows()
         if not indexes:
             return
@@ -2478,12 +1779,15 @@ class MainWindow(QMainWindow):
             return
         
         try:
-            # 重命名文件
+            from core.scanner import library_path
+
+            new_rel_path = library_path(new_abs_path, self.root_dir)
             os.rename(abs_path, new_abs_path)
-            
-            # 更新数据库中的路径
-            new_rel_path = os.path.relpath(new_abs_path, self.root_dir)
-            self.db.update_pdf_path(rel_path, new_rel_path, new_filename)
+            try:
+                self.db.update_pdf_path(rel_path, new_rel_path, new_filename)
+            except Exception:
+                os.rename(new_abs_path, abs_path)
+                raise
             
             # 刷新表格
             self.refresh_table()
@@ -2494,6 +1798,13 @@ class MainWindow(QMainWindow):
             logger.error(f"Failed to rename PDF: {e}")
             QMessageBox.critical(self, "错误", f"重命名失败: {e}")
     
+    def _refresh_paper_tags(self):
+        self.refresh_table()
+        current = self.detail_panel.current_paper
+        if current:
+            tags = self.db.get_paper_tags(current['id'])
+            self.detail_panel.tag_edit.setText('; '.join(tag['name'] for tag in tags))
+
     def _context_add_tag(self, table_view, model):
         """右键菜单：添加标签"""
         indexes = table_view.selectionModel().selectedRows()
@@ -2508,6 +1819,7 @@ class MainWindow(QMainWindow):
                 paper_id = model._data[row].get('id')
                 if paper_id:
                     self.db.add_tag_to_paper(paper_id, tag_id)
+            self._refresh_paper_tags()
             self.statusBar().showMessage(f"已添加标签: {tag_name}")
     
     def _context_manage_tags(self, table_view, model):
@@ -2520,6 +1832,7 @@ class MainWindow(QMainWindow):
         if paper_id:
             dialog = TagManagerDialog(self.db, paper_id, self)
             dialog.exec()
+            self._refresh_paper_tags()
     
     def _context_quick_add_tag(self, table_view, model, tag_id):
         """右键菜单：快速添加标签"""
@@ -2529,6 +1842,7 @@ class MainWindow(QMainWindow):
             paper_id = model._data[row].get('id')
             if paper_id:
                 self.db.add_tag_to_paper(paper_id, tag_id)
+        self._refresh_paper_tags()
         self.statusBar().showMessage("标签已添加")
     
     def _show_journal_impact_factors(self):
@@ -2574,6 +1888,8 @@ class MainWindow(QMainWindow):
         """建立全文索引"""
         import fitz
         
+        if self._scan_in_progress():
+            return
         stats = self.db.get_fulltext_stats()
         unindexed = self.db.get_unindexed_pdfs()
         
@@ -2609,17 +1925,13 @@ class MainWindow(QMainWindow):
             
             try:
                 abs_path = self._get_abs_path(pdf['path'])
-                if abs_path and os.path.exists(abs_path):
-                    doc = fitz.open(abs_path)
-                    text_parts = []
-                    for page in doc:
-                        text_parts.append(page.get_text())
-                    doc.close()
-                    
-                    content = '\n'.join(text_parts)
-                    if content.strip():
-                        self.db.save_fulltext(pdf['id'], content)
-                        indexed += 1
+                with fitz.open(abs_path) as doc:
+                    content = '\n'.join(page.get_text() for page in doc)
+                if content.strip():
+                    self.db.save_fulltext(pdf['id'], content)
+                    indexed += 1
+                else:
+                    failed += 1
             except Exception as e:
                 failed += 1
                 logger.error(f"索引失败 {pdf['path']}: {e}")
@@ -2631,7 +1943,6 @@ class MainWindow(QMainWindow):
             f"成功索引: {indexed} 个文件\n"
             f"失败: {failed} 个文件"
         )
-        dialog.exec()
 
 
 class PreferencesDialog(QDialog):
@@ -3720,10 +3031,7 @@ class FulltextSearchDialog(QDialog):
     def _open_file(self, index):
         row = index.row()
         rel_path = self.result_table.item(row, 0).data(Qt.UserRole)
-        if rel_path:
-            abs_path = os.path.join(self.root_dir, rel_path) if not os.path.isabs(rel_path) else rel_path
-            if os.path.exists(abs_path):
-                os.startfile(abs_path)
+        open_local_path(self, os.path.join(self.root_dir, rel_path) if rel_path else None)
 
 
 class TagManagerDialog(QDialog):
@@ -3949,7 +3257,7 @@ class PaperDetailViewDialog(QDialog):
         self.abstract_edit.setPlainText(self.current_paper.get('abstract') or '')
         self.notes_edit.setPlainText(self.current_paper.get('notes') or '')
         
-        self.status_label.setText(f"当前: {self.current_paper.get('title', '')[:50]}")
+        self.status_label.setText(f"当前: {(self.current_paper.get('title') or '(无标题)')[:50]}")
     
     def _open_paper_pdf(self, item):
         """双击打开论文PDF"""
@@ -3964,17 +3272,8 @@ class PaperDetailViewDialog(QDialog):
             self.status_label.setStyleSheet("color: orange;")
             return
         
-        abs_path = os.path.join(self.root_dir, file_path) if not os.path.isabs(file_path) else file_path
-        if os.path.exists(abs_path):
-            try:
-                os.startfile(abs_path)
-            except Exception as e:
-                self.status_label.setText(f"打开失败: {e}")
-                self.status_label.setStyleSheet("color: red;")
-        else:
-            self.status_label.setText(f"文件不存在: {abs_path}")
-            self.status_label.setStyleSheet("color: red;")
-    
+        open_local_path(self, os.path.join(self.root_dir, file_path))
+
     def _extract_abstract(self):
         if not self.current_paper:
             return

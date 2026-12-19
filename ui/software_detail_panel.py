@@ -1,32 +1,15 @@
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, 
-                                QTextEdit, QPushButton, QLabel, QFileDialog, QMessageBox,
+                                QTextEdit, QPushButton, QLabel, QMessageBox,
                                 QGroupBox, QComboBox, QFrame)
-from PySide6.QtCore import Qt, Signal, QThread
-from PySide6.QtGui import QPainter, QPen, QBrush, QColor
+from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtGui import QPainter, QPen, QBrush
 from typing import Dict, Any, Callable, Optional
 import os
 import logging
 
+from ui.ocr_worker import finish_ocr, start_ocr
+
 logger = logging.getLogger(__name__)
-
-
-class SoftwareOCRThread(QThread):
-    """软著证书OCR识别线程"""
-    finished = Signal(str)
-    error = Signal(str)
-    
-    def __init__(self, pdf_path: str):
-        super().__init__()
-        self.pdf_path = pdf_path
-    
-    def run(self):
-        try:
-            from core.ocr import ocr_pdf_page
-            result = ocr_pdf_page(self.pdf_path, page_num=0)
-            self.finished.emit(result)
-        except Exception as e:
-            logger.error(f"OCR failed: {e}")
-            self.error.emit(str(e))
 
 
 class SoftwareValidationIndicator(QFrame):
@@ -117,10 +100,6 @@ class SoftwareDetailPanel(QWidget):
         self.title_edit.setMaximumHeight(60)
         self.title_edit.setPlaceholderText("软件名称（根据证书自动提取）")
         form_layout.addRow("软件名称:", self.title_edit)
-        
-        self.software_name_edit = QLineEdit()
-        self.software_name_edit.setPlaceholderText("软件全称（与证书一致）")
-        self.software_name_edit.setVisible(False)  # 隐藏，用title_edit代替
         
         self.registration_number_edit = QLineEdit()
         self.registration_number_edit.setPlaceholderText("登记号")
@@ -224,25 +203,13 @@ class SoftwareDetailPanel(QWidget):
                 "https://aistudio.baidu.com/paddleocr")
             return
         
-        self.ocr_in_progress = True
-        self.ocr_btn.setEnabled(False)
-        self.ocr_btn.setText("识别中...")
-        self.status_label.setText("OCR识别中，请稍候...")
-        self.status_label.setStyleSheet("color: blue;")
-        self.ocr_result.setPlainText("正在调用OCR服务...")
-        
-        abs_path = self.get_abs_path(file_path) if self.get_abs_path else file_path
-        self.ocr_thread = SoftwareOCRThread(abs_path)
-        self.ocr_thread.finished.connect(self._on_ocr_finished)
-        self.ocr_thread.error.connect(self._on_ocr_error)
-        self.ocr_thread.start()
-    
-    def _on_ocr_finished(self, result: str):
-        """OCR完成回调"""
-        self.ocr_in_progress = False
-        self.ocr_btn.setEnabled(True)
-        self.ocr_btn.setText("触发OCR")
-        
+        start_ocr(self, self.current_software)
+
+    @Slot()
+    def _on_ocr_finished(self):
+        result = finish_ocr(self, self.current_software)
+        if result is None:
+            return
         self.ocr_result.setPlainText(result)
         
         if result.startswith("[OCR Error]"):
@@ -256,15 +223,6 @@ class SoftwareDetailPanel(QWidget):
             self.status_label.setText(f"OCR成功，识别 {char_count} 字符，点击'解析文本'")
             self.status_label.setStyleSheet("color: green;")
             self._parse_ocr_text()
-    
-    def _on_ocr_error(self, error: str):
-        """OCR错误回调"""
-        self.ocr_in_progress = False
-        self.ocr_btn.setEnabled(True)
-        self.ocr_btn.setText("触发OCR")
-        self.status_label.setText(f"OCR错误: {error}")
-        self.status_label.setStyleSheet("color: red;")
-        self.ocr_result.setPlainText(f"[OCR Error] {error}")
     
     def _parse_ocr_text(self):
         """解析OCR文本并自动应用到表单"""
@@ -285,7 +243,7 @@ class SoftwareDetailPanel(QWidget):
     
     def _extract_from_ocr(self, text: str) -> Dict:
         """从OCR文本中提取软著信息"""
-        from core.extractor import extract_software_info_from_text, is_software_info_complete
+        from core.extractor import extract_software_info_from_text
         import re
         
         cleaned_text = re.sub(r'<[^>]+>', '', text)
@@ -315,7 +273,7 @@ class SoftwareDetailPanel(QWidget):
         not_found = []
         
         field_mapping = [
-            ('software_name', self.software_name_edit, "软件名称"),
+            ('software_name', self.title_edit, "软件名称"),
             ('version', self.version_edit, "版本号"),
             ('registration_number', self.registration_number_edit, "登记号"),
             ('copyright_holder', self.copyright_holder_edit, "著作权人"),
@@ -323,15 +281,25 @@ class SoftwareDetailPanel(QWidget):
         ]
         
         for key, edit_field, display_name in field_mapping:
-            extracted_value = extracted.get(key, '').strip()
-            current_value = edit_field.text().strip()
+            extracted_value = str(extracted.get(key) or '').strip()
+            if edit_field is self.title_edit:
+                current_value = edit_field.toPlainText().strip()
+                # 未识别名称时，导入流程会以证书文件名占位。
+                record = self.current_software or {}
+                if not record.get('software_name') and current_value == os.path.basename(record.get('file_path') or ''):
+                    current_value = ''
+            else:
+                current_value = edit_field.text().strip()
             
             if not extracted_value:
                 not_found.append(display_name)
             elif current_value:
                 skipped.append(f"{display_name}(已有: {current_value[:20]}...)")
             else:
-                edit_field.setText(extracted_value)
+                if edit_field is self.title_edit:
+                    edit_field.setPlainText(extracted_value)
+                else:
+                    edit_field.setText(extracted_value)
                 applied.append(display_name)
         
         messages = []
@@ -357,19 +325,20 @@ class SoftwareDetailPanel(QWidget):
     
     def load_software(self, software: Optional[Dict[str, Any]]):
         self.current_software = software
+        self.ocr_result.clear()
+        self.parsed_data = None
+        self.status_label.setText("点击'触发OCR'识别证书内容")
+        self.status_label.setStyleSheet("color: gray;")
         
         if not software:
             self.title_edit.clear()
-            self.software_name_edit.clear()
+            self.rights_scope_combo.setCurrentIndex(0)
             self.registration_number_edit.clear()
             self.version_edit.clear()
             self.copyright_holder_edit.clear()
             self.development_date_edit.clear()
-            self.ocr_result.clear()
             self.url_edit.clear()
             self.tag_edit.clear()
-            self.status_label.setText("点击'触发OCR'识别证书内容")
-            self.status_label.setStyleSheet("color: gray;")
             self.save_btn.setEnabled(False)
             self.delete_btn.setEnabled(False)
             return
@@ -378,16 +347,15 @@ class SoftwareDetailPanel(QWidget):
         self.delete_btn.setEnabled(True)
         
         self.title_edit.setPlainText(software.get('software_name', '') or software.get('title', ''))
-        self.software_name_edit.setText(software.get('software_name', ''))
         self.registration_number_edit.setText(software.get('registration_number', ''))
         self.version_edit.setText(software.get('version', ''))
         self.copyright_holder_edit.setText(software.get('copyright_holder', ''))
         self.development_date_edit.setText(software.get('development_date', ''))
         
-        rights_scope = software.get('rights_scope', '全部权利')
-        idx = self.rights_scope_combo.findText(rights_scope)
-        if idx >= 0:
-            self.rights_scope_combo.setCurrentIndex(idx)
+        rights_scope = software.get('rights_scope') or '全部权利'
+        if self.rights_scope_combo.findText(rights_scope) < 0:
+            self.rights_scope_combo.addItem(rights_scope)
+        self.rights_scope_combo.setCurrentText(rights_scope)
         
         self.url_edit.setText(software.get('url', ''))
         
@@ -401,25 +369,23 @@ class SoftwareDetailPanel(QWidget):
             return
         
         try:
+            name = self.title_edit.toPlainText().strip()
             self.db.update_software(
                 self.current_software['id'],
-                software_name=self.software_name_edit.text().strip(),
-                title=self.title_edit.toPlainText().strip(),
+                software_name=name,
+                title=name,
                 registration_number=self.registration_number_edit.text().strip(),
                 version=self.version_edit.text().strip(),
                 copyright_holder=self.copyright_holder_edit.text().strip(),
                 development_date=self.development_date_edit.text().strip(),
-                rights_scope=self.rights_scope_combo.currentText(),
-                abstract="",
-                url=self.url_edit.text().strip()
+                rights_scope=self.rights_scope_combo.currentText()
             )
             
             # 保存标签
             tag_names = [t.strip() for t in self.tag_edit.text().split(';') if t.strip()]
             self.db.set_software_tags(self.current_software['id'], tag_names)
             
-            softwares = self.db.get_all_softwares()
-            self.software_model.update_data(softwares)
+            self.data_changed.emit(self.current_software['id'])
             
             self.status_label.setText("软著信息已保存")
             self.status_label.setStyleSheet("color: green;")

@@ -1,11 +1,14 @@
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, 
+from PySide6.QtWidgets import (QWidget, QHBoxLayout, QFormLayout, QLineEdit,
                                 QTextEdit, QPushButton, QLabel, QFileDialog, QMessageBox,
                                 QGroupBox, QComboBox, QFrame, QVBoxLayout)
-from PySide6.QtCore import Qt, Signal, QThread
-from PySide6.QtGui import QFont, QColor, QPalette, QPainter, QPen, QBrush
+from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtGui import QPainter, QPen, QBrush
 from typing import Dict, Any, Callable, Optional
 import os
 import logging
+
+from ui.file_opener import open_local_path
+from ui.ocr_worker import finish_ocr, start_ocr
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -68,25 +71,6 @@ class PatentValidationIndicator(QFrame):
             painter.setBrush(QBrush(Qt.white, Qt.SolidPattern))
             painter.drawLine(8, 8, 16, 16)
             painter.drawLine(16, 8, 8, 16)
-
-
-class PatentOCRThread(QThread):
-    """专利证书OCR识别线程"""
-    finished = Signal(str)
-    error = Signal(str)
-    
-    def __init__(self, pdf_path: str):
-        super().__init__()
-        self.pdf_path = pdf_path
-    
-    def run(self):
-        try:
-            from core.ocr import ocr_pdf_page
-            result = ocr_pdf_page(self.pdf_path, page_num=0)
-            self.finished.emit(result)
-        except Exception as e:
-            logger.error(f"OCR failed: {e}")
-            self.error.emit(str(e))
 
 
 class PatentDetailPanel(QWidget):
@@ -264,6 +248,10 @@ class PatentDetailPanel(QWidget):
     
     def load_patent(self, patent: Optional[Dict[str, Any]]):
         self.current_patent = patent
+        self.ocr_result.clear()
+        self.parsed_data = None
+        self.status_label.setText("点击'触发OCR'识别证书内容")
+        self.status_label.setStyleSheet("color: gray;")
         
         if not patent:
             self.title_edit.clear()
@@ -278,9 +266,6 @@ class PatentDetailPanel(QWidget):
             self.url_edit.clear()
             self.file_path_edit.clear()
             self.tag_edit.clear()
-            self.ocr_result.clear()
-            self.status_label.setText("点击'触发OCR'识别证书内容")
-            self.status_label.setStyleSheet("color: gray;")
             self.open_file_btn.setEnabled(False)
             self.save_btn.setEnabled(False)
             self.delete_btn.setEnabled(False)
@@ -291,10 +276,10 @@ class PatentDetailPanel(QWidget):
         
         self.title_edit.setText(patent.get('title', ''))
         
-        patent_type = patent.get('patent_type', '发明')
-        idx = self.patent_type_combo.findText(patent_type)
-        if idx >= 0:
-            self.patent_type_combo.setCurrentIndex(idx)
+        patent_type = patent.get('patent_type') or '发明'
+        if self.patent_type_combo.findText(patent_type) < 0:
+            self.patent_type_combo.addItem(patent_type)
+        self.patent_type_combo.setCurrentText(patent_type)
         
         self.patent_number_edit.setText(patent.get('patent_number', ''))
         if patent.get('patent_number'):
@@ -346,25 +331,13 @@ class PatentDetailPanel(QWidget):
                 "https://aistudio.baidu.com/paddleocr")
             return
         
-        self.ocr_in_progress = True
-        self.ocr_btn.setEnabled(False)
-        self.ocr_btn.setText("识别中...")
-        self.status_label.setText("OCR识别中，请稍候...")
-        self.status_label.setStyleSheet("color: blue;")
-        self.ocr_result.setPlainText("正在调用OCR服务...")
-        
-        abs_path = self.get_abs_path(file_path) if self.get_abs_path else file_path
-        self.ocr_thread = PatentOCRThread(abs_path)
-        self.ocr_thread.finished.connect(self._on_ocr_finished)
-        self.ocr_thread.error.connect(self._on_ocr_error)
-        self.ocr_thread.start()
-    
-    def _on_ocr_finished(self, result: str):
-        """OCR完成回调"""
-        self.ocr_in_progress = False
-        self.ocr_btn.setEnabled(True)
-        self.ocr_btn.setText("触发OCR")
-        
+        start_ocr(self, self.current_patent)
+
+    @Slot()
+    def _on_ocr_finished(self):
+        result = finish_ocr(self, self.current_patent)
+        if result is None:
+            return
         self.ocr_result.setPlainText(result)
         
         if result.startswith("[OCR Error]"):
@@ -379,15 +352,6 @@ class PatentDetailPanel(QWidget):
             self.status_label.setStyleSheet("color: green;")
             # 自动解析
             self._parse_ocr_text()
-    
-    def _on_ocr_error(self, error: str):
-        """OCR错误回调"""
-        self.ocr_in_progress = False
-        self.ocr_btn.setEnabled(True)
-        self.ocr_btn.setText("触发OCR")
-        self.status_label.setText(f"OCR错误: {error}")
-        self.status_label.setStyleSheet("color: red;")
-        self.ocr_result.setPlainText(f"[OCR Error] {error}")
     
     def _parse_ocr_text(self):
         """解析OCR文本并自动应用到表单"""
@@ -520,14 +484,8 @@ class PatentDetailPanel(QWidget):
             return
         
         abs_path = self.get_abs_path(file_path) if self.get_abs_path else file_path
-        if abs_path and os.path.exists(abs_path):
-            try:
-                os.startfile(abs_path)
-            except Exception as e:
-                QMessageBox.warning(self, "错误", f"无法打开文件: {e}")
-        else:
-            QMessageBox.warning(self, "错误", f"文件不存在: {abs_path}")
-    
+        open_local_path(self, abs_path)
+
     def _save(self):
         if not self.db or not self.current_patent:
             return
@@ -542,16 +500,13 @@ class PatentDetailPanel(QWidget):
                 inventors=self.inventors_edit.text().strip(),
                 patentee=self.patentee_edit.text().strip(),
                 application_date=self.application_date_edit.text().strip(),
-                grant_date=self.grant_date_edit.text().strip(),
-                url=self.url_edit.text().strip(),
-                file_path=self.file_path_edit.text().strip())
+                grant_date=self.grant_date_edit.text().strip())
             
             # 保存标签
             tag_names = [t.strip() for t in self.tag_edit.text().split(';') if t.strip()]
             self.db.set_patent_tags(self.current_patent['id'], tag_names)
             
-            patents = self.db.get_all_patents()
-            self.patent_model.update_data(patents)
+            self.data_changed.emit(self.current_patent['id'])
             
             self.status_label.setText("专利信息已保存")
             self.status_label.setStyleSheet("color: green;")

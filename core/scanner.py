@@ -45,7 +45,7 @@ def is_path_excluded(path: str, root_dir: str, excluded_folders: List[str]) -> b
     return False
 
 
-def compute_sha256(file_path: str) -> str:
+def compute_sha256(file_path: str | Path) -> str:
     sha256_hash = hashlib.sha256()
     try:
         with open(file_path, "rb") as f:
@@ -134,3 +134,145 @@ def compare_file_changes(existing_info: Dict, new_info: Dict) -> bool:
     return (existing_info.get('sha256') != new_info.get('sha256') or
             existing_info.get('size') != new_info.get('size') or
             existing_info.get('mtime') != new_info.get('mtime'))
+
+
+def library_path(path: str, root_dir: str) -> str:
+    """按数据库所在目录保存路径。Windows 跨盘时保留绝对路径。"""
+    try:
+        return os.path.relpath(path, root_dir)
+    except ValueError:
+        return os.path.abspath(path)
+
+
+def copy_dropped_pdf(path: str, root_dir: str, db=None) -> str:
+    """库内文件直接使用。外部同名文件复用相同内容的副本，避免覆盖其他文件。"""
+    import shutil
+    from itertools import count
+
+    source = Path(path).resolve(strict=True)
+    root = Path(root_dir).resolve()
+    if source.is_relative_to(root):
+        return str(source)
+
+    digest = None
+    if db is not None:
+        digest = compute_sha256(source)
+        duplicate = db.get_paper_by_pdf_sha256(digest)
+        if duplicate:
+            # 旧附件可能已移动或替换，复用之前先检查库内的实际文件。
+            saved = (root / duplicate["file_path"]).resolve()
+            if saved.is_relative_to(root) and saved.is_file() and compute_sha256(saved) == digest:
+                return str(saved)
+
+    for counter in count():
+        target = root / (source.name if counter == 0 else f"{source.stem}_{counter}{source.suffix}")
+        if db is not None and not target.exists():
+            # 附件暂时缺失时，不能把同名的另一篇论文绑定到旧条目。
+            reserved = db.get_pdf_by_path(target.name)
+            if reserved and reserved["sha256"] != digest and db.get_paper_by_pdf_path(target.name):
+                continue
+        try:
+            output = target.open("xb")
+        except FileExistsError:
+            if not target.is_symlink() and target.is_file() and target.stat().st_size == source.stat().st_size:
+                digest = digest or compute_sha256(source)
+                if compute_sha256(target) == digest:
+                    return str(target)
+            continue
+        try:
+            with output, source.open("rb") as stream:
+                shutil.copyfileobj(stream, output)
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
+        return str(target)
+
+
+def _paper_metadata(meta: Dict, filename: str) -> Tuple[Dict, str]:
+    """只采纳达到自动匹配阈值的远程结果，离线时保留 PDF 本地信息。"""
+    from config import DOI_MATCH_THRESHOLD
+    from core.doi import normalize_doi
+    from core.extractor import generate_bibtex_key, needs_ocr
+    from core.resolver import detect_publication_type, resolve_doi
+
+    fields = {key: meta.get(key) for key in ("title", "authors", "year", "venue", "doi", "url")}
+    if needs_ocr(meta.get("text", "")):
+        fields["title"] = fields["title"] or filename
+        return fields, "needs_ocr"
+
+    try:
+        doi, confidence, source, candidate = resolve_doi(fields)
+    except Exception as exc:
+        logger.warning("Failed to resolve DOI for %s: %s", filename, exc)
+        doi, confidence, source, candidate = None, 0, "none", {}
+
+    status = "needs_review"
+    doi = normalize_doi(doi)
+    if doi and confidence >= DOI_MATCH_THRESHOLD and (
+            not fields["doi"] or fields["doi"].casefold() == doi.casefold()):
+        fields["doi"] = doi
+        for key in ("title", "authors", "year", "venue", "url", "volume", "issue", "pages"):
+            if candidate.get(key):
+                fields[key] = candidate[key]
+        status = "success"
+
+    fields["title"] = fields["title"] or filename
+    fields["source"] = source
+    fields["confidence"] = confidence
+    fields["publication_type"] = detect_publication_type(fields["venue"])
+    venue = (fields["venue"] or "").lower()
+    if any(kw in venue for kw in ("proceedings", "conference", "ccs", "ndss", "symposium")):
+        fields["entry_type"] = "inproceedings"
+    fields["bibtex_key"] = generate_bibtex_key(fields)
+    return fields, status
+
+
+def import_paper(db, path: str, rel_path: str) -> Optional[int]:
+    """扫描和拖入共用。返回新增/更新的论文 ID，内容未变化则返回 None。"""
+    from core.doi import normalize_doi
+    from core.extractor import extract_metadata_from_pdf, needs_ocr
+
+    info = get_file_info(path)
+    if info.get("error"):
+        raise OSError(info["error"])
+
+    existing = db.get_pdf_by_path(rel_path)
+    linked = db.get_paper_by_pdf_path(rel_path) if existing else None
+    if (linked and existing["sha256"] == info["sha256"]
+            and existing["parse_status"] not in ("failed", "pending")):
+        return None
+
+    info["path"] = rel_path
+    try:
+        # 同一份 PDF 的副本沿用已有条目，仍记录各自的附件路径。
+        if not linked:
+            duplicate = db.get_paper_by_pdf_sha256(info["sha256"])
+            if duplicate:
+                info["parse_status"] = duplicate["parse_status"]
+                return db.save_import(info, paper_id=duplicate["id"])
+
+        meta = extract_metadata_from_pdf(path)
+        if meta.get("error"):
+            raise ValueError(meta["error"])
+
+        # 同一路径内容发生变化时只刷新附件信息，保留已有编目和人工修改。
+        # 已有 DOI 的新附件同样只建立关联，避免 upsert 覆盖原条目。
+        paper = linked or db.get_paper_by_doi(meta.get("doi"))
+        if paper:
+            if needs_ocr(meta.get("text", "")):
+                status = "needs_ocr"
+            elif meta.get("doi") and meta["doi"].casefold() == (normalize_doi(paper.get("doi")) or "").casefold():
+                status = "success"
+            else:
+                status = "needs_review"
+        else:
+            fields, status = _paper_metadata(meta, info["filename"])
+
+        info["parse_status"] = status
+        if paper:
+            return db.save_import(info, paper_id=paper["id"])
+        return db.save_import(info, fields=fields)
+    except Exception as exc:
+        info.update(parse_status="failed", parse_error=str(exc)[:500])
+        db.upsert_pdf_file(**info)
+        raise

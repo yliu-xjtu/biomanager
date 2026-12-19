@@ -1,8 +1,11 @@
 import sqlite3
 import os
 import logging
-from contextlib import contextmanager
-from typing import Optional, List, Tuple, Dict, Any
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Optional, List, Dict, Any
+
+from core.doi import normalize_doi
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -13,10 +16,16 @@ class Database:
         self.init_db()
     
     def get_connection(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
     
     @contextmanager
-    def connection(self):
+    def connection(self, existing=None):
+        if existing is not None:
+            # 外层负责提交、回滚和关闭，供论文、附件、关联三步共用同一事务。
+            yield existing
+            return
         conn = self.get_connection()
         try:
             yield conn
@@ -29,137 +38,129 @@ class Database:
             conn.close()
     
     def init_db(self):
-        schema_path = os.path.join(os.path.dirname(__file__), 'schema.sql')
-        if os.path.exists(schema_path):
-            with open(schema_path, 'r', encoding='utf-8') as f:
-                schema = f.read()
-            with self.connection() as conn:
-                conn.executescript(schema)
-        else:
-            logger.warning("schema.sql not found, using inline schema")
-        
-        # 迁移：检查并添加缺失的列（每次打开都检查）
+        schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+        # 先补旧库字段，再建依赖这些字段的索引。迁移任一步失败均回滚。
+        migrations = {
+            "papers": {
+                "impact_factor": "REAL", "volume": "TEXT", "issue": "TEXT", "pages": "TEXT",
+                "publication_type": "TEXT DEFAULT 'journal'", "abstract": "TEXT", "notes": "TEXT",
+                "sort_order": "INTEGER DEFAULT 0",
+            },
+            "journal_impact_factors": {"impact_factor": "REAL"},
+            "tags": {"category": "TEXT DEFAULT 'paper'"},
+            "patents": {"grant_number": "TEXT", "sort_order": "INTEGER DEFAULT 0"},
+            "softwares": {"software_name": "TEXT", "sort_order": "INTEGER DEFAULT 0"},
+        }
         with self.connection() as conn:
-            cursor = conn.execute("PRAGMA table_info(papers)")
-            columns = [row[1] for row in cursor.fetchall()]
-            
-            new_columns = {
-                'impact_factor': 'REAL',
-                'volume': 'TEXT',
-                'issue': 'TEXT',
-                'pages': 'TEXT',
-                'publication_type': 'TEXT DEFAULT "journal"'
-            }
-            
-            for col, type_ in new_columns.items():
-                if col not in columns:
-                    try:
-                        conn.execute(f"ALTER TABLE papers ADD COLUMN {col} {type_}")
-                        logger.info(f"Added {col} column to papers table")
-                    except:
-                        pass
-            
-            cursor = conn.execute("PRAGMA table_info(journal_impact_factors)")
-            columns = [row[1] for row in cursor.fetchall()]
-            if 'impact_factor' not in columns:
-                conn.execute("ALTER TABLE journal_impact_factors ADD COLUMN impact_factor REAL")
-                logger.info("Added impact_factor column to journal_impact_factors table")
-            
-            # 迁移tags表添加category字段
-            cursor = conn.execute("PRAGMA table_info(tags)")
-            columns = [row[1] for row in cursor.fetchall()]
-            if 'category' not in columns:
-                try:
-                    conn.execute("ALTER TABLE tags ADD COLUMN category TEXT DEFAULT 'paper'")
-                    logger.info("Added category column to tags table")
-                except:
-                    pass
-            
-            # 检查patents表是否存在，不存在则创建
-            cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='patents'")
-            if cursor.fetchone() is None:
-                logger.info("Creating patents and softwares tables...")
-            
-            # 迁移：为patents表添加grant_number字段（授权公告号）
-            cursor = conn.execute("PRAGMA table_info(patents)")
-            columns = [row[1] for row in cursor.fetchall()]
-            if 'grant_number' not in columns:
-                try:
-                    conn.execute("ALTER TABLE patents ADD COLUMN grant_number TEXT")
-                    logger.info("Added grant_number column to patents table")
-                except Exception as e:
-                    logger.warning(f"Failed to add grant_number column: {e}")
-            
-            # 检查softwares表是否存在
-            cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='softwares'")
-            if cursor.fetchone() is None:
-                conn.execute("""
-                    CREATE TABLE softwares (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        software_name TEXT,
-                        title TEXT,
-                        registration_number TEXT,
-                        version TEXT,
-                        copyright_holder TEXT,
-                        development_date TEXT,
-                        rights_scope TEXT,
-                        abstract TEXT,
-                        url TEXT,
-                        file_path TEXT,
-                        tags TEXT,
-                        confidence REAL DEFAULT 100,
-                        created_at INTEGER,
-                        updated_at INTEGER
-                    )
-                """)
-                logger.info("Created softwares table")
-            
-            # 迁移：为softwares表添加software_name字段
-            cursor = conn.execute("PRAGMA table_info(softwares)")
-            columns = [row[1] for row in cursor.fetchall()]
-            if 'software_name' not in columns:
-                try:
-                    conn.execute("ALTER TABLE softwares ADD COLUMN software_name TEXT")
-                    logger.info("Added software_name column to softwares table")
-                except Exception as e:
-                    logger.warning(f"Failed to add software_name column: {e}")
-            
-            # 迁移：为papers, patents, softwares表添加sort_order字段
-            for table in ['papers', 'patents', 'softwares']:
-                cursor = conn.execute(f"PRAGMA table_info({table})")
-                columns = [row[1] for row in cursor.fetchall()]
-                if 'sort_order' not in columns:
-                    try:
-                        conn.execute(f"ALTER TABLE {table} ADD COLUMN sort_order INTEGER DEFAULT 0")
-                        logger.info(f"Added sort_order column to {table} table")
-                    except Exception as e:
-                        logger.warning(f"Failed to add sort_order column to {table}: {e}")
-            
-            # 迁移：为papers表添加abstract和notes字段
-            cursor = conn.execute("PRAGMA table_info(papers)")
-            columns = [row[1] for row in cursor.fetchall()]
-            for col in ['abstract', 'notes']:
-                if col not in columns:
-                    try:
-                        conn.execute(f"ALTER TABLE papers ADD COLUMN {col} TEXT")
-                        logger.info(f"Added {col} column to papers table")
-                    except Exception as e:
-                        logger.warning(f"Failed to add {col} column to papers: {e}")
-            
-            logger.info("Database initialized")
-    
-    def get_all_papers(self) -> List[Dict[str, Any]]:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )}
+            if tables and not {"papers", "pdf_files", "paper_files"}.issubset(tables):
+                raise ValueError("该文件不是有效的 BioManager 文献库")
+            statements = ["BEGIN IMMEDIATE;"]
+            for table, additions in migrations.items():
+                if table not in tables:
+                    continue
+                columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for name, definition in additions.items():
+                    if name not in columns:
+                        statements.append(f"ALTER TABLE {table} ADD COLUMN {name} {definition};")
+            statements.append(schema)
+            conn.executescript("\n".join(statements))
+            # 避免将缺少关键字段的数据库交给编辑面板，校验失败会撤销迁移。
+            with closing(sqlite3.connect(":memory:")) as reference:
+                reference.executescript(schema)
+                for (table,) in reference.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                    required = {r[1] for r in reference.execute(f"PRAGMA table_info({table})")}
+                    actual = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                    if not required.issubset(actual):
+                        raise ValueError(f"数据库中的 {table} 表缺少必需字段")
+
+    def _list_papers(self, tag_id=None, tag_name=None):
+        # 一篇论文可挂接多个文件。列表只显示一行，导出仍保留全部路径。
+        sql = """
+            SELECT p.*, f.path AS file_path, f.filename AS file_name, f.parse_status, f.sha256
+            FROM papers p
+            LEFT JOIN paper_files pf ON pf.paper_id = p.id
+            LEFT JOIN pdf_files f ON f.id = pf.pdf_file_id
+        """
+        params = ()
+        if tag_id is not None or tag_name is not None:
+            sql += " JOIN paper_tags pt ON p.id = pt.paper_id"
+            if tag_id is not None:
+                sql += " WHERE pt.tag_id = ?"
+                params = (tag_id,)
+            else:
+                sql += " JOIN tags t ON t.id = pt.tag_id WHERE t.name = ?"
+                params = (tag_name,)
+        sql += " ORDER BY p.sort_order, p.updated_at DESC, p.id, f.id"
+        root = os.path.dirname(os.path.abspath(self.db_path))
+        papers = {}
         with self.connection() as conn:
             conn.row_factory = sqlite3.Row
-            cursor = conn.execute("""
-                SELECT p.*, f.path as file_path, f.filename as file_name, f.parse_status, f.sha256
-                FROM papers p
-                LEFT JOIN paper_files pf ON p.id = pf.paper_id
-                LEFT JOIN pdf_files f ON pf.pdf_file_id = f.id
-                ORDER BY p.sort_order ASC, p.updated_at DESC
-            """)
-            return [dict(row) for row in cursor.fetchall()]
-    
+            for row in conn.execute(sql, params):
+                previous = papers.get(row["id"])
+                if previous is not None:
+                    # 仅多附件时检查文件是否存在，避免改名后仍指向已失效路径。
+                    path = previous["file_path"]
+                    if path and os.path.isfile(os.path.join(root, path)):
+                        continue
+                papers[row["id"]] = dict(row)
+        return list(papers.values())
+
+    def get_all_papers(self) -> List[Dict[str, Any]]:
+        return self._list_papers()
+
+    @staticmethod
+    def _find_doi(conn, doi):
+        # 旧版本将 OpenAlex 返回的完整 URL 存在 doi 列，保留原记录及其关联。
+        variants = [prefix + doi for prefix in (
+            "", "https://doi.org/", "http://doi.org/", "https://dx.doi.org/",
+            "http://dx.doi.org/", "doi:", "doi: ",
+        )]
+        placeholders = ", ".join("?" for _ in variants)
+        return conn.execute(
+            f"SELECT * FROM papers WHERE doi COLLATE NOCASE IN ({placeholders}) "
+            "ORDER BY doi = ? DESC, id LIMIT 1", (*variants, doi)
+        ).fetchone()
+
+    def get_paper_by_doi(self, doi: Optional[str]) -> Optional[Dict[str, Any]]:
+        doi = normalize_doi(doi)
+        if not doi:
+            return None
+        with self.connection() as conn:
+            conn.row_factory = sqlite3.Row
+            row = self._find_doi(conn, doi)
+            return dict(row) if row else None
+
+    def get_paper_by_pdf_path(self, path: str) -> Optional[Dict[str, Any]]:
+        return self._linked_paper("path", path)
+
+    def get_paper_by_pdf_sha256(self, sha256: str) -> Optional[Dict[str, Any]]:
+        return self._linked_paper("sha256", sha256) if sha256 else None
+
+    def _linked_paper(self, field: str, value: str) -> Optional[Dict[str, Any]]:
+        match = {
+            "path": "f.path = ?",
+            "sha256": "f.sha256 = ? AND f.parse_status NOT IN ('failed', 'pending')",
+        }[field]
+        with self.connection() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(f"""
+                SELECT p.*, f.path AS file_path, f.parse_status FROM pdf_files f
+                JOIN paper_files pf ON pf.pdf_file_id = f.id
+                JOIN papers p ON p.id = pf.paper_id
+                WHERE {match} ORDER BY p.id, f.id LIMIT 1
+            """, (value,)).fetchone()
+            return dict(row) if row else None
+
+    def has_certificate(self, path: str) -> bool:
+        with self.connection() as conn:
+            return conn.execute("""
+                SELECT 1 FROM patents WHERE file_path = ?
+                UNION ALL SELECT 1 FROM softwares WHERE file_path = ? LIMIT 1
+            """, (path, path)).fetchone() is not None
+
     def get_paper_by_id(self, paper_id: int) -> Optional[Dict[str, Any]]:
         with self.connection() as conn:
             conn.row_factory = sqlite3.Row
@@ -175,9 +176,14 @@ class Database:
             return dict(row) if row else None
     
     def upsert_pdf_file(self, path: str, sha256: str, size: int, mtime: float, 
-                        parse_status: str = 'pending', parse_error: str = None, filename: str = None) -> int:
-        with self.connection() as conn:
-            cursor = conn.execute("""
+                        parse_status: str = 'pending', parse_error: str = None, filename: str = None,
+                        *, connection=None) -> int:
+        with self.connection(connection) as conn:
+            conn.execute("""
+                DELETE FROM pdf_fulltext
+                WHERE pdf_file_id IN (SELECT id FROM pdf_files WHERE path = ? AND sha256 <> ?)
+            """, (path, sha256))
+            conn.execute("""
                 INSERT INTO pdf_files (path, filename, sha256, size, mtime, parse_status, parse_error, last_scanned_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'))
                 ON CONFLICT(path) DO UPDATE SET
@@ -189,15 +195,28 @@ class Database:
                     parse_error = excluded.parse_error,
                     last_scanned_at = strftime('%s', 'now')
             """, (path, filename, sha256, size, mtime, parse_status, parse_error))
-            return cursor.lastrowid
-    
+            # ON CONFLICT 更新时 lastrowid 不是被更新行的 ID。
+            return conn.execute("SELECT id FROM pdf_files WHERE path = ?", (path,)).fetchone()[0]
+
     def upsert_paper(self, title: str = None, authors: str = None, year: int = None, 
                      venue: str = None, doi: str = None, url: str = None,
                      entry_type: str = 'article', publication_type: str = 'other',
                      bibtex_key: str = None,
                      confidence: float = 0, source: str = 'pdf',
-                     volume: str = None, issue: str = None, pages: str = None) -> int:
-        with self.connection() as conn:
+                     volume: str = None, issue: str = None, pages: str = None,
+                     *, preserve_existing: bool = False, connection=None) -> int:
+        # SQLite UNIQUE 允许多个 NULL，空字符串则会把不同文献当成同一篇。
+        doi = normalize_doi(doi)
+        with self.connection(connection) as conn:
+            if doi:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                conn.row_factory = sqlite3.Row
+                existing = self._find_doi(conn, doi)
+                if existing:
+                    if preserve_existing:
+                        return existing['id']
+                    doi = existing['doi']
             cursor = conn.execute("""
                 INSERT INTO papers (title, authors, year, venue, doi, url, entry_type, publication_type, bibtex_key, confidence, source, volume, issue, pages, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'))
@@ -217,14 +236,48 @@ class Database:
                     pages = COALESCE(excluded.pages, pages),
                     updated_at = strftime('%s', 'now')
             """, (title, authors, year, venue, doi, url, entry_type, publication_type, bibtex_key, confidence, source, volume, issue, pages))
+            if doi:
+                return conn.execute("SELECT id FROM papers WHERE doi = ?", (doi,)).fetchone()[0]
             return cursor.lastrowid
-    
-    def link_paper_pdf(self, paper_id: int, pdf_file_id: int):
-        with self.connection() as conn:
+
+    def link_paper_pdf(self, paper_id: int, pdf_file_id: int, *, connection=None):
+        with self.connection(connection) as conn:
             conn.execute("""
                 INSERT OR IGNORE INTO paper_files (paper_id, pdf_file_id) VALUES (?, ?)
             """, (paper_id, pdf_file_id))
-    
+            # 修复早期版本 lastrowid=0 产生的无效关联，仅处理已经成功重新关联的附件。
+            conn.execute("""
+                DELETE FROM paper_files WHERE paper_id = 0 AND pdf_file_id = ?
+                AND NOT EXISTS (SELECT 1 FROM papers WHERE id = 0)
+            """, (pdf_file_id,))
+
+    def save_import(self, pdf, *, paper_id=None, fields=None, replace_path=None) -> int:
+        """一并保存文献和附件。网络解析及文件读取在进入事务前完成。"""
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if paper_id is None and pdf is not None and pdf.get("sha256"):
+                # 扫描、拖入或其他进程可能在解析期间已完成入库。持有写锁后再查一次。
+                match = conn.execute("""
+                    SELECT p.id FROM pdf_files f
+                    JOIN paper_files pf ON pf.pdf_file_id = f.id
+                    JOIN papers p ON p.id = pf.paper_id
+                    WHERE f.sha256 = ? AND f.parse_status NOT IN ('failed', 'pending')
+                    ORDER BY p.id LIMIT 1
+                """, (pdf["sha256"],)).fetchone()
+                if match:
+                    paper_id = match[0]
+            if paper_id is None:
+                paper_id = self.upsert_paper(**fields, preserve_existing=True, connection=conn)
+            if pdf is not None:
+                pdf_id = self.upsert_pdf_file(**pdf, connection=conn)
+                if replace_path and replace_path != pdf["path"]:
+                    conn.execute("""
+                        DELETE FROM paper_files WHERE paper_id = ?
+                        AND pdf_file_id = (SELECT id FROM pdf_files WHERE path = ?)
+                    """, (paper_id, replace_path))
+                self.link_paper_pdf(paper_id, pdf_id, connection=conn)
+            return paper_id
+
     def unlink_paper_pdfs(self, paper_id: int):
         """删除论文与所有PDF的关联"""
         with self.connection() as conn:
@@ -235,12 +288,19 @@ class Database:
         kwargs = {k: v for k, v in kwargs.items() if k in allowed}
         if not kwargs:
             return
-        kwargs['updated_at'] = 'strftime(\'%s\', \'now\')'
+        if 'doi' in kwargs:
+            kwargs['doi'] = normalize_doi(kwargs['doi'])
         set_clause = ', '.join([f"{k} = ?" for k in kwargs])
         values = list(kwargs.values())
         values.append(paper_id)
         with self.connection() as conn:
-            conn.execute(f"UPDATE papers SET {set_clause} WHERE id = ?", values)
+            if kwargs.get('doi'):
+                conn.execute("BEGIN IMMEDIATE")
+                conn.row_factory = sqlite3.Row
+                conflict = self._find_doi(conn, kwargs['doi'])
+                if conflict and conflict['id'] != paper_id:
+                    raise ValueError("该 DOI 已关联其他论文，请核对后再保存")
+            conn.execute(f"UPDATE papers SET {set_clause}, updated_at = strftime('%s', 'now') WHERE id = ?", values)
     
     def update_pdf_status(self, pdf_id: int, parse_status: str, parse_error: str = None):
         with self.connection() as conn:
@@ -252,17 +312,13 @@ class Database:
     def update_pdf_path(self, old_path: str, new_path: str, new_filename: str = None):
         """更新PDF文件路径（重命名后调用）"""
         with self.connection() as conn:
-            if new_filename:
-                conn.execute("""
-                    UPDATE pdf_files SET path = ?, filename = ?, last_scanned_at = strftime('%s', 'now')
-                    WHERE path = ?
-                """, (new_path, new_filename, old_path))
-            else:
-                conn.execute("""
-                    UPDATE pdf_files SET path = ?, last_scanned_at = strftime('%s', 'now')
-                    WHERE path = ?
-                """, (new_path, old_path))
-    
+            result = conn.execute("""
+                UPDATE pdf_files SET path = ?, filename = COALESCE(?, filename),
+                    last_scanned_at = strftime('%s', 'now') WHERE path = ?
+            """, (new_path, new_filename, old_path))
+            if not result.rowcount:
+                raise ValueError("未找到原附件记录，无法更新路径")
+
     def delete_orphaned_papers(self):
         with self.connection() as conn:
             conn.execute("DELETE FROM papers WHERE id NOT IN (SELECT DISTINCT paper_id FROM paper_files)")
@@ -316,15 +372,16 @@ class Database:
         if not journal_name:
             return 0
         with self.connection() as conn:
-            cursor = conn.execute("""
+            conn.execute("""
                 INSERT INTO journal_impact_factors (journal_name, impact_factor, query_date)
                 VALUES (?, ?, strftime('%s', 'now'))
                 ON CONFLICT(journal_name) DO UPDATE SET
                     impact_factor = excluded.impact_factor,
                     query_date = strftime('%s', 'now')
             """, (journal_name, impact_factor))
-            return cursor.lastrowid
-    
+            return conn.execute("SELECT id FROM journal_impact_factors WHERE journal_name = ?",
+                                (journal_name,)).fetchone()[0]
+
     def get_all_journals(self) -> List[str]:
         with self.connection() as conn:
             cursor = conn.execute("SELECT DISTINCT venue FROM papers WHERE venue IS NOT NULL AND venue != ''")
@@ -368,6 +425,15 @@ class Database:
             cursor = conn.execute("SELECT * FROM tags ORDER BY name")
             return [dict(row) for row in cursor.fetchall()]
     
+    def get_all_paper_tags(self) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute("""
+                SELECT DISTINCT t.* FROM tags t
+                JOIN paper_tags pt ON t.id = pt.tag_id
+                ORDER BY t.name
+            """)]
+
     def get_or_create_tag(self, name: str, color: str = '#3498db') -> int:
         """获取或创建标签，返回标签ID"""
         with self.connection() as conn:
@@ -493,36 +559,11 @@ class Database:
                     )
     
     def get_papers_by_tag(self, tag_id: int) -> List[Dict[str, Any]]:
-        """根据标签获取论文列表"""
-        with self.connection() as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute("""
-                SELECT p.*, f.path as file_path, f.filename as file_name, f.parse_status, f.sha256
-                FROM papers p
-                JOIN paper_tags pt ON p.id = pt.paper_id
-                LEFT JOIN paper_files pf ON p.id = pf.paper_id
-                LEFT JOIN pdf_files f ON pf.pdf_file_id = f.id
-                WHERE pt.tag_id = ?
-                ORDER BY p.updated_at DESC
-            """, (tag_id,))
-            return [dict(row) for row in cursor.fetchall()]
-    
+        return self._list_papers(tag_id=tag_id)
+
     def get_papers_by_tag_name(self, tag_name: str) -> List[Dict[str, Any]]:
-        """根据标签名获取论文列表"""
-        with self.connection() as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.execute("""
-                SELECT p.*, f.path as file_path, f.filename as file_name, f.parse_status, f.sha256
-                FROM papers p
-                JOIN paper_tags pt ON p.id = pt.paper_id
-                JOIN tags t ON pt.tag_id = t.id
-                LEFT JOIN paper_files pf ON p.id = pf.paper_id
-                LEFT JOIN pdf_files f ON pf.pdf_file_id = f.id
-                WHERE t.name = ?
-                ORDER BY p.updated_at DESC
-            """, (tag_name,))
-            return [dict(row) for row in cursor.fetchall()]
-    
+        return self._list_papers(tag_name=tag_name)
+
     # ========== Patent 相关方法 ==========
     
     def get_all_patents(self) -> List[Dict[str, Any]]:
@@ -563,12 +604,11 @@ class Database:
         kwargs = {k: v for k, v in kwargs.items() if k in allowed}
         if not kwargs:
             return
-        kwargs['updated_at'] = 'strftime(\'%s\', \'now\')'
         set_clause = ', '.join([f"{k} = ?" for k in kwargs])
         values = list(kwargs.values())
         values.append(patent_id)
         with self.connection() as conn:
-            conn.execute(f"UPDATE patents SET {set_clause} WHERE id = ?", values)
+            conn.execute(f"UPDATE patents SET {set_clause}, updated_at = strftime('%s', 'now') WHERE id = ?", values)
     
     def delete_patent(self, patent_id: int):
         """删除专利"""
@@ -598,6 +638,7 @@ class Database:
                         abstract: str = None, url: str = None, file_path: str = None,
                         tags: str = None, confidence: float = 100) -> int:
         """插入或更新软著"""
+        title = title or software_name
         with self.connection() as conn:
             cursor = conn.execute("""
                 INSERT INTO softwares (software_name, title, registration_number, version, copyright_holder,
@@ -614,12 +655,11 @@ class Database:
         kwargs = {k: v for k, v in kwargs.items() if k in allowed}
         if not kwargs:
             return
-        kwargs['updated_at'] = 'strftime(\'%s\', \'now\')'
         set_clause = ', '.join([f"{k} = ?" for k in kwargs])
         values = list(kwargs.values())
         values.append(software_id)
         with self.connection() as conn:
-            conn.execute(f"UPDATE softwares SET {set_clause} WHERE id = ?", values)
+            conn.execute(f"UPDATE softwares SET {set_clause}, updated_at = strftime('%s', 'now') WHERE id = ?", values)
     
     def delete_software(self, software_id: int):
         """删除软著"""
@@ -687,7 +727,7 @@ class Database:
                 JOIN patent_tags pt ON p.id = pt.patent_id
                 JOIN tags t ON pt.tag_id = t.id
                 WHERE t.name = ?
-                ORDER BY p.updated_at DESC
+                ORDER BY p.sort_order, p.updated_at DESC, p.id
             """, (tag_name,))
             return [dict(row) for row in cursor.fetchall()]
     
@@ -763,7 +803,7 @@ class Database:
                 JOIN software_tags st ON s.id = st.software_id
                 JOIN tags t ON st.tag_id = t.id
                 WHERE t.name = ?
-                ORDER BY s.updated_at DESC
+                ORDER BY s.sort_order, s.updated_at DESC, s.id
             """, (tag_name,))
             return [dict(row) for row in cursor.fetchall()]
     
@@ -950,9 +990,9 @@ class Database:
                 JOIN pdf_files f ON ft.pdf_file_id = f.id
                 LEFT JOIN paper_files pf ON f.id = pf.pdf_file_id
                 LEFT JOIN papers p ON pf.paper_id = p.id
-                WHERE LOWER(ft.content) LIKE LOWER(?)
+                WHERE INSTR(LOWER(ft.content), LOWER(?)) > 0
                 ORDER BY p.year DESC, p.title
-            """, (keyword, f'%{keyword}%'))
+            """, (keyword, keyword))
             return [dict(row) for row in cursor.fetchall()]
     
     def get_unindexed_pdfs(self) -> List[Dict[str, Any]]:
@@ -962,14 +1002,17 @@ class Database:
             cursor = conn.execute("""
                 SELECT f.* FROM pdf_files f
                 LEFT JOIN pdf_fulltext ft ON f.id = ft.pdf_file_id
-                WHERE ft.id IS NULL AND f.parse_status = 'success'
+                WHERE ft.id IS NULL AND f.parse_status IN ('success', 'needs_review')
             """)
             return [dict(row) for row in cursor.fetchall()]
     
     def get_fulltext_stats(self) -> Dict[str, int]:
         """获取全文索引统计"""
         with self.connection() as conn:
-            total = conn.execute("SELECT COUNT(*) FROM pdf_files WHERE parse_status = 'success'").fetchone()[0]
-            indexed = conn.execute("SELECT COUNT(*) FROM pdf_fulltext").fetchone()[0]
+            total = conn.execute("SELECT COUNT(*) FROM pdf_files WHERE parse_status IN ('success', 'needs_review')").fetchone()[0]
+            indexed = conn.execute("""
+                SELECT COUNT(*) FROM pdf_fulltext ft JOIN pdf_files f ON f.id = ft.pdf_file_id
+                WHERE f.parse_status IN ('success', 'needs_review')
+            """).fetchone()[0]
             return {'total': total, 'indexed': indexed}
 

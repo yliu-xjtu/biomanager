@@ -79,42 +79,20 @@ class StartupDialog(QDialog):
             os.path.expanduser('~')
         )
         if not directory:
-            print("[DEBUG] startup_dialog: no directory selected")
             return
-        
+
         db_path = os.path.join(directory, DEFAULT_DB_NAME)
-        print(f"[DEBUG] startup_dialog: db_path={db_path}, exists={os.path.exists(db_path)}")
-        
-        if os.path.exists(db_path):
-            reply = QMessageBox.question(
-                self,
-                "数据库已存在",
-                f"该文件夹下已存在数据库文件：\n{DEFAULT_DB_NAME}\n\n请选择：",
-                QMessageBox.Open | QMessageBox.Retry | QMessageBox.Cancel,
-                QMessageBox.Retry
-            )
-            print(f"[DEBUG] startup_dialog: reply={reply}")
-            
-            if reply == QMessageBox.Cancel:
-                print("[DEBUG] startup_dialog: user cancelled")
-                return
-            elif reply == QMessageBox.Open:
-                self.result_path = db_path
-                self.is_new_db = False
-                print("[DEBUG] startup_dialog: user chose to open existing")
-                self.accept()
-            elif reply == QMessageBox.Retry:
-                try:
-                    os.remove(db_path)
-                    self.result_path = db_path
-                    self.is_new_db = True
-                    print("[DEBUG] startup_dialog: user chose to retry, is_new_db=True")
-                    self.accept()
-                except Exception as e:
-                    QMessageBox.critical(self, "错误", f"无法删除现有数据库:\n{e}")
-                    return
-        else:
-            self.result_path = db_path
-            self.is_new_db = True
-            print("[DEBUG] startup_dialog: new db, is_new_db=True")
-            self.accept()
+        if os.path.exists(db_path) and not confirm_open_existing(self, db_path):
+            return
+        self.result_path = db_path
+        self.is_new_db = not os.path.exists(db_path)
+        self.accept()
+
+
+def confirm_open_existing(parent, path):
+    """新建入口只允许打开已有库或取消，重建由独立菜单负责。"""
+    return QMessageBox.question(
+        parent, "数据库已存在",
+        f"该文件夹已包含数据库：\n{path}\n\n是否打开已有数据库？取消可返回选择其他文件夹。",
+        QMessageBox.Open | QMessageBox.Cancel, QMessageBox.Cancel,
+    ) == QMessageBox.Open

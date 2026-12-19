@@ -2,12 +2,13 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QFormLayout, QLineEdit,
                                 QTextEdit, QLabel, QPushButton, QComboBox, 
                                 QHBoxLayout, QMessageBox, QGroupBox, QListWidget,
                                 QListWidgetItem, QDialog, QInputDialog, QDialogButtonBox,
-                                QFileIconProvider, QStyle, QApplication)
-from PySide6.QtCore import Qt, Signal, QThread
-from PySide6.QtGui import QIcon, QPixmap
+                                QStyle)
+from PySide6.QtCore import Qt, Signal, Slot
 from typing import Dict
-import os
 import logging
+
+from ui.file_opener import open_local_path
+from ui.ocr_worker import finish_ocr, start_ocr
 
 logger = logging.getLogger(__name__)
 
@@ -118,23 +119,6 @@ class AuthorsDialog(QDialog):
     
     def get_authors_text(self):
         return '; '.join(self.authors)
-
-
-class OCRThread(QThread):
-    finished = Signal(str)
-    error = Signal(str)
-    
-    def __init__(self, pdf_path: str):
-        super().__init__()
-        self.pdf_path = pdf_path
-    
-    def run(self):
-        try:
-            from core.ocr import ocr_pdf_page
-            result = ocr_pdf_page(self.pdf_path, page_num=0)
-            self.finished.emit(result)
-        except Exception as e:
-            self.error.emit(str(e))
 
 
 class DetailPanel(QWidget):
@@ -410,6 +394,7 @@ class DetailPanel(QWidget):
     
     def load_paper(self, paper: Dict):
         self.current_paper = paper
+        self.status_label.clear()
         if not paper:
             self._clear_fields()
             return
@@ -418,7 +403,7 @@ class DetailPanel(QWidget):
         
         self.title_edit.setText(paper.get('title', '') or '')
         self.authors_edit.setText(paper.get('authors', '') or '')
-        self.year_edit.setText(str(paper.get('year', '')) or '')
+        self.year_edit.setText(str(paper.get('year') or ''))
         self.venue_edit.setText(paper.get('venue', '') or '')
         self.doi_edit.setText(paper.get('doi', '') or '')
         self.url_edit.setText(paper.get('url', '') or '')
@@ -454,7 +439,6 @@ class DetailPanel(QWidget):
         
         self.ocr_result.clear()
         self.parsed_data = None
-        self.ocr_in_progress = False
     
     def _clear_fields(self):
         self.filepath_label.clear()
@@ -482,16 +466,9 @@ class DetailPanel(QWidget):
         if not self.current_paper:
             return
         file_path = self.current_paper.get('file_path')
-        if file_path:
-            abs_path = self.get_abs_path(file_path) if self.get_abs_path else file_path
-            if abs_path and os.path.exists(abs_path):
-                try:
-                    os.startfile(abs_path)
-                except Exception as e:
-                    QMessageBox.warning(self, "错误", f"无法打开文件: {e}")
-            else:
-                QMessageBox.warning(self, "错误", f"文件不存在: {abs_path}")
-    
+        abs_path = self.get_abs_path(file_path) if self.get_abs_path else file_path
+        open_local_path(self, abs_path)
+
     def _trigger_ocr(self):
         if not self.current_paper:
             return
@@ -517,24 +494,13 @@ class DetailPanel(QWidget):
                 "https://aistudio.baidu.com/paddleocr")
             return
         
-        self.ocr_in_progress = True
-        self.ocr_btn.setEnabled(False)
-        self.ocr_btn.setText("识别中...")
-        self.status_label.setText("OCR识别中，请稍候...")
-        self.status_label.setStyleSheet("color: blue;")
-        self.ocr_result.setPlainText("正在调用OCR服务...")
-        
-        abs_path = self.get_abs_path(file_path) if self.get_abs_path else file_path
-        self.ocr_thread = OCRThread(abs_path)
-        self.ocr_thread.finished.connect(self._on_ocr_finished)
-        self.ocr_thread.error.connect(self._on_ocr_error)
-        self.ocr_thread.start()
-    
-    def _on_ocr_finished(self, result: str):
-        self.ocr_in_progress = False
-        self.ocr_btn.setEnabled(True)
-        self.ocr_btn.setText("触发OCR")
-        
+        start_ocr(self, self.current_paper)
+
+    @Slot()
+    def _on_ocr_finished(self):
+        result = finish_ocr(self, self.current_paper)
+        if result is None:
+            return
         self.ocr_result.setPlainText(result)
         
         if result.startswith("[OCR Error]"):
@@ -549,14 +515,6 @@ class DetailPanel(QWidget):
             self.status_label.setStyleSheet("color: green;")
             # 自动解析并应用
             self._parse_manual_text()
-    
-    def _on_ocr_error(self, error: str):
-        self.ocr_in_progress = False
-        self.ocr_btn.setEnabled(True)
-        self.ocr_btn.setText("触发OCR")
-        self.status_label.setText(f"OCR错误: {error}")
-        self.status_label.setStyleSheet("color: red;")
-        self.ocr_result.setPlainText(f"[OCR Error] {error}")
     
     def _parse_manual_text(self):
         """解析OCR文本并自动应用到表单"""
@@ -718,7 +676,7 @@ class DetailPanel(QWidget):
             
             # 如果关键字段变化且bibkey未手动修改，则自动更新bibkey
             current_bibkey = self.bibtex_key_edit.text().strip() or None
-            if key_fields_changed:
+            if key_fields_changed and current_bibkey == (self.current_paper.get('bibtex_key') or None):
                 from core.extractor import generate_bibtex_key
                 new_bibkey = generate_bibtex_key({
                     'title': new_title,
@@ -821,7 +779,7 @@ class DetailPanel(QWidget):
         self.status_label.setText(f"正在更新 {len(papers)} 篇文献的影响因子...")
         self.status_label.setStyleSheet("color: blue;")
         self.if_update_btn.setEnabled(False)
-        QApplication.processEvents()
+        self.status_label.repaint()
         
         try:
             from core.journal_impact import query_impact_factor
@@ -933,7 +891,7 @@ class DetailPanel(QWidget):
         self.status_label.setStyleSheet("color: blue;")
         self.doi_update_all_btn.setEnabled(False)
         self.doi_update_all_btn.setText("更新中...")
-        QApplication.processEvents()
+        self.status_label.repaint()
         
         try:
             updated = 0
@@ -996,7 +954,7 @@ class DetailPanel(QWidget):
         self.status_label.setText(f"正在更新 {len(papers)} 篇文献的BibKey...")
         self.status_label.setStyleSheet("color: blue;")
         self.bibkey_update_btn.setEnabled(False)
-        QApplication.processEvents()
+        self.status_label.repaint()
         
         try:
             updated = 0
@@ -1037,7 +995,7 @@ class DetailPanel(QWidget):
         self.status_label.setText(f"正在为 {len(papers)} 篇文献添加标签...")
         self.status_label.setStyleSheet("color: blue;")
         self.auto_tag_btn.setEnabled(False)
-        QApplication.processEvents()
+        self.status_label.repaint()
         
         try:
             tagged = 0

@@ -1,18 +1,32 @@
 import csv
 import io
+import re
+
+
+def format_gbt7714(paper: dict) -> str:
+    """供论文列表快捷键和右键菜单复制单条引用。"""
+    from core.bibtex import export_gbt7714
+    return export_gbt7714([paper])
 
 
 def export_ris(papers):
     """导出论文为RIS格式（EndNote/Zotero兼容）"""
+    type_map = {
+        'article': 'JOUR', 'inproceedings': 'CPAPER', 'proceedings': 'CONF',
+        'book': 'BOOK', 'phdthesis': 'THES', 'mastersthesis': 'THES',
+        'techreport': 'RPRT', 'patent': 'PAT', 'unpublished': 'UNPB', 'misc': 'GEN',
+    }
     lines = []
-    lines.append("TY  - JOUR")
     
     for paper in papers:
+        entry_type = (paper.get('entry_type') or 'article').lower()
+        lines.append(f"TY  - {type_map.get(entry_type, 'GEN')}")
         if paper.get('title'):
-            lines.append(f"TI  - {paper['title']}")
+            title = ' '.join(paper['title'].splitlines())
+            lines.append(f"TI  - {title}")
         
         if paper.get('authors'):
-            authors = paper['authors'].split(';')
+            authors = re.split('[;；]', paper['authors'])
             for author in authors:
                 author = author.strip()
                 if author:
@@ -22,7 +36,8 @@ def export_ris(papers):
             lines.append(f"PY  - {paper['year']}")
         
         if paper.get('venue'):
-            lines.append(f"JO  - {paper['venue']}")
+            field = 'JO' if entry_type == 'article' else 'T2'
+            lines.append(f"{field}  - {paper['venue']}")
         
         if paper.get('doi'):
             lines.append(f"DO  - {paper['doi']}")
@@ -37,23 +52,10 @@ def export_ris(papers):
             lines.append(f"IS  - {paper['issue']}")
         
         if paper.get('pages'):
-            pages = paper['pages']
-            if '-' in pages:
-                sp, ep = pages.split('-', 1)
-                lines.append(f"SP  - {sp.strip()}")
-                lines.append(f"EP  - {ep.strip()}")
-            else:
-                lines.append(f"SP  - {pages}")
-        
-        if paper.get('entry_type'):
-            type_map = {
-                'article': 'JOUR',
-                'inproceedings': 'CONF',
-                'book': 'BOOK',
-                'phdthesis': 'THES',
-                'mastersthesis': 'THES',
-            }
-            lines.append(f"TY  - {type_map.get(paper['entry_type'], 'JOUR')}")
+            pages = re.split(r'--?|[–—]', str(paper['pages']), maxsplit=1)
+            lines.append(f"SP  - {pages[0].strip()}")
+            if len(pages) == 2 and pages[1].strip():
+                lines.append(f"EP  - {pages[1].strip()}")
         
         lines.append("ER  -")
         lines.append("")
@@ -69,7 +71,7 @@ def export_patents_csv(patents):
     fieldnames = [
         'id', 'title', 'patent_type', 'patent_number', 
         'inventors', 'patentee', 'application_date', 'grant_date',
-        'abstract', 'url', 'file_path', 'confidence'
+        'abstract', 'url', 'file_path', 'confidence', 'grant_number'
     ]
     
     output = io.StringIO()
@@ -107,6 +109,8 @@ def export_softwares_csv(softwares):
         row = {}
         for field in fieldnames:
             value = software.get(field, '')
+            if field == 'title' and not value:
+                value = software.get('software_name', '')
             if value is None:
                 value = ''
             row[field] = str(value)

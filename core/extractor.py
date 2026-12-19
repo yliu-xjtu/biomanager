@@ -241,6 +241,8 @@ def needs_ocr(text: str) -> bool:
 def format_author_name(author: str) -> str:
     if not author:
         return ''
+    if ',' in author:  # Crossref 已经按「姓, 名」提供作者
+        return author.strip()
     parts = author.strip().split()
     if len(parts) >= 2:
         last_name = parts[-1]
@@ -251,7 +253,7 @@ def format_author_name(author: str) -> str:
 def format_authors_for_bibtex(authors_text: str) -> str:
     if not authors_text:
         return ''
-    authors = [a.strip() for a in authors_text.split(';') if a.strip()]
+    authors = [a.strip() for a in re.split('[;；]', authors_text) if a.strip()]
     formatted = [format_author_name(a) for a in authors]
     return ' and '.join(formatted)
 
