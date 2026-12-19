@@ -101,3 +101,72 @@ class IEEEFrontTests(unittest.TestCase):
         self.first.insert_text((80, 195), "See IEEE Journal of Examples, Vol. 24, No. 1, 2021")
         self.first.insert_text((80, 210), "2021 Map Conference | ISBN 000 IEEE | DOI: 10.1109/MAP.55")
         self.assertEqual(extract_ieee_front(self.doc), {})
+
+    def test_continuous_volume_and_first_author_attribute(self):
+        self.doc.set_metadata({"title": "Seasonal Mapping of Arctic", "author": "Rae North"})
+        self.first.insert_text((70, 34), "IEEE TRANSACTIONS ON EXAMPLES, VOL. 15, 2023", fontsize=8)
+        self.first.insert_text((100, 97), "Seasonal Mapping of Arctic", fontsize=20)
+        self.first.insert_text((83, 122), "Vegetation in Coastal Regions", fontsize=20)
+        self.first.insert_text((52, 157), "Rae North, Member, IEEE, Lee West, and Pat Ray, Fellow, IEEE", fontsize=11)
+        self.first.insert_text((72, 200), "Abstract: Contributions", fontsize=10)
+        fields = extract_ieee_front(self.doc)
+        self.assertEqual(fields["title"], "Seasonal Mapping of Arctic Vegetation in Coastal Regions")
+        self.assertEqual(fields["authors"], "Rae North; Lee West; Pat Ray")
+        self.assertEqual((fields["volume"], fields["year"]), ("15", 2023))
+        self.assertNotIn("issue", fields)
+
+    def test_early_access_without_volume_ignores_copyright_and_doi_year(self):
+        self.first.insert_text((160, 32), "IEEE TRANSACTIONS ON URBAN DESIGN", fontsize=8)
+        self.first.insert_text((120, 93), "Seasonal Variation in Urban Design", fontsize=20)
+        self.first.insert_text((98, 136), "Sam West (Member, IEEE),", fontsize=11)
+        self.first.insert_text((98, 154), "and Lee North, Graduate Student Member, IEEE", fontsize=11)
+        self.first.insert_text((35, 670), "Digital Object Identifier 10.1109/DEMO.2023.87654", fontsize=8)
+        self.first.insert_text((35, 743), "Copyright 2024 IEEE", fontsize=8)
+        fields = extract_ieee_front(self.doc)
+        self.assertEqual(fields["venue"], "IEEE TRANSACTIONS ON URBAN DESIGN")
+        self.assertEqual(fields["authors"], "Sam West; Lee North")
+        self.assertNotIn("year", fields)
+        self.first.insert_text((35, 691), "Date of publication April 3, 2025; date of current version", fontsize=8)
+        self.assertEqual(extract_ieee_front(self.doc)["year"], 2025)
+
+    def test_accepted_manuscript_publisher_notice(self):
+        self.first.insert_text((21, 22), "This article has been accepted for publication in IEEE Transactions on", fontsize=8)
+        self.first.insert_text((21, 34), "Urban Planning. This is the author's version and is subject to change.", fontsize=8)
+        self.first.insert_text((21, 44), "Citation information: DOI 10.1109/DEMO.2021.012", fontsize=8)
+        self.first.insert_text((61, 104), "Mapping the City of Tomorrow", fontsize=16)
+        self.first.insert_text((61, 126), "Dana Hill, Senior Member, IEEE, and Mia May", fontsize=11)
+        self.first.insert_text((61, 148), "Abstract: Data", fontsize=10)
+        self.first.insert_text((61, 200), "Citation information: DOI 10.1109/OTHER.2020.45", fontsize=10)
+        self.assertEqual(extract_ieee_front(self.doc), {
+            "title": "Mapping the City of Tomorrow", "venue": "IEEE Transactions on Urban Planning",
+            "authors": "Dana Hill; Mia May", "doi": "10.1109/demo.2021.012",
+        })
+
+    def test_older_accepted_manuscript_notice_has_title_after_identifier(self):
+        self.first.insert_text((50, 27), "This article has been accepted for publication in a future issue.", fontsize=7)
+        self.first.insert_text((50, 36), "Citation information: DOI 10.1109/DEMO.2024.09, IEEE", fontsize=7)
+        self.first.insert_text((50, 45), "Weather Journal", fontsize=7)
+        self.first.insert_text((60, 115), "Mapping Historical Weather Patterns", fontsize=19)
+        fields = extract_ieee_front(self.doc)
+        self.assertEqual(fields["venue"], "IEEE Weather Journal")
+        self.assertEqual(fields["doi"], "10.1109/demo.2024.09")
+        self.assertNotIn("year", fields)
+
+    def test_membership_only_without_imprint_preserves_author_order(self):
+        self.first.insert_text((100, 91), "Forecasting River Levels", fontsize=18)
+        self.first.insert_text((100, 116), "Across Climatic Regions", fontsize=18)
+        self.first.insert_text((50, 159), "Kim Lake*, Student Member, IEEE, Sam Hale,", fontsize=11)
+        self.first.insert_text((50, 176), "and Ann Roe, Life Fellow, IEEE", fontsize=11)
+        self.first.insert_text((50, 212), "Abstract: Sample", fontsize=10)
+        self.assertEqual(extract_ieee_front(self.doc), {
+            "title": "Forecasting River Levels Across Climatic Regions",
+            "authors": "Kim Lake; Sam Hale; Ann Roe",
+        })
+
+    def test_body_mentions_do_not_activate_early_access(self):
+        self.first.insert_text((63, 74), "Putting Samples in Context", fontsize=18)
+        self.first.insert_text((63, 105), "Dana Hill and Lee Ray", fontsize=11)
+        self.first.insert_text((63, 130), "Abstract", fontsize=10)
+        self.first.insert_text((63, 156), "Rae West, Member, IEEE", fontsize=11)
+        self.first.insert_text((63, 182), "IEEE Transactions on Examples", fontsize=8)
+        self.assertEqual(extract_ieee_front(self.doc), {})
