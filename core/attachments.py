@@ -135,15 +135,17 @@ def _validate_file(target, kind):
         raise ValueError("无法读取所选的 PDF 或证书图片，请检查文件格式。") from exc
 
 
-def _registered_pdf(conn, root, target):
-    """检查所有类别的路径占用，包括相对路径、符号链接和硬链接。"""
-    found = None
-    target_stat = target.stat()
+def _registered_files(conn, root, *, cancelled=lambda: False):
+    """逐一解析已登记路径，供单项检查或建立批量操作的文件索引。"""
     for file_id, path in conn.execute("""
         SELECT id, path FROM pdf_files
         UNION ALL SELECT NULL, file_path FROM patents
         UNION ALL SELECT NULL, file_path FROM softwares
+        UNION ALL SELECT NULL, path FROM patent_files
+        UNION ALL SELECT NULL, path FROM software_files
     """):
+        if cancelled():
+            raise InterruptedError("已停止检查附件。")
         if not path or "\x00" in path:
             continue
         try:
@@ -159,6 +161,14 @@ def _registered_pdf(conn, root, target):
             if getattr(exc, "winerror", None) in (123, 206):
                 continue
             raise
+        yield file_id, path, candidate
+
+
+def _registered_pdf(conn, root, target):
+    """检查所有类别的路径占用，包括相对路径、符号链接和硬链接。"""
+    found = None
+    target_stat = target.stat()
+    for file_id, path, candidate in _registered_files(conn, root):
         if os.path.samestat(candidate, target_stat):
             if file_id is None or found is not None:
                 raise ValueError(f"所选文件已在库中登记，不能覆盖已有绑定：{path}")
@@ -180,7 +190,7 @@ def _merge_candidate(conn, item, new_id, match, count):
     return tuple(row)
 
 
-def _prepare(conn, db, item, new_path):
+def _prepare(conn, db, item, new_path, *, occupied=None, verified=None):
     library = library_file(db)
     root = library.path.parent
     if item.library != library:
@@ -196,8 +206,13 @@ def _prepare(conn, db, item, new_path):
         raise ValueError("所选文件不存在或不是普通文件。")
     state = _file_state(target)
     _validate_file(target, item.kind)
-    merge_id = _registered_pdf(conn, root, target)
-    digest = compute_sha256(target)
+    # 批量查找只接受尚未占用的目标，文件指纹只在扫描时的文件状态未变时复用。
+    if occupied is not None and state[:2] in occupied:
+        raise ValueError("目标已在库中登记，请单独核对。")
+    merge_id = _registered_pdf(conn, root, target) if occupied is None else None
+    if verified is not None and verified[0] != state:
+        raise ValueError("扫描后文件已变更，请重新查找。")
+    digest = compute_sha256(target) if verified is None else verified[1]
     if state != _file_state(target):
         raise ValueError("所选文件已变更，请重新选择。")
     match = digest == item.sha256.lower() if item.sha256 else None
@@ -215,6 +230,16 @@ def _prepare(conn, db, item, new_path):
 def prepare_relink(db, item: MissingAttachment, new_path) -> RelinkPlan:
     with read_snapshot(db) as conn:
         return _prepare(conn, db, item, new_path)
+
+
+def _update_pdf_path(conn, plan):
+    target = Path(plan.new_path)
+    info = target.stat()
+    conn.execute("""
+        UPDATE OR ABORT pdf_files SET path = ?, filename = ?, sha256 = ?, size = ?, mtime = ?,
+                             last_scanned_at = strftime('%s', 'now')
+        WHERE id = ?
+    """, (plan.stored_path, target.name, plan.sha256, info.st_size, info.st_mtime, plan.item.file_id))
 
 
 def apply_relink(db, plan: RelinkPlan) -> Path:
@@ -237,12 +262,7 @@ def apply_relink(db, plan: RelinkPlan) -> Path:
             conn.execute("DELETE FROM paper_files WHERE pdf_file_id = ?", (item.file_id,))
             conn.execute("DELETE FROM pdf_files WHERE id = ?", (item.file_id,))
         elif item.kind == "paper":
-            info = target.stat()
-            conn.execute("""
-                UPDATE OR ABORT pdf_files SET path = ?, filename = ?, sha256 = ?, size = ?, mtime = ?,
-                                     last_scanned_at = strftime('%s', 'now')
-                WHERE id = ?
-            """, (plan.stored_path, target.name, plan.sha256, info.st_size, info.st_mtime, item.file_id))
+            _update_pdf_path(conn, plan)
             if not plan.match:
                 conn.execute("DELETE FROM pdf_fulltext WHERE pdf_file_id = ?", (item.file_id,))
                 conn.execute("""

@@ -1,0 +1,310 @@
+"""在后台按指纹找回已移动的论文附件，核对后一次写入。"""
+from time import monotonic
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, Signal, Slot
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QTableView,
+    QVBoxLayout,
+)
+
+from core.batch_relink import apply_batch_relink, preview_batch_relink
+
+
+class _Worker(QThread):
+    progress = Signal(int, int, str)
+
+    def __init__(self, parent, task, args):
+        super().__init__(parent)
+        self.task, self.args = task, args
+        self.result = self.error = None
+        self.next_update = 0
+
+    def run(self):
+        try:
+            self.result = self.task(*self.args, cancelled=self.isInterruptionRequested, progress=self._progress)
+        except InterruptedError:
+            if not self.isInterruptionRequested():
+                self.error = "操作意外中断，请重新检查文献库。"
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+
+    def _progress(self, done, total, path):
+        now = monotonic()
+        if not total or now >= self.next_update:
+            self.progress.emit(done, total, str(path))
+            self.next_update = now + 0.1
+
+
+class _Matches(QAbstractTableModel):
+    headers = ("选择", "成果名称", "原路径", "找到的 PDF", "核对结果")
+
+    def __init__(self, rows, items, dirty_paper, parent):
+        super().__init__(parent)
+        self.rows = rows
+        self.eligible = set()
+        self.reasons = []
+        visible = {(i.file_id, i.record_id) for i in items if i.kind == "paper"}
+        for n, row in enumerate(rows):
+            reason = row.reason
+            if row.plan:
+                ids = row.plan.affected_ids
+                if dirty_paper in ids:
+                    reason = f"论文 #{dirty_paper} 有未保存的编辑，请先保存"
+                elif any((row.item.file_id, i) not in visible for i in ids):
+                    reason = "与筛选外的论文共享，请清除筛选后重试"
+                else:
+                    self.eligible.add(n)
+                    reason = "指纹一致" if len(ids) == 1 else f"指纹一致，{len(ids)} 篇共享"
+            self.reasons.append(reason)
+        self.checked = self.eligible.copy()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return self.headers[section]
+
+    def flags(self, index):
+        flags = super().flags(index)
+        if index.column() == 0 and index.row() in self.eligible:
+            flags |= Qt.ItemIsUserCheckable
+        return flags
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        n, column = index.row(), index.column()
+        if role == Qt.CheckStateRole and not column and n in self.eligible:
+            return Qt.Checked if n in self.checked else Qt.Unchecked
+        if role in (Qt.DisplayRole, Qt.ToolTipRole):
+            row = self.rows[n]
+            title = f"#{row.item.record_id}  {row.item.title or '无标题'}"
+            return (None, title, row.item.path, row.plan.new_path if row.plan else "—", self.reasons[n])[column]
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if role != Qt.CheckStateRole or index.column() != 0 or index.row() not in self.eligible:
+            return False
+        if Qt.CheckState(value) == Qt.Checked:
+            self.checked.add(index.row())
+        else:
+            self.checked.discard(index.row())
+        self.dataChanged.emit(index, index, [Qt.CheckStateRole])
+        return True
+
+    def toggle_all(self):
+        self.checked = set() if self.checked == self.eligible else self.eligible.copy()
+        self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, 0), [Qt.CheckStateRole])
+
+
+class BatchRelinkDialog(QDialog):
+    def __init__(self, db, items, directory, parent=None, *, dirty_paper=None):
+        super().__init__(parent)
+        self.db, self.items, self.dirty_paper = db, items, dirty_paper
+        self.closing = False
+        self.plans = ()
+        self.affected_ids = set()
+        self.backup_path = None
+        self.setWindowTitle("批量查找 PDF")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        path_bar = QHBoxLayout()
+        path_bar.addWidget(QLabel("查找范围"))
+        path = QLineEdit(str(directory))
+        path.setReadOnly(True)
+        path.setAccessibleName("查找范围")
+        path.setToolTip("包含子文件夹")
+        path_bar.addWidget(path)
+        layout.addLayout(path_bar)
+
+        self.summary = QLabel("正在按文件指纹查找 PDF，包含子文件夹。预览期间不会修改数据库。")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.summary)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        layout.addWidget(self.progress)
+
+        self.table = QTableView()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideMiddle)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.hide()
+        layout.addWidget(self.table, 1)
+        self.detail = QPlainTextEdit()
+        self.detail.setReadOnly(True)
+        self.detail.setMaximumHeight(self.fontMetrics().lineSpacing() * 6 + 16)
+        self.detail.hide()
+        layout.addWidget(self.detail)
+        footer = QHBoxLayout()
+        layout.addLayout(footer)
+        self.toggle = QPushButton("取消全选")
+        self.toggle.clicked.connect(lambda: self.model.toggle_all())
+        self.show_warnings = QPushButton()
+        self.show_warnings.clicked.connect(self._warnings)
+        self.cancel = QPushButton("取消查找")
+        self.cancel.clicked.connect(self.reject)
+        self.apply_button = QPushButton()
+        self.apply_button.clicked.connect(self._submit)
+        for button in (self.toggle, self.show_warnings, self.cancel, self.apply_button):
+            button.setAutoDefault(False)
+            if button == self.cancel:
+                footer.addStretch()
+            else:
+                button.hide()
+            footer.addWidget(button)
+        self.resize(min(640, self.screen().availableGeometry().width() - 32), self.sizeHint().height())
+        self._start(preview_batch_relink, db, items, directory)
+
+    def exec(self):
+        try:
+            return super().exec()
+        finally:
+            # 整个应用退出时，模态循环可能早于线程结束。
+            if self.worker:
+                self.worker.requestInterruption()
+                self.worker.wait()
+
+    def _start(self, task, *args):
+        self.worker = _Worker(self, task, args)
+        self.worker.progress.connect(self._progress)
+        self.worker.finished.connect(self._finished)
+        self.worker.start()
+
+    @Slot(int, int, str)
+    def _progress(self, done, total, path):
+        if self.closing:
+            return
+        self.progress.setRange(0, total)
+        self.progress.setValue(done)
+        self.progress.setFormat("%v / %m")
+        if not total:
+            self.summary.setText(path)
+            return
+        action = "正在复核并更新" if self.plans else "正在查找"
+        self.summary.setText(f"{action}    {self.fontMetrics().elidedText(path, Qt.ElideMiddle, self.width() - 170)}")
+
+    def reject(self):
+        if self.worker:
+            self.closing = True
+            self.cancel.setEnabled(False)
+            self.worker.requestInterruption()
+            self.summary.setText("正在停止，请等待当前步骤结束…")
+        else:
+            super().reject()
+
+    @Slot()
+    def _finished(self):
+        worker = self.worker
+        worker.wait()
+        worker.deleteLater()
+        self.worker = None
+        self.progress.hide()
+        if worker.error:
+            QMessageBox.warning(self, "未能完成批量定位", worker.error)
+            self.reject()
+        elif self.plans and worker.result is not None:
+            # 用户点击取消的瞬间，事务可能已经提交。此时仍应通知主窗口刷新。
+            self.backup_path = worker.result
+            self.accept()
+        elif self.closing or worker.result is None:
+            self.reject()
+        else:
+            self._show_preview(worker.result)
+
+    def _show_preview(self, preview):
+        self.preview = preview
+        self.model = _Matches(preview.rows, self.items, self.dirty_paper, self.table)
+        self.table.setModel(self.model)
+        self.table.setColumnWidth(0, 58)
+        self.table.setColumnWidth(4, 174)
+        for column in (1, 2, 3):
+            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.Stretch)
+        self.table.selectionModel().currentRowChanged.connect(self._detail)
+        self.model.dataChanged.connect(self._update)
+        self.cancel.setText("关闭")
+        self.toggle.setVisible(bool(self.model.eligible))
+        self.show_warnings.setText(f"查看提醒（{len(preview.warnings)}）")
+        self.show_warnings.setVisible(bool(preview.warnings))
+        self.apply_button.show()
+        self.table.show()
+        self.detail.show()
+        available = self.screen().availableGeometry()
+        self.resize(min(1000, available.width() - 32), min(580, available.height() - 64))
+        self.move(available.center() - self.rect().center())
+        self._update()
+        self.table.selectRow(0)
+
+    @Slot()
+    def _warnings(self):
+        message = QMessageBox(self)
+        message.setWindowTitle("查找提醒")
+        message.setText("部分文件或目录未能完成检查，请查看详情。")
+        message.setDetailedText("\n".join(self.preview.warnings))
+        message.exec()
+
+    @Slot(QModelIndex)
+    def _detail(self, index):
+        if not index.isValid():
+            return
+        row = self.model.rows[index.row()]
+        lines = [f"#{row.item.record_id}  {row.item.title}    {self.model.reasons[index.row()]}",
+                 f"原路径    {row.item.path}"]
+        if row.plan:
+            lines.append(f"新路径    {row.plan.new_path}")
+            if len(row.plan.affected_ids) > 1:
+                lines.append("共享论文    " + "、".join(f"#{i}" for i in row.plan.affected_ids))
+        self.detail.setPlainText("\n".join(lines))
+
+    @Slot()
+    def _update(self):
+        total = len(self.model.rows)
+        count = len(self.model.eligible)
+        checked = len(self.model.checked)
+        self.summary.setText(f"已检查 {self.preview.scanned} 份 PDF    可定位 {count} 项    "
+                             f"需手动核对 {total - count} 项    已选 {checked} 项")
+        self.toggle.setText("取消全选" if checked == count else "全选可定位项")
+        self.apply_button.setText(f"更新 {checked} 个路径…")
+        self.apply_button.setEnabled(bool(checked))
+
+    @Slot()
+    def _submit(self):
+        if self.worker or not self.model.checked:
+            return
+        plans = tuple(self.model.rows[i].plan for i in sorted(self.model.checked))
+        ids = {i for plan in plans for i in plan.affected_ids}
+        message = (f"将更新 {len(plans)} 份 PDF 的路径，涉及 {len(ids)} 篇论文。\n"
+                   "确认后会再次核对文件指纹并自动备份数据库。\n"
+                   "保留原全文索引，不移动或覆盖文件。是否继续？")
+        if QMessageBox.question(self, "确认批量定位", message,
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.plans, self.affected_ids = plans, ids
+        self.table.setEnabled(False)
+        self.toggle.setEnabled(False)
+        self.apply_button.setEnabled(False)
+        self.summary.setText("正在复核附件并备份数据库…")
+        self.cancel.setText("取消更新")
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self._start(apply_batch_relink, self.db, plans)
