@@ -1,65 +1,60 @@
+"""按完整刊名查询影响因子。模糊搜索结果不用于自动填写。"""
 import logging
 import time
-from typing import Optional, Dict, List
+from math import isfinite
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+from core.journal_if_database import get_impact_factor_from_db, normalize_journal_name
+from core.names import normalize_venue
+
 logger = logging.getLogger(__name__)
 
-def query_impact_factor(journal_name: str) -> Optional[float]:
-    """
-    查询期刊影响因子
-    优先使用pip impact_factor包，其次使用本地数据库
-    """
-    if not journal_name or not journal_name.strip():
-        return None
-    
-    journal_clean = journal_name.strip()
-    
-    try:
+
+def _matching_factors(results, journal: str) -> set[float]:
+    key = normalize_journal_name(journal)
+    factors = set()
+    for row in results or ():
+        if not isinstance(row, dict):
+            continue
+        name = row.get("journal") or row.get("journal_name")
+        if normalize_journal_name(name) != key:
+            continue
+        value = row.get("factor")
+        if isinstance(value, bool):
+            continue
         try:
-            from impact_factor.core import Factor
-            fa = Factor()
-            results = fa.search(journal_clean)
-            if results and len(results) > 0:
-                first = results[0]
-                if_value = first.get('factor')
-                if if_value and float(if_value) > 0:
-                    logger.info(f"[Impact Factor] API: {journal_clean}: {if_value}")
-                    return float(if_value)
-        except ImportError:
-            logger.warning("impact_factor package not installed, trying local DB")
-        except Exception as e:
-            logger.warning(f"impact_factor package error: {e}")
-        
-        try:
-            from core.journal_if_database import get_impact_factor_from_db
-            result = get_impact_factor_from_db(journal_clean)
-            if result:
-                logger.info(f"[Impact Factor] Local DB: {journal_clean}: {result}")
-                return result
-        except Exception as e:
-            logger.debug(f"Local DB lookup failed: {e}")
-        
-        try:
-            from core.journal_if_database import search_journal_in_db
-            results = search_journal_in_db(journal_clean)
-            if results:
-                first = results[0]
-                logger.info(f"[Impact Factor] Fuzzy match: {journal_clean} -> {first['journal_name']}: {first['impact_factor']}")
-                return first['impact_factor']
-        except Exception as e:
-            logger.debug(f"Fuzzy search failed: {e}")
-        
-        return None
-        
-    except Exception as e:
-        logger.error(f"Failed to query impact factor for {journal_name}: {e}")
+            factor = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if isfinite(factor) and factor > 0:
+            factors.add(factor)
+    return factors
+
+
+def query_impact_factor(journal_name: str) -> float | None:
+    """优先查询可选的 impact_factor 包，没有可靠命中时查询本地库。"""
+    journal = normalize_venue(journal_name)
+    if not journal:
         return None
 
-def batch_query_impact_factors(journals: List[str]) -> Dict[str, float]:
-    """
-    批量查询期刊影响因子
-    """
+    try:
+        from impact_factor.core import Factor
+        matches = _matching_factors(Factor().search(journal), journal)
+    except ImportError:
+        logger.debug("impact_factor 未安装，使用本地库")
+    except Exception:
+        logger.warning("impact_factor 查询失败，使用本地库", exc_info=True)
+    else:
+        if len(matches) == 1:
+            return matches.pop()
+        if matches:
+            logger.warning("同名期刊的影响因子存在冲突，跳过自动填写: %s", journal)
+            return None
+
+    return get_impact_factor_from_db(journal)
+
+
+def batch_query_impact_factors(journals: list[str]) -> dict[str, float]:
+    """批量查询期刊影响因子。"""
     results = {}
     for journal in set(journals):
         if journal:

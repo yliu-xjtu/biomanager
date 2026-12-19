@@ -11,9 +11,47 @@ import os
 import re
 import requests
 from typing import Dict, List, Optional
-from core.doi import normalize_doi
+from core.doi import valid_doi
+from core.names import normalize_authors, normalize_venue
 
 logger = logging.getLogger(__name__)
+
+_DOI_HINT = re.compile(
+    r'^(?:doi\s*[:：]|(?:https?://)?(?:dx\.)?doi\.org(?:/|$)|10\.(?:[^\s/]*\s*/|\d{4,}(?:\s|$)))',
+    re.I,
+)
+_DOI_ERROR = "DOI 格式不正确，请输入完整的 DOI，例如 10.1109/ABC.2025.1234567。"
+
+
+def _search_doi(query: str, search_type: str = 'auto') -> Optional[str]:
+    """标题查询返回 None，显式输入了残缺 DOI 时不发起模糊检索。"""
+    if search_type == 'title':
+        return None
+    doi = valid_doi(query)
+    if not doi and (search_type == 'doi' or _DOI_HINT.match(query)):
+        raise ValueError(_DOI_ERROR)
+    return doi
+
+
+def _search_results(candidates: List[Dict], target: Optional[str]) -> List[Dict]:
+    """按 DOI 检索时，直查和回退结果都必须精确匹配。"""
+    results = []
+    seen = set()
+    target = (target or '').lower()
+    for candidate in candidates:
+        doi = valid_doi(candidate.get('doi'))
+        key = (doi or '').lower()
+        if target and key != target:
+            continue
+        if key:
+            if key in seen:
+                continue
+            seen.add(key)
+        paper = dict(candidate)
+        if 'doi' in paper:
+            paper['doi'] = doi
+        results.append(paper)
+    return results[:10]
 
 
 class SearchThread(QThread):
@@ -31,47 +69,25 @@ class SearchThread(QThread):
         try:
             from core.resolver import query_crossref_by_doi, query_crossref, query_openalex
             
-            results = []
-            
-            # 自动检测是DOI还是标题
-            doi = normalize_doi(self.query)
-            if self.search_type == 'auto':
-                # DOI格式: 10.xxxx/xxxxx
-                if re.match(r'^10\.\d{4,}/', doi or ''):
-                    self.search_type = 'doi'
-                else:
-                    self.search_type = 'title'
-            
-            if self.search_type == 'doi':
+            doi = _search_doi(self.query, self.search_type)
+            if doi:
                 self.progress.emit("正在通过DOI查询...")
                 result = query_crossref_by_doi(doi)
                 if self.isInterruptionRequested():
                     return
-                if result:
-                    results.append(result)
-                else:
-                    self.progress.emit("DOI查询无结果，尝试标题搜索...")
-            if not results:
-                self.progress.emit("正在搜索Crossref...")
-                results.extend(query_crossref(title=self.query))
-                if self.isInterruptionRequested():
+                matches = _search_results([result], doi) if result else []
+                if matches:
+                    self.finished.emit(matches)
                     return
-                self.progress.emit("正在搜索OpenAlex...")
-                results.extend(query_openalex(title=self.query))
-            
-            # 去重（基于DOI）
-            seen_dois = set()
-            unique_results = []
-            for r in results:
-                doi = normalize_doi(r.get('doi'))
-                if doi:
-                    if doi.casefold() in seen_dois:
-                        continue
-                    seen_dois.add(doi.casefold())
-                    r['doi'] = doi
-                unique_results.append(r)
 
-            self.finished.emit(unique_results[:10])  # 最多返回10条
+            query = doi or self.query
+            self.progress.emit("正在搜索Crossref...")
+            results = list(query_crossref(title=query))
+            if self.isInterruptionRequested():
+                return
+            self.progress.emit("正在搜索OpenAlex...")
+            results.extend(query_openalex(title=query))
+            self.finished.emit(_search_results(results, doi))
             
         except Exception as e:
             logger.error(f"Search error: {e}")
@@ -275,6 +291,7 @@ class AddPaperDialog(QDialog):
         self.search_thread = None
         self.download_thread = None
         self._cancelled = False
+        self._download_on_selection = True
         
         self.setWindowTitle("添加论文")
         self.setMinimumSize(700, 600)
@@ -300,7 +317,7 @@ class AddPaperDialog(QDialog):
         search_group = QGroupBox("搜索论文")
         search_layout = QVBoxLayout()
         
-        hint_label = QLabel("输入DOI（如 10.1109/xxx）或论文标题进行搜索")
+        hint_label = QLabel("输入 DOI 或标题检索，也可直接在下方填写论文详情。")
         hint_label.setStyleSheet("color: gray; font-size: 11px;")
         search_layout.addWidget(hint_label)
         
@@ -313,6 +330,10 @@ class AddPaperDialog(QDialog):
         self.search_btn = QPushButton("搜索")
         self.search_btn.clicked.connect(self._on_search)
         search_input_layout.addWidget(self.search_btn)
+
+        self.manual_btn = QPushButton("清空并手动录入")
+        self.manual_btn.clicked.connect(self._manual_entry)
+        search_input_layout.addWidget(self.manual_btn)
         
         search_layout.addLayout(search_input_layout)
         
@@ -344,7 +365,7 @@ class AddPaperDialog(QDialog):
         layout.addWidget(results_group)
         
         # 论文详情（可编辑）
-        detail_group = QGroupBox("论文详情")
+        self.detail_group = QGroupBox("论文详情")
         detail_layout = QFormLayout()
         detail_layout.setSpacing(8)
         
@@ -368,15 +389,15 @@ class AddPaperDialog(QDialog):
         self.url_edit = QLineEdit()
         detail_layout.addRow("URL:", self.url_edit)
         
-        detail_group.setLayout(detail_layout)
-        layout.addWidget(detail_group)
+        self.detail_group.setLayout(detail_layout)
+        layout.addWidget(self.detail_group)
         
         # PDF下载选项
         download_group = QGroupBox("PDF下载")
         download_layout = QVBoxLayout()
         
         self.download_check = QCheckBox("尝试下载PDF到文献库根目录")
-        self.download_check.setChecked(True)
+        self.download_check.clicked.connect(self._remember_download_choice)
         download_layout.addWidget(self.download_check)
         
         download_hint = QLabel("注意：PDF下载依赖开放获取源，部分论文可能无法下载")
@@ -401,6 +422,8 @@ class AddPaperDialog(QDialog):
         self.add_btn = QPushButton("添加论文")
         self.add_btn.setEnabled(False)
         self.add_btn.clicked.connect(self._on_add_paper)
+        self.title_edit.textChanged.connect(self._on_identity_changed)
+        self.doi_edit.textChanged.connect(self._on_identity_changed)
         btn_layout.addWidget(self.add_btn)
         
         self.cancel_btn = QPushButton("取消")
@@ -408,6 +431,47 @@ class AddPaperDialog(QDialog):
         btn_layout.addWidget(self.cancel_btn)
         
         layout.addLayout(btn_layout)
+
+        # 搜索框已单独处理回车，其他编辑框的回车不能重复检索或提交。
+        for button in (self.search_btn, self.manual_btn, self.add_btn, self.cancel_btn):
+            button.setAutoDefault(False)
+
+    def _set_busy(self, busy):
+        for widget in (self.search_input, self.search_btn, self.manual_btn, self.results_table,
+                       self.detail_group, self.download_check):
+            widget.setEnabled(not busy)
+        self._update_add_state()
+
+    def _update_add_state(self):
+        self.add_btn.setEnabled(self.search_btn.isEnabled() and bool(self.title_edit.text().strip()))
+
+    def _remember_download_choice(self, checked):
+        self._download_on_selection = checked
+
+    def _matches_selection(self):
+        if not self.selected_paper:
+            return False
+        doi = valid_doi(self.doi_edit.text()) or ''
+        original = valid_doi(self.selected_paper.get('doi')) or ''
+        title = self.title_edit.text().casefold().split()
+        return (doi.lower() == original.lower() and
+                title == (self.selected_paper.get('title') or '').casefold().split())
+
+    def _on_identity_changed(self):
+        self._update_add_state()
+        if self.selected_paper and not self._matches_selection():
+            # 改换论文后需主动选择下载，避免下载原检索结果的 PDF。
+            self.download_check.setChecked(False)
+            if self.url_edit.text().strip() == (self.selected_paper.get('url') or '').strip():
+                self.url_edit.clear()
+
+    def _manual_entry(self):
+        self.search_input.clear()
+        self.search_status.clear()
+        self.results_table.setRowCount(0)
+        self.search_results = []
+        self._fill_details(None)
+        self.title_edit.setFocus()
     
     def _on_search(self):
         """执行搜索"""
@@ -417,10 +481,15 @@ class AddPaperDialog(QDialog):
         if not query:
             QMessageBox.warning(self, "提示", "请输入DOI或论文标题")
             return
+        try:
+            _search_doi(query)
+        except ValueError as exc:
+            QMessageBox.warning(self, "提示", str(exc))
+            return
         
-        self.search_btn.setEnabled(False)
-        self.add_btn.setEnabled(False)
-        self.selected_paper = None
+        self._set_busy(True)
+        if self.selected_paper:
+            self._fill_details(None)
         self.search_status.setText("搜索中...")
         self.search_status.setStyleSheet("color: blue;")
         self.results_table.setRowCount(0)
@@ -436,11 +505,16 @@ class AddPaperDialog(QDialog):
         """搜索完成"""
         if self._cancelled:
             return
-        self.search_btn.setEnabled(True)
-        self.search_results = results
+        self._set_busy(False)
+        # 只在回填时规范化在线数据，保留之后手动修订的姓名和刊名。
+        self.search_results = [
+            dict(p, authors=normalize_authors(p.get('authors') or ''),
+                 venue=normalize_venue(p.get('venue') or ''))
+            for p in results
+        ]
         
         if not results:
-            self.search_status.setText("未找到匹配的论文")
+            self.search_status.setText("未找到匹配的论文，可在下方手动填写。")
             self.search_status.setStyleSheet("color: orange;")
             return
         
@@ -449,7 +523,7 @@ class AddPaperDialog(QDialog):
         
         # 填充表格
         self.results_table.setRowCount(len(results))
-        for i, paper in enumerate(results):
+        for i, paper in enumerate(self.search_results):
             self.results_table.setItem(i, 0, QTableWidgetItem((paper.get('title') or '')[:80]))
             authors = paper.get('authors') or ''
             if len(authors) > 50:
@@ -466,7 +540,7 @@ class AddPaperDialog(QDialog):
         """搜索出错"""
         if self._cancelled:
             return
-        self.search_btn.setEnabled(True)
+        self._set_busy(False)
         self.search_status.setText(f"搜索失败: {error}")
         self.search_status.setStyleSheet("color: red;")
     
@@ -478,18 +552,22 @@ class AddPaperDialog(QDialog):
         
         row = selected[0].row()
         if row < len(self.search_results):
-            paper = self.search_results[row]
-            self.selected_paper = paper
-            
-            # 填充详情表单
-            self.title_edit.setText(paper.get('title', ''))
-            self.authors_edit.setText(paper.get('authors', ''))
-            self.year_edit.setText(str(paper.get('year') or ''))
-            self.venue_edit.setText(paper.get('venue', ''))
-            self.doi_edit.setText(paper.get('doi', ''))
-            self.url_edit.setText(paper.get('url', ''))
-            
-            self.add_btn.setEnabled(True)
+            self._fill_details(self.search_results[row])
+
+    def _fill_details(self, paper: Optional[Dict]):
+        self.selected_paper = None
+        fields = paper or {}
+        self.title_edit.setText(fields.get('title') or '')
+        self.authors_edit.setText(fields.get('authors') or '')
+        self.year_edit.setText(str(fields.get('year') or ''))
+        self.venue_edit.setText(fields.get('venue') or '')
+        self.doi_edit.setText(fields.get('doi') or '')
+        self.url_edit.setText(fields.get('url') or '')
+        self.selected_paper = paper
+        self.download_check.setChecked(bool(paper and self._download_on_selection))
+        self.download_progress.hide()
+        self.download_status.hide()
+        self._update_add_state()
     
     def _on_add_paper(self):
         """添加论文"""
@@ -503,22 +581,31 @@ class AddPaperDialog(QDialog):
         if not title:
             QMessageBox.warning(self, "提示", "请输入论文标题")
             return
+        raw_doi = self.doi_edit.text().strip()
+        doi = valid_doi(raw_doi)
+        if raw_doi and not doi:
+            QMessageBox.warning(self, "提示", _DOI_ERROR)
+            self.doi_edit.setFocus()
+            return
+        year = self.year_edit.text().strip()
+        if year and not re.fullmatch(r"[12][0-9]{3}", year):
+            QMessageBox.warning(self, "提示", "年份应为四位数字，也可以留空。")
+            self.year_edit.setFocus()
+            return
         
         # 收集论文信息
         paper_data = {
             'title': title,
             'authors': self.authors_edit.text().strip(),
-            'year': int(self.year_edit.text()) if self.year_edit.text().isdigit() else None,
+            'year': int(year) if year else None,
             'venue': self.venue_edit.text().strip(),
-            'doi': normalize_doi(self.doi_edit.text()),
+            'doi': doi,
             'url': self.url_edit.text().strip(),
         }
         
-        # 手工改为其他 DOI 时，不沿用旧检索结果的卷期页码。
-        selected = self.selected_paper or {}
-        if (paper_data['doi'] or '').casefold() == (normalize_doi(selected.get('doi')) or '').casefold():
+        if self._matches_selection():
             for field in ('volume', 'issue', 'pages'):
-                paper_data[field] = selected.get(field)
+                paper_data[field] = self.selected_paper.get(field)
 
         # 检测出版物类型
         from core.resolver import detect_publication_type
@@ -553,9 +640,7 @@ class AddPaperDialog(QDialog):
 
     def _start_download(self, paper_data: Dict):
         """开始下载PDF"""
-        self.add_btn.setEnabled(False)
-        self.search_btn.setEnabled(False)
-        self.results_table.setEnabled(False)
+        self._set_busy(True)
         self.download_progress.setVisible(True)
         self.download_progress.setValue(0)
         self.download_status.setVisible(True)
@@ -580,8 +665,7 @@ class AddPaperDialog(QDialog):
         """下载完成"""
         if self._cancelled:
             return
-        self.search_btn.setEnabled(True)
-        self.results_table.setEnabled(True)
+        self._set_busy(False)
         self.download_status.setText(f"下载成功: {os.path.basename(pdf_path)}")
         self.download_status.setStyleSheet("color: green;")
         
@@ -595,8 +679,7 @@ class AddPaperDialog(QDialog):
         """下载失败"""
         if self._cancelled:
             return
-        self.search_btn.setEnabled(True)
-        self.results_table.setEnabled(True)
+        self._set_busy(False)
         self.download_status.setText(f"下载失败: {error}")
         self.download_status.setStyleSheet("color: orange;")
         
@@ -610,15 +693,12 @@ class AddPaperDialog(QDialog):
         
         if reply == QMessageBox.Yes:
             self._save_paper(paper_data)
-        else:
-            self.add_btn.setEnabled(True)
     
     def _save_paper(self, paper_data: Dict, pdf_path: str = None):
         """保存论文到数据库"""
         try:
             # 下载期间后台扫描可能已收录同一 DOI。
             if self._already_added(paper_data.get('doi')):
-                self.add_btn.setEnabled(True)
                 return
 
             pdf = None
@@ -651,4 +731,4 @@ class AddPaperDialog(QDialog):
         except Exception as e:
             logger.error(f"Failed to save paper: {e}")
             QMessageBox.critical(self, "错误", f"保存失败: {e}")
-            self.add_btn.setEnabled(True)
+            self._update_add_state()

@@ -6,36 +6,45 @@ import fitz
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-DOI_REGEX = r'\b(10\.\d{4,}/[-a-zA-Z0-9._%+]+)\b'
-YEAR_REGEX = r'\b(19[5-9]\d|20[0-2]\d)\b'
+DOI_REGEX = r"(?<![A-Za-z0-9])10\.[0-9]{4,9}/[^\s，。！？、；：“”‘’]+"
+YEAR_REGEX = r"(?<!\d)(?:18|19|20)\d{2}(?!\d)"
+_REFERENCE = re.compile(
+    r"^(?:(?:[IVX]+|\d+)[.、)]?\s*)?(?:references|bibliography|works cited|literature cited|参\s*考\s*文\s*献)"
+    r"(?:$|[\s.:：\[])", re.I)
+_CITATION = re.compile(r"^(?:\[\s*\d+\s*\]|\d+[.)]\s+|［\d+］)|\bet al\.", re.I)
+_BODY = re.compile(
+    r"^(?:(?:[IVX]+|\d+)[.、)]?\s+)?(?:abstract\b|keywords?\b|index terms\b|摘\s*要|关键词|"
+    r"introduction\s*$|引言\s*$|related work\s*$)", re.I)
+_DOI_LABEL = re.compile(r"^(?:doi\b|digital object identifier\b|https?://(?:dx\.)?doi\.org/)", re.I)
+_DOI_PREFIX = re.compile(
+    r"(?:(?:doi|digital object identifier)\s*[:：=]?\s*)?(?:(?:https?://)?(?:dx\.)?doi\.org/)?", re.I)
+_VENUE = re.compile(
+    r"^(?:IEEE (?:Transactions|Trans|Journal|Access|Letters)|ACM (?:Transactions|Computing)|"
+    r"Proceedings of|Journal of|(?:19|20)\d\d (?:IEEE|ACM)|Applied Energy|Knowledge-Based Systems)\b|"
+    r"\b(?:Vol\.?\s*\d+|Journal|International Conference|Symposium|Workshop)\b|学报|第\s*\d+\s*卷", re.I)
 
-OCR_CORRECTIONS = {
-    "n'": "'", "Chin": "China", "Hfi": "Hefei", "Xi'n": "Xi'an",
-    "Jin'o": "Jin'ao", "Tin": "Ting", "Hichun": "Haichuan", "Zhn": "Zhang",
-    "Shn": "Shang", "Zin": "Zian", "Zisn": "Zisen", "Shilon": "Shilong",
-    "Ji'o": "Jin'ao", "Yn Liu": "Yang Liu", "Liu Yn": "Yang Liu",
-}
-
-INSTITUTION_KEYWORDS = [
-    'university', 'institute', 'college', 'school', 'technology',
-    'department', 'research', 'laboratory', 'center', 'centre',
-    'jiaotong', 'science', 'china', 'hefei', 'ustc', 'stu.', 'mail.',
-    'jiot', 'univsity', 'scinc', 'tchnoloy'
-]
-
-def clean_author_line(line: str) -> str:
-    result = line.strip()
-    chars_to_remove = ['$', '*', '^', '#', '{', '}', '\\', '|']
-    for c in chars_to_remove:
-        result = result.replace(c, '')
-    result = re.sub(r'\s+', ' ', result).strip()
-    return result
 
 def correct_ocr_text(text: str) -> str:
-    corrected = text
-    for wrong, right in OCR_CORRECTIONS.items():
-        corrected = corrected.replace(wrong, right)
-    return corrected
+    # 不对整页做姓名或机构名替换，避免把 China、Ting 等原本正确的文本改坏。
+    return text.replace("\u200b", "").replace("\u00ad", "")
+
+
+def _article_lines(text: str):
+    """只读首页，移除 OCR Markdown 标记并在中英文参考文献标题处停止。"""
+    for raw in text.partition("\f")[0].splitlines():
+        line = re.sub(r"^#+\s*", "", raw.strip()).replace("**", "").strip()
+        if _REFERENCE.match(line):
+            break
+        if line:
+            yield line
+
+
+def _front_lines(text: str):
+    for line in _article_lines(text):
+        if _BODY.match(line) or _CITATION.search(line):
+            break
+        yield line
+
 
 def extract_text_from_pdf(pdf_path: str, max_pages: int = 5) -> Tuple[str, int]:
     text = ""
@@ -51,192 +60,189 @@ def extract_text_from_pdf(pdf_path: str, max_pages: int = 5) -> Tuple[str, int]:
         logger.error(f"Failed to extract text from {pdf_path}: {e}")
     return text, total_pages
 
+
 def extract_metadata_from_pdf(pdf_path: str) -> Dict[str, any]:
     result = {
         'title': None, 'authors': None, 'year': None, 'venue': None,
         'doi': None, 'url': None, 'text': '', 'page_count': 0, 'char_count': 0
     }
     try:
-        doc = fitz.open(pdf_path)
-        meta = doc.metadata or {}
-        result['title'] = meta.get('title') or meta.get('subject')
-        result['authors'] = meta.get('author')
-        text, total_pages = extract_text_from_pdf(pdf_path, max_pages=5)
-        result['text'] = text
-        result['page_count'] = total_pages
-        result['char_count'] = len(text.strip())
-        
-        doi_from_text = extract_doi_from_text(text)
-        if doi_from_text:
-            result['doi'] = doi_from_text
-        year_from_text = extract_year_from_text(text)
-        if year_from_text and not result.get('year'):
-            result['year'] = year_from_text
-        if not result['title']:
-            result['title'] = extract_title_from_text(text)
-        if not result['authors']:
-            result['authors'] = extract_authors_from_text(text)
-        result['venue'] = extract_venue_from_text(text)
-        doc.close()
+        with fitz.open(pdf_path) as doc:
+            meta = doc.metadata or {}
+            result["page_count"] = len(doc)
+            # OCR 判定和题录提取只看首页，不能用后页正文替代扫描版封面。
+            text = doc[0].get_text("text")
+        result["text"] = text
+        result["char_count"] = len(text.strip())
+        title = (meta.get("title") or "").strip()
+        if not _usable_title(title):
+            title = extract_title_from_text(text)
+        result["title"] = title
+        author = (meta.get("author") or "").strip()
+        if author == title or author.lower() in {"unknown", "author", "administrator", "microsoft office user"}:
+            author = ""
+        result["authors"] = author or extract_authors_from_text(text)
+        result["doi"] = extract_doi_from_text(text)
+        result["doi_uncertain"] = not result["doi"] and bool(re.search(r"\b10\.\d{3,}/", text))
+        result["year"] = extract_year_from_text(text)
+        result["venue"] = extract_venue_from_text(text)
     except Exception as e:
         logger.error(f"Failed to extract metadata from {pdf_path}: {e}")
-        result['error'] = str(e)
+        result["error"] = str(e)
     return result
 
+
+def _doi_token(raw: str) -> Optional[str]:
+    from core.doi import valid_doi
+
+    # DOI 本身可以含括号、分号和多层斜杠。仅剥离句末标点和不配对的外层括号。
+    token = raw.rstrip(".,;!?\"'*`")
+    for left, right in (("(", ")"), ("[", "]"), ("<", ">")):
+        if token.endswith(right) and token.count(right) > token.count(left):
+            token = token[:-1]
+        if token.count(left) != token.count(right):
+            return None
+    # 行尾断开的 DOI 不可用其前半段关联文献。
+    if token.endswith(("-", "/")):
+        return None
+    return valid_doi(token.rstrip(".,;"))
+
+
 def extract_doi_from_text(text: str) -> Optional[str]:
-    matches = re.findall(DOI_REGEX, text, re.IGNORECASE)
-    if matches:
-        for match in matches[:10]:
-            if '/' in match and len(match) > 10:
-                return match.lower()
-    return None
+    """只接受可归属本文的单一 DOI。参考文献和正文中引用的数据集不参与匹配。"""
+    candidates = set()
+    identified = False
+    body = False
+    for line in _article_lines(text):
+        if _CITATION.search(line):
+            break
+        body = body or bool(_BODY.match(line))
+        # 首页页脚常单列 Digital Object Identifier，正文中提到的 DOI 则不采信。
+        if body and not line.lower().startswith("digital object identifier"):
+            continue
+        line = line.replace("](", " ")
+        matches = list(re.finditer(DOI_REGEX, line))
+        if not matches:
+            continue
+        if _DOI_PREFIX.fullmatch(line[:matches[0].start()].strip(" [<(")):
+            identified = True
+        for match in matches:
+            if len(re.findall(r"10\.[0-9]{4,9}/", match.group())) > 1:
+                return None
+            doi = _doi_token(match.group())
+            if not doi:
+                return None
+            candidates.add(doi.lower())
+    return next(iter(candidates)) if identified and len(candidates) == 1 else None
+
 
 def extract_year_from_text(text: str) -> Optional[int]:
-    matches = re.findall(YEAR_REGEX, text)
-    if matches:
-        year_counts = {}
-        for y in matches:
-            year_counts[y] = year_counts.get(y, 0) + 1
-        if year_counts:
-            most_common = max(year_counts.items(), key=lambda x: x[1])
-            if most_common[1] >= 2:
-                return int(most_common[0])
-            years = [int(y) for y in matches]
-            if years:
-                candidate = max(set(years), key=years.count)
-                if 1990 <= candidate <= 2025:
-                    return candidate
+    """优先采用出版日期，避免把 DOI 数字、收稿日期或高频引文年份作为发表年。"""
+    from datetime import date
+
+    published, copyright_years, headers = set(), set(), set()
+    body = False
+    for line in _article_lines(text):
+        body = body or bool(_BODY.match(line))
+        if _CITATION.search(line):
+            break
+        line = re.sub(DOI_REGEX, "", line)
+        for marker, years in (
+            (r"(?:^|[.;]\s*)published\b|\b(?:date of publication|available online|publication date)\b|"
+             r"出版日期|网络首发|出版时间", published),
+            (r"©|\(c\)|copyright", copyright_years),
+        ):
+            match = re.search(rf"(?:{marker})[^;；]{{0,45}}?({YEAR_REGEX})", line, re.I)
+            if match:
+                years.add(int(match.group(1)))
+        if not body and (_VENUE.search(line) or re.fullmatch(r"\(?\d{4}\)?年?", line)):
+            headers.update(map(int, re.findall(YEAR_REGEX, line)))
+    for years in (published, copyright_years, headers):
+        plausible = {year for year in years if year <= date.today().year + 1}
+        if plausible:
+            return next(iter(plausible)) if len(plausible) == 1 else None
     return None
+
 
 def is_chinese_text(text: str) -> bool:
     return bool(re.search(r'[\u4e00-\u9fff]', text))
 
+
+def _usable_title(title: str) -> bool:
+    return bool(title and not re.search(
+        r"^(?:untitled\b|microsoft (?:word|powerpoint)\b|document\d*$|无标题|未命名|https?://|doi\s*[:：])"
+        r"|\.(?:pdf|docx?|tex|dvi)$", title, re.I))
+
+
+def _title_and_end(lines: List[str]) -> Tuple[Optional[str], int]:
+    """返回题名和最后一行的位置，避免把跨行题名的后半段当作作者。"""
+    for index, line in enumerate(lines[:12]):
+        if not _usable_title(line) or _DOI_LABEL.match(line) or re.search(DOI_REGEX, line):
+            continue
+        if re.search(r"@|©|\bcopyright\b|^(?:authors?|received|accepted|published|available online)\b|"
+                     r"^(?:作者|收稿日期|出版日期|基金项目)|\b(?:university|institute of)\b", line, re.I):
+            continue
+        if _VENUE.search(line):
+            continue
+        title = re.sub(r"^(?:title|题目|标题)\s*[:：]\s*", "", line, flags=re.I)
+        if index + 1 < len(lines) and re.search(
+                r"(?::|：|\b(?:of|for|in|to|and|using|on|with|the|by|from|a|an|via))$", title, re.I):
+            continuation = lines[index + 1]
+            if not re.search(r"@|©|^(?:authors?\b|作者)|\bdoi\b|https?://", continuation, re.I):
+                title += " " + continuation
+                index += 1
+        minimum = 4 if is_chinese_text(title) else 12
+        if sum(c.isalpha() for c in title) >= minimum and len(title) <= 350:
+            return title, index
+    return None, len(lines)
+
+
+def extract_title_from_text(text: str) -> Optional[str]:
+    return _title_and_end(list(_front_lines(text)))[0]
+
+
 def extract_title_from_ocr(text: str) -> Optional[str]:
-    lines = [l.strip() for l in text.split('\n') if l.strip()]
-    for i, line in enumerate(lines[:50]):
-        line_clean = re.sub(r'[^\w\s\-–—:()]', '', line)
-        if len(line_clean) < 20:
+    return extract_title_from_text(text)
+
+
+def extract_authors_from_text(text: str) -> Optional[str]:
+    lines = list(_front_lines(text))[:15]
+    _, title_end = _title_and_end(lines)
+    for index, line in enumerate(lines):
+        explicit = re.match(r"^(?:authors?|作者)\s*[:：]\s*(.+)", line, re.I)
+        if index <= title_end and not explicit:
             continue
-        if line.lower().startswith('abstract') or line.lower().startswith('introduction'):
+        name = explicit.group(1) if explicit else line
+        if _VENUE.search(name) or re.search(
+                r"@|https?://|\b(?:university|institute|department|laboratory|received|"
+                r"accepted|published|copyright|doi)\b|大学|学院|研究所|实验室|收稿日期", name, re.I):
             continue
-        if any(kw in line.lower() for kw in ['index terms', 'keywords', 'doi:', 'copyright']):
+        if len(name) > 150 or re.search(YEAR_REGEX, name) or not re.fullmatch(r"[\w\s.,，、;；'’&·*-]+", name):
             continue
-        if line.startswith('I.') or re.match(r'^\d+\.\s', line):
-            continue
-        return line
+        if explicit or (is_chinese_text(name) and len(name) <= 30) or 2 <= len(name.split()) <= 10:
+            return name
     return None
 
+
 def extract_authors_from_ocr(text: str) -> Optional[str]:
-    lines = [l.strip() for l in text.split('\n') if l.strip()]
-    
-    email_to_name = {}
-    
-    for i, line in enumerate(lines):
-        email_match = re.search(r'([a-zA-Z0-9._-]+@[\w.-]+\.\w+)', line)
-        if email_match:
-            email = email_match.group(1).lower()
-            
-            for j in range(i-1, max(0, i-10), -1):
-                prev_clean = clean_author_line(lines[j])
-                prev_lower = prev_clean.lower()
-                
-                if not prev_clean or len(prev_clean) < 2:
-                    continue
-                
-                if '@' in prev_clean:
-                    continue
-                
-                is_institution = any(kw in prev_lower for kw in INSTITUTION_KEYWORDS)
-                if is_institution:
-                    continue
-                
-                is_chinese = bool(re.search(r'[\u4e00-\u9fff]', prev_clean))
-                if is_chinese:
-                    email_to_name[email] = prev_clean
-                    break
-                
-                words = prev_clean.split()
-                if 1 <= len(words) <= 4:
-                    all_alpha = all(c.isalpha() or c in ["'", "-", " "] for c in prev_clean)
-                    first_cap = words[0][0].isupper() if words[0] else False
-                    has_letter = any(c.isalpha() for c in prev_clean)
-                    
-                    if all_alpha and first_cap and has_letter:
-                        email_to_name[email] = prev_clean
-                        break
-    
-    authors = list(email_to_name.values())
-    authors = [correct_ocr_text(a) for a in authors if a]
-    
-    seen = set()
-    unique_authors = []
-    for a in authors:
-        if a.lower() not in seen:
-            seen.add(a.lower())
-            unique_authors.append(a)
-    
-    if unique_authors:
-        return '; '.join(unique_authors)
-    return None
+    return extract_authors_from_text(text)
+
 
 def extract_emails_from_ocr(text: str) -> List[str]:
     emails = re.findall(r'([a-zA-Z0-9._-]+@[\w.-]+\.\w+)', text)
-    return list(set(e.lower() for e in emails))
+    return list(dict.fromkeys(e.lower() for e in emails))
+
 
 def extract_venue_from_text(text: str) -> Optional[str]:
-    lines = [l.strip() for l in text.split('\n') if l.strip()]
-    venue_keywords = ['conference', 'proceedings', 'journal', 'symposium', 'workshop', 
-                      'lecture notes', 'acm', 'ieee', 'springer', 'elsevier', 'arxiv']
-    for line in lines[:50]:
-        line_lower = line.lower()
-        if any(kw in line_lower for kw in venue_keywords) and 5 < len(line) < 150:
+    for line in list(_front_lines(text))[:12]:
+        if _VENUE.search(line) and 5 < len(line) < 150 and not re.search(DOI_REGEX, line):
             return line
     return None
 
-def extract_title_from_text(text: str) -> Optional[str]:
-    lines = [l.strip() for l in text.split('\n') if l.strip()]
-    if is_chinese_text(text):
-        for i, line in enumerate(lines[:10]):
-            line_clean = re.sub(r'[^\w\s\u4e00-\u9fff\-–—]', '', line)
-            if 10 < len(line_clean) < 200 and not line.lower().startswith('http'):
-                if i > 0 and lines[i-1].strip():
-                    continue
-                return line
-    else:
-        for i, line in enumerate(lines[:8]):
-            line_clean = re.sub(r'[^\w\s\-–—]', '', line)
-            if 15 < len(line_clean) < 400 and not line.lower().startswith('http'):
-                if i > 0 and lines[i-1].strip():
-                    continue
-                return line
-        for line in lines[:10]:
-            line_clean = re.sub(r'[^\w\s\-–—]', '', line)
-            if 20 < len(line_clean) < 300:
-                return line
-    return None
-
-def extract_authors_from_text(text: str) -> Optional[str]:
-    lines = [l.strip() for l in text.split('\n') if l.strip()]
-    if is_chinese_text(text):
-        for line in lines[:15]:
-            if any(kw in line.lower() for kw in ['@', 'mailto', 'http', 'www']):
-                continue
-            if 4 <= len(line) <= 100 and re.search(r'[\u4e00-\u9fff]', line):
-                return line
-    else:
-        for line in lines[:15]:
-            line_lower = line.lower()
-            if any(kw in line_lower for kw in ['university', 'institute', '@', 'mailto']):
-                continue
-            parts = line.split()
-            if 2 <= len(parts) <= 8:
-                has_letters = sum(1 for p in parts if re.search(r'[a-zA-Z]', p))
-                if has_letters >= 2:
-                    return line
-    return None
 
 def needs_ocr(text: str) -> bool:
     return len(text.strip()) < 200
+
 
 def format_author_name(author: str) -> str:
     if not author:
@@ -291,8 +297,9 @@ def generate_bibtex_key(paper: Dict, mode: str = None) -> str:
     """
     use_mode = mode or _bibkey_mode
     
-    # 提取第一作者姓氏
-    authors = paper.get('authors', '') or ''
+    # 统一作者分隔符，兼容 Crossref 的“姓, 名”表示法。
+    from core.names import normalize_authors
+    authors = normalize_authors(paper.get('authors'))
     first_author = 'unknown'
     if authors:
         first_author_full = authors.split(';')[0].strip()
@@ -300,8 +307,10 @@ def generate_bibtex_key(paper: Dict, mode: str = None) -> str:
         if re.search(r'[\u4e00-\u9fff]', first_author_full):
             # 中文名：取第一个字（姓）
             first_author = first_author_full[0] if first_author_full else 'unknown'
+        elif "," in first_author_full:
+            first_author = first_author_full.partition(",")[0]
         else:
-            # 英文名：取最后一个词（姓）
+            # 未倒置的英文姓名使用最后一个词。
             parts = first_author_full.split()
             first_author = parts[-1].lower() if parts else 'unknown'
     

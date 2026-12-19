@@ -1,0 +1,278 @@
+"""单篇查询和批量题录更新共用的字段预览。"""
+from PySide6.QtCore import Qt, QThread, Signal, Slot
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QListWidget,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.metadata import LABELS, Suggestion, apply_batch, empty, suggest
+
+_TITLES = {
+    "find": "查找 DOI", "doi": "按 DOI 补全", "impact": "核对影响因子",
+    "format": "规范作者和出版物", "bibkey": "核对 BibTeX 键",
+}
+
+
+class _Lookup(QThread):
+    progress = Signal(int)
+
+    def __init__(self, papers, mode, parent, dirty):
+        super().__init__(parent)
+        self.dirty = dirty
+        self.papers = papers
+        self.mode = mode
+        self.results = []
+
+    def run(self):
+        for paper in self.papers:
+            if self.isInterruptionRequested():
+                break
+            try:
+                if paper["id"] == self.dirty:
+                    result = Suggestion(paper, {}, "本篇有未保存的编辑，已跳过。请先保存，再进行批量核对。")
+                else:
+                    result = suggest(paper, self.mode)
+            except Exception as exc:
+                result = Suggestion(paper, {}, f"查询失败，请稍后重试。\n{exc}")
+            self.results.append(result)
+            self.progress.emit(len(self.results))
+
+
+def _label(text=""):
+    label = QLabel(text)
+    label.setTextFormat(Qt.PlainText)
+    label.setWordWrap(True)
+    label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    return label
+
+
+def _button(text, action):
+    button = QPushButton(text)
+    button.setAutoDefault(False)
+    button.clicked.connect(action)
+    return button
+
+
+class MetadataDialog(QDialog):
+    """单篇只返回表单改动。批量模式需要数据库快照，确认后直接写入。"""
+
+    def __init__(self, mode, parent=None, *, form=None, db=None, batch=None, dirty=None):
+        super().__init__(parent)
+        self.mode, self.db, self.batch = mode, db, batch
+        self.updates = {}
+        self.backup = None
+        self.results = []
+        self.checked = []
+        self.index = -1
+        self.closing = False
+        papers = batch.papers if batch else [form]
+        self.setWindowTitle(_TITLES[mode])
+        self.resize(1000 if len(papers) > 1 else 785, 575)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        hint = "默认只勾选空缺字段。已有值需逐项勾选才会替换。"
+        hint += " 写入前自动备份数据库。" if batch else " 应用后仍需在详情中保存。"
+        layout.addWidget(_label(hint))
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, len(papers))
+        self.progress.setValue(0)
+        self.progress.setFormat("正在核对 %v / %m")
+        layout.addWidget(self.progress)
+        split = QSplitter()
+        split.setHandleWidth(12)
+        self.list = QListWidget(self)
+        self.list.setStyleSheet("QListWidget::item { padding: 8px 5px; }")
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setVisible(len(papers) > 1)
+        self.list.setTextElideMode(Qt.ElideRight)
+        self.list.setWordWrap(False)
+        self.list.currentRowChanged.connect(self._display)
+        split.addWidget(self.list)
+        right = QWidget()
+        area = QVBoxLayout(right)
+        area.setContentsMargins(0, 0, 0, 0)
+        self.title = _label()
+        self.title.setStyleSheet("font-weight: bold;")
+        self.note = _label()
+        area.addWidget(self.title)
+        area.addWidget(self.note)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["采用字段", "当前值", "建议值"])
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setColumnWidth(0, 132)
+        for col in (1, 2):
+            self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Stretch)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.itemChanged.connect(self._toggle)
+        self.table.currentCellChanged.connect(self._preview)
+        area.addWidget(self.table, 1)
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setAccessibleName("选中字段的完整内容")
+        self.preview.setMaximumHeight(95)
+        area.addWidget(self.preview)
+        split.addWidget(right)
+        split.setSizes([260, 700])
+        split.setChildrenCollapsible(False)
+        layout.addWidget(split, 1)
+
+        self.summary = _label("正在准备建议，取消不会修改数据。")
+        layout.addWidget(self.summary)
+        footer = QHBoxLayout()
+        self.reset = _button("仅勾选空缺", self._defaults)
+        self.reset.setEnabled(False)
+        footer.addWidget(self.reset)
+        self.select_format = _button("勾选全部格式修正", self._all_format)
+        self.select_format.setVisible(mode == "format")
+        self.select_format.setEnabled(False)
+        footer.addWidget(self.select_format)
+        footer.addStretch()
+        footer.addWidget(_button("取消", self.reject))
+        self.apply_button = _button("确认写入…" if batch else "应用到表单", self._apply)
+        self.apply_button.setEnabled(False)
+        footer.addWidget(self.apply_button)
+        layout.addLayout(footer)
+        self.worker = _Lookup(papers, mode, self, dirty)
+        self.worker.progress.connect(self.progress.setValue)
+        self.worker.finished.connect(self._finished)
+        self.worker.start()
+
+    def reject(self):
+        if self.worker:
+            self.closing = True
+            self.worker.requestInterruption()
+            self.summary.setText("已取消，等待当前查询结束。不会应用任何建议。")
+        else:
+            super().reject()
+
+    @Slot()
+    def _finished(self):
+        worker = self.worker
+        worker.wait()
+        worker.deleteLater()
+        self.worker = None
+        if self.closing:
+            super().reject()
+            return
+        self.results = worker.results
+        self.progress.hide()
+        self.reset.setEnabled(True)
+        self.select_format.setEnabled(True)
+        self.checked = [r.defaults for r in self.results]
+        for _ in self.results:
+            self.list.addItem("")
+        for i in range(len(self.results)):
+            self._list_text(i)
+        self.list.setCurrentRow(next((i for i, r in enumerate(self.results) if r.values), 0))
+
+    def _list_text(self, i):
+        paper = self.results[i].paper
+        count = len(self.results[i].values)
+        status = f"{len(self.checked[i])}/{count}" if count else "跳过"
+        item = self.list.item(i)
+        item.setText(f"{status}   #{paper['id']}  {paper.get('title') or '无标题'}")
+
+    @Slot()
+    def _defaults(self):
+        self._set_all([r.defaults for r in self.results])
+
+    @Slot()
+    def _all_format(self):
+        if self.mode == "format":
+            self._set_all([set(r.values) for r in self.results])
+
+    def _set_all(self, choices):
+        self.checked = choices
+        for i in range(len(self.results)):
+            self._list_text(i)
+        self._display(self.index)
+
+    def _display(self, index):
+        if index < 0:
+            return
+        self.index = index
+        result = self.results[index]
+        self.title.setText(f"#{result.paper['id']}  {result.paper.get('title') or '无标题'}")
+        self.note.setText(result.note)
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        for row, (key, value) in enumerate(result.values.items()):
+            self.table.insertRow(row)
+            check = QTableWidgetItem(LABELS[key])
+            check.setData(Qt.UserRole, key)
+            check.setCheckState(Qt.Checked if key in self.checked[index] else Qt.Unchecked)
+            self.table.setItem(row, 0, check)
+            original = result.paper.get(key)
+            self.table.setItem(row, 1, QTableWidgetItem("（空）" if empty(original) else str(original)))
+            self.table.setItem(row, 2, QTableWidgetItem(str(value)))
+        self.table.blockSignals(False)
+        self.preview.clear()
+        if result.values:
+            self.table.setCurrentCell(0, 0)
+        self._counts()
+
+    @Slot()
+    def _preview(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            old, new = (self.table.item(row, col).text() for col in (1, 2))
+            self.preview.setPlainText(f"当前值    {old}\n\n建议值    {new}")
+
+    def _toggle(self, item):
+        if item.column() != 0:
+            return
+        selected = self.checked[self.index]
+        key = item.data(Qt.UserRole)
+        if item.checkState() == Qt.Checked:
+            selected.add(key)
+        else:
+            selected.discard(key)
+        self._list_text(self.index)
+        self._counts()
+
+    def _counts(self):
+        self.updates = {r.paper["id"]: {k: v for k, v in r.values.items() if k in keys}
+                        for r, keys in zip(self.results, self.checked) if keys}
+        total = sum(map(len, self.checked))
+        replaced = sum(len(keys - r.defaults) for r, keys in zip(self.results, self.checked) if keys)
+        self.summary.setText(f"已选 {len(self.updates)} / {len(self.results)} 篇  ·  补空 {total - replaced} 项"
+                             f"  ·  替换已有值 {replaced} 项")
+        self.apply_button.setEnabled(bool(total))
+
+    @Slot()
+    def _apply(self):
+        if self.worker or not self.updates:
+            return
+        if self.batch:
+            answer = QMessageBox.question(
+                self, "确认批量修改", self.summary.text() + "\n\n将先备份当前数据库。确认写入勾选的字段吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+            try:
+                self.backup = apply_batch(self.db, self.batch, self.mode, self.updates)
+            except Exception as exc:
+                QMessageBox.warning(self, "未写入本次修改", str(exc))
+                return
+        self.accept()

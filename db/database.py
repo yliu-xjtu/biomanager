@@ -5,7 +5,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
-from core.doi import normalize_doi
+from core.doi import normalize_doi, valid_doi
 from core.paths import attachment_path
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -120,10 +120,24 @@ class Database:
             "http://dx.doi.org/", "doi:", "doi: ",
         )]
         placeholders = ", ".join("?" for _ in variants)
-        return conn.execute(
+        found = conn.execute(
             f"SELECT * FROM papers WHERE doi COLLATE NOCASE IN ({placeholders}) "
             "ORDER BY doi = ? DESC, id LIMIT 1", (*variants, doi)
         ).fetchone()
+        if found or not valid_doi(doi):
+            return found
+        # 旧库还可能含有前后空白、DOI : 等非标准前缀。用索引限定到该 DOI
+        # 的前缀区间和不以 10. 开头的记录，再比较完整标识符，不能按子串关联。
+        # 用 UNION ALL 让 SQLite 分别使用大小写不敏感索引和普通索引。
+        target = doi.lower()
+        for pid, raw in conn.execute("""
+            SELECT id, doi FROM papers WHERE doi COLLATE NOCASE BETWEEN ? AND ?
+            UNION ALL SELECT id, doi FROM papers WHERE doi < '10.'
+            UNION ALL SELECT id, doi FROM papers WHERE doi >= '10/'
+        """, (doi, doi + chr(0x10ffff))):
+            if (normalize_doi(raw) or "").lower() == target:
+                return conn.execute("SELECT * FROM papers WHERE id = ?", (pid,)).fetchone()
+        return None
 
     def get_paper_by_doi(self, doi: Optional[str]) -> Optional[Dict[str, Any]]:
         doi = normalize_doi(doi)
@@ -267,6 +281,14 @@ class Database:
                 """, (pdf["sha256"],)).fetchone()
                 if match:
                     paper_id = match[0]
+            if paper_id is None and pdf and fields and valid_doi(fields.get("doi")):
+                # 解析期间可能有其他进程录入了相同 DOI。复查时只用本地题名，不在事务中联网。
+                from core.resolver import titles_conflict
+                conn.row_factory = sqlite3.Row
+                existing = self._find_doi(conn, valid_doi(fields["doi"]))
+                if existing and titles_conflict(fields.get("title"), existing["title"]):
+                    fields = dict(fields, doi=None, source="review", confidence=0)
+                    pdf = dict(pdf, parse_status="needs_review")
             if paper_id is None:
                 paper_id = self.upsert_paper(**fields, preserve_existing=True, connection=conn)
             if pdf is not None:
@@ -284,7 +306,7 @@ class Database:
         with self.connection() as conn:
             conn.execute("DELETE FROM paper_files WHERE paper_id = ?", (paper_id,))
     
-    def update_paper(self, paper_id: int, **kwargs):
+    def update_paper(self, paper_id: int, *, connection=None, **kwargs):
         allowed = ['title', 'authors', 'year', 'venue', 'doi', 'url', 'entry_type', 'publication_type', 'bibtex_key', 'confidence', 'source', 'impact_factor', 'volume', 'issue', 'pages', 'abstract', 'notes']
         kwargs = {k: v for k, v in kwargs.items() if k in allowed}
         if not kwargs:
@@ -294,15 +316,37 @@ class Database:
         set_clause = ', '.join([f"{k} = ?" for k in kwargs])
         values = list(kwargs.values())
         values.append(paper_id)
-        with self.connection() as conn:
+        with self.connection(connection) as conn:
             if kwargs.get('doi'):
-                conn.execute("BEGIN IMMEDIATE")
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
                 conn.row_factory = sqlite3.Row
                 conflict = self._find_doi(conn, kwargs['doi'])
                 if conflict and conflict['id'] != paper_id:
                     raise ValueError("该 DOI 已关联其他论文，请核对后再保存")
-            conn.execute(f"UPDATE papers SET {set_clause}, updated_at = strftime('%s', 'now') WHERE id = ?", values)
+            conn.execute(f"UPDATE OR ABORT papers SET {set_clause}, updated_at = strftime('%s', 'now') WHERE id = ?", values)
     
+    def save_paper_edits(self, original, changes, *, tags=None, original_tags=()):
+        """只提交编辑过的字段。必要时连同标签一起核对和保存。"""
+        pid = original["id"]
+        with self.connection() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM papers WHERE id = ?", (pid,)).fetchone()
+            # 其他窗口可独立保存摘要、笔记和排序；本表单不会覆盖这些列。
+            checked = set(original) - {"abstract", "notes", "sort_order", "updated_at"}
+            if not row or any(row[k] != original[k] for k in row.keys() if k in checked):
+                raise ValueError("这篇论文已被修改或删除，请重新载入后核对。")
+            if tags is not None:
+                current = [t["name"] for t in self.get_paper_tags(pid, connection=conn)]
+                if current != list(original_tags):
+                    raise ValueError("标签已变更，请重新载入后核对。")
+                self.set_paper_tags(pid, tags, connection=conn)
+            self.update_paper(pid, connection=conn, **changes)
+            if "entry_type" in changes:
+                self.auto_tag_paper_by_type(pid, entry_type=changes["entry_type"], connection=conn)
+            return dict(conn.execute("SELECT * FROM papers WHERE id = ?", (pid,)).fetchone())
+
     def update_pdf_status(self, pdf_id: int, parse_status: str, parse_error: str = None):
         with self.connection() as conn:
             conn.execute("""
@@ -454,9 +498,9 @@ class Database:
             conn.execute("DELETE FROM paper_tags WHERE tag_id = ?", (tag_id,))
             conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
     
-    def get_paper_tags(self, paper_id: int) -> List[Dict[str, Any]]:
+    def get_paper_tags(self, paper_id: int, *, connection=None) -> List[Dict[str, Any]]:
         """获取论文的所有标签"""
-        with self.connection() as conn:
+        with self.connection(connection) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute("""
                 SELECT t.* FROM tags t
@@ -482,9 +526,9 @@ class Database:
                 (paper_id, tag_id)
             )
     
-    def set_paper_tags(self, paper_id: int, tag_names: List[str]):
+    def set_paper_tags(self, paper_id: int, tag_names: List[str], *, connection=None):
         """设置论文的标签（替换所有现有标签）"""
-        with self.connection() as conn:
+        with self.connection(connection) as conn:
             conn.execute("DELETE FROM paper_tags WHERE paper_id = ?", (paper_id,))
             for tag_name in tag_names:
                 tag_name = tag_name.strip()
@@ -505,7 +549,7 @@ class Database:
                         (paper_id, tag_id)
                     )
     
-    def auto_tag_paper_by_type(self, paper_id: int, entry_type: str = None, publication_type: str = None, title: str = None):
+    def auto_tag_paper_by_type(self, paper_id: int, entry_type: str = None, publication_type: str = None, title: str = None, *, connection=None):
         """根据entry_type或publication_type自动添加期刊/会议标签，根据title添加中文/英文标签"""
         tags_to_add = []
         
@@ -534,7 +578,7 @@ class Database:
         if not tags_to_add:
             return
         
-        with self.connection() as conn:
+        with self.connection(connection) as conn:
             for tag_name, tag_color in tags_to_add:
                 # 获取或创建标签
                 cursor = conn.execute("SELECT id FROM tags WHERE name = ?", (tag_name,))

@@ -208,40 +208,76 @@ def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True) -> 
         return str(target)
 
 
-def _paper_metadata(meta: Dict, filename: str) -> Tuple[Dict, str]:
-    """只采纳达到自动匹配阈值的远程结果，离线时保留 PDF 本地信息。"""
+def _candidate_conflicts(local: Dict, doi: str | None, candidate: Dict, lookup) -> bool:
+    """比较 PDF、解析结果和库中记录，任何明确冲突都不能被高分抵消。"""
+    from core.doi import valid_doi
+    from core.resolver import titles_conflict
+
+    if titles_conflict(local["title"], candidate.get("title")):
+        return True
+    if not doi:
+        return False
+    for raw in (local["doi"], candidate.get("doi")):
+        if raw and (valid_doi(raw) or "").lower() != doi.lower():
+            return True
+    stored = lookup(doi) if lookup else None
+    return bool(stored and any(titles_conflict(title, stored["title"])
+                               for title in (local["title"], candidate.get("title"))))
+
+
+def _paper_metadata(meta: Dict, filename: str, lookup=None) -> Tuple[Dict, str]:
+    """只自动采纳能和本地题录、已有论文相互印证的结果。"""
     from config import DOI_MATCH_THRESHOLD
-    from core.doi import normalize_doi
+    from core.doi import valid_doi
     from core.extractor import generate_bibtex_key, needs_ocr
-    from core.resolver import detect_publication_type, resolve_doi
+    from core.names import normalize_authors, normalize_venue
+    from core.resolver import detect_publication_type, resolve_doi, titles_conflict
 
     fields = {key: meta.get(key) for key in ("title", "authors", "year", "venue", "doi", "url")}
-    if needs_ocr(meta.get("text", "")):
-        fields["title"] = fields["title"] or filename
-        return fields, "needs_ocr"
-
-    try:
-        doi, confidence, source, candidate = resolve_doi(fields)
-    except Exception as exc:
-        logger.warning("Failed to resolve DOI for %s: %s", filename, exc)
-        doi, confidence, source, candidate = None, 0, "none", {}
-
-    status = "needs_review"
-    doi = normalize_doi(doi)
-    if doi and confidence >= DOI_MATCH_THRESHOLD and (
-            not fields["doi"] or fields["doi"].casefold() == doi.casefold()):
-        fields["doi"] = doi
-        for key in ("title", "authors", "year", "venue", "url", "volume", "issue", "pages"):
-            if candidate.get(key):
-                fields[key] = candidate[key]
+    local_doi = fields["doi"] = valid_doi(fields["doi"])
+    existing = lookup(local_doi) if local_doi and lookup else None
+    uncertain = meta.get("doi_uncertain") or (meta.get("doi") and not local_doi)
+    if uncertain or (existing and titles_conflict(fields["title"], existing["title"])):
+        fields.update(doi=None, source="review")
+        status = "needs_review"
+    elif needs_ocr(meta.get("text", "")):
+        status = "needs_ocr"
+    elif existing:
         status = "success"
+    else:
+        try:
+            doi, confidence, source, candidate = resolve_doi(fields.copy())
+        except Exception as exc:
+            logger.warning("Failed to resolve DOI for %s: %s", filename, exc)
+            doi, confidence, source, candidate = None, 0, "none", {}
+
+        doi = valid_doi(doi)
+        candidate = candidate or {}
+        conflict = _candidate_conflicts(fields, doi, candidate, lookup)
+        if (doi and not conflict and confidence >= DOI_MATCH_THRESHOLD
+                and source in ("auto", "doi_lookup")):
+            fields["doi"] = doi
+            for key in ("title", "authors", "year", "venue", "url", "volume", "issue", "pages"):
+                if candidate.get(key):
+                    fields[key] = candidate[key]
+            status = "success"
+        else:
+            # 网络不可用时保留首页明确给出的 DOI。冲突或歧义时清除关联键，
+            # 否则 save_import 会将新 PDF 挂给已有论文。
+            if conflict or source == "review":
+                fields["doi"] = None
+                source = "review"
+                if confidence >= DOI_MATCH_THRESHOLD:
+                    confidence = 0
+            status = "needs_review"
+        fields["source"] = source
+        fields["confidence"] = confidence
 
     fields["title"] = fields["title"] or filename
-    fields["source"] = source
-    fields["confidence"] = confidence
+    fields["authors"] = normalize_authors(fields["authors"] or "") or None
+    fields["venue"] = normalize_venue(fields["venue"] or "") or None
     fields["publication_type"] = detect_publication_type(fields["venue"])
-    venue = (fields["venue"] or "").lower()
-    if any(kw in venue for kw in ("proceedings", "conference", "ccs", "ndss", "symposium")):
+    if fields["publication_type"] == "conference":
         fields["entry_type"] = "inproceedings"
     fields["bibtex_key"] = generate_bibtex_key(fields)
     return fields, status
@@ -249,8 +285,9 @@ def _paper_metadata(meta: Dict, filename: str) -> Tuple[Dict, str]:
 
 def import_paper(db, path: str, rel_path: str) -> Optional[int]:
     """扫描和拖入共用。返回新增/更新的论文 ID，内容未变化则返回 None。"""
-    from core.doi import normalize_doi
+    from core.doi import valid_doi
     from core.extractor import extract_metadata_from_pdf, needs_ocr
+    from core.resolver import titles_conflict
 
     info = get_file_info(path)
     if info.get("error"):
@@ -276,21 +313,21 @@ def import_paper(db, path: str, rel_path: str) -> Optional[int]:
             raise ValueError(meta["error"])
 
         # 同一路径内容发生变化时只刷新附件信息，保留已有编目和人工修改。
-        # 已有 DOI 的新附件同样只建立关联，避免 upsert 覆盖原条目。
-        paper = linked or db.get_paper_by_doi(meta.get("doi"))
-        if paper:
-            if needs_ocr(meta.get("text", "")):
+        if linked:
+            doi = valid_doi(meta.get("doi"))
+            previous = valid_doi(linked.get("doi"))
+            if meta.get("doi_uncertain") or titles_conflict(meta.get("title"), linked.get("title")):
+                status = "needs_review"
+            elif needs_ocr(meta.get("text", "")):
                 status = "needs_ocr"
-            elif meta.get("doi") and meta["doi"].casefold() == (normalize_doi(paper.get("doi")) or "").casefold():
+            elif doi and previous and doi.lower() == previous.lower():
                 status = "success"
             else:
                 status = "needs_review"
-        else:
-            fields, status = _paper_metadata(meta, info["filename"])
+            info["parse_status"] = status
+            return db.save_import(info, paper_id=linked["id"])
 
-        info["parse_status"] = status
-        if paper:
-            return db.save_import(info, paper_id=paper["id"])
+        fields, info["parse_status"] = _paper_metadata(meta, info["filename"], db.get_paper_by_doi)
         return db.save_import(info, fields=fields)
     except Exception as exc:
         info.update(parse_status="failed", parse_error=str(exc)[:500])
