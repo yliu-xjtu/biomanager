@@ -354,7 +354,8 @@ class DetailPanel(QWidget):
         self.save_btn.clicked.connect(self._save_changes)
         action_layout.addWidget(self.save_btn)
         
-        self.doi_btn = QPushButton("查找DOI")
+        self.doi_btn = QPushButton("查找 DOI")
+        self.doi_btn.setToolTip("按 DOI 或当前题名、作者、年份在线检索，核对后填入表单")
         self.doi_btn.setMinimumHeight(28)
         self.doi_btn.clicked.connect(self._resolve_doi)
         action_layout.addWidget(self.doi_btn)
@@ -367,7 +368,7 @@ class DetailPanel(QWidget):
         
         self.doi_update_all_btn = QPushButton("按DOI更新")
         self.doi_update_all_btn.setMinimumHeight(28)
-        self.doi_update_all_btn.setToolTip("通过DOI更新选中文献的信息")
+        self.doi_update_all_btn.setToolTip("按已有 DOI 查询选中论文，预览后勾选要写入的字段")
         self.doi_update_all_btn.clicked.connect(self._update_selected_by_doi)
         action_layout.addWidget(self.doi_update_all_btn)
         
@@ -394,6 +395,7 @@ class DetailPanel(QWidget):
     
     def load_paper(self, paper: Dict):
         self.current_paper = paper
+        self._original = dict(paper or {})
         self.status_label.clear()
         if not paper:
             self._clear_fields()
@@ -413,13 +415,10 @@ class DetailPanel(QWidget):
         self.entry_type_combo.setCurrentText(paper.get('entry_type', 'article'))
         
         self.bibtex_key_edit.setText(paper.get('bibtex_key', '') or '')
-        self.confidence_edit.setText(f"{paper.get('confidence', 0):.1f}")
+        self.confidence_edit.setText(f"{paper.get('confidence') or 0:.1f}")
         
         impact_factor = paper.get('impact_factor')
-        if impact_factor:
-            self.impact_factor_edit.setText(f"{impact_factor:.1f}")
-        else:
-            self.impact_factor_edit.clear()
+        self.impact_factor_edit.setText(str(impact_factor) if impact_factor is not None else "")
         
         source_map = {
             'pdf': 'PDF元数据',
@@ -430,13 +429,8 @@ class DetailPanel(QWidget):
         }
         self.source_edit.setText(source_map.get(paper.get('source', ''), paper.get('source', '')))
         
-        # 加载标签
-        if self.db:
-            tags = self.db.get_paper_tags(paper['id'])
-            self.tag_edit.setText('; '.join([t['name'] for t in tags]))
-        else:
-            self.tag_edit.clear()
-        
+        self._load_tags()
+        self._baseline = self._form()
         self.ocr_result.clear()
         self.parsed_data = None
     
@@ -526,7 +520,7 @@ class DetailPanel(QWidget):
         
         self.parsed_data = self._extract_from_ocr(text)
         
-        if self.parsed_data and any(self.parsed_data.values()):
+        if self.current_paper and self.parsed_data and any(self.parsed_data.values()):
             # 自动应用解析结果
             self._apply_ocr_result()
         else:
@@ -548,40 +542,27 @@ class DetailPanel(QWidget):
         self.status_label.setStyleSheet("color: green;")
     
     def _apply_ocr_result(self):
-        if not self.parsed_data:
-            self.status_label.setText("无解析结果，请先触发OCR或解析文本")
+        """OCR 自动回填仅限空白字段，不替换人工输入或已录入 DOI。"""
+        from core.doi import valid_doi
+        from core.metadata import clean_fields
+        from core.resolver import titles_conflict
+
+        values = clean_fields(self.parsed_data or {}, ("title", "authors", "year", "venue", "doi", "url"))
+        form = self._form()
+        if (titles_conflict(form["title"], values.get("title")) or
+                (form["doi"].strip() and values.get("doi") and
+                 (valid_doi(form["doi"]) or "").lower() != values["doi"].lower())):
+            self.status_label.setText("识别的标题或 DOI 与当前论文不符，未自动填入")
             self.status_label.setStyleSheet("color: orange;")
             return
-        
-        extracted = self.parsed_data
-        applied = []
-        
-        if extracted.get('title') and extracted['title'] != self.title_edit.text():
-            self.title_edit.setText(extracted['title'])
-            applied.append("标题")
-        
-        if extracted.get('authors') and extracted['authors'] != self.authors_edit.text():
-            self.authors_edit.setText(extracted['authors'])
-            applied.append("作者")
-        
-        current_year = int(self.year_edit.text()) if self.year_edit.text().isdigit() else None
-        if extracted.get('year') and extracted['year'] != current_year:
-            self.year_edit.setText(str(extracted['year']))
-            applied.append("年份")
-        
-        if extracted.get('doi') and extracted['doi'] != self.doi_edit.text():
-            self.doi_edit.setText(extracted['doi'])
-            if extracted.get('url'):
-                self.url_edit.setText(extracted['url'])
-            applied.append("DOI")
-        
-        if applied:
-            self.status_label.setText(f"已提取: {', '.join(applied)}，请确认后保存")
-            self.status_label.setStyleSheet("color: green;")
-        else:
-            self.status_label.setText("未能从解析结果中提取到新信息")
-            self.status_label.setStyleSheet("color: orange;")
-    
+        applied = 0
+        for key, value in values.items():
+            if not form[key].strip() and form[key] == self._baseline[key]:
+                getattr(self, f"{key}_edit").setText(str(value))
+                applied += 1
+        self.status_label.setText(f"已补充 {applied} 项，请核对后保存" if applied else "没有可自动补充的空缺字段")
+        self.status_label.setStyleSheet("color: green;" if applied else "color: orange;")
+
     def _extract_from_ocr(self, text: str) -> Dict:
         from core.extractor import (
             extract_doi_from_text, extract_year_from_text, 
@@ -590,14 +571,16 @@ class DetailPanel(QWidget):
         )
         
         text = correct_ocr_text(text)
-        result = {'title': None, 'authors': None, 'year': None, 'doi': None, 'url': None}
+        # 文本中的 DOI 是身份校验依据，不能因模型只返回题名和作者就绕过核对。
+        doi = extract_doi_from_text(text)
+        result = {'title': None, 'authors': None, 'year': None, 'doi': doi,
+                  'url': f"https://doi.org/{doi}" if doi else None}
         
         try:
             from core.llm_parser import parse_with_llm
             logger.info(f"[LLM Parsing] Input text length: {len(text)} chars")
             llm_result = parse_with_llm(text)
             if llm_result:
-                logger.info(f"[LLM Parsing] Result: {llm_result}")
                 if llm_result.get('title'):
                     result['title'] = llm_result['title']
                 if llm_result.get('authors'):
@@ -621,11 +604,6 @@ class DetailPanel(QWidget):
         emails = extract_emails_from_ocr(text)
         if emails:
             result['emails'] = emails
-        
-        doi = extract_doi_from_text(text)
-        if doi:
-            result['doi'] = doi
-            result['url'] = f"https://doi.org/{doi}"
         
         year = extract_year_from_text(text)
         if year:
@@ -651,336 +629,163 @@ class DetailPanel(QWidget):
         }
         return mapping.get(entry_type, 'other')
     
+    def _form(self):
+        from core.metadata import LABELS
+        return {**{key: getattr(self, f"{key}_edit").text() for key in LABELS},
+                "entry_type": self.entry_type_combo.currentText(), "tags": self.tag_edit.text()}
+
     def _save_changes(self):
         if not self.current_paper or not self.db:
             return
-        
+        from math import isfinite
+        from core.doi import valid_doi
+
         try:
-            year_text = self.year_edit.text().strip()
-            year = int(year_text) if year_text.isdigit() else None
-            
-            # 检查关键字段是否变化，用于决定是否自动更新bibkey
-            old_title = self.current_paper.get('title') or ''
-            old_authors = self.current_paper.get('authors') or ''
-            old_year = self.current_paper.get('year')
-            
-            new_title = self.title_edit.text().strip() or None
-            new_authors = self.authors_edit.text().strip() or None
-            new_year = year
-            
-            key_fields_changed = (
-                new_title != old_title or 
-                new_authors != old_authors or 
-                new_year != old_year
-            )
-            
-            # 如果关键字段变化且bibkey未手动修改，则自动更新bibkey
-            current_bibkey = self.bibtex_key_edit.text().strip() or None
-            if key_fields_changed and current_bibkey == (self.current_paper.get('bibtex_key') or None):
+            form = self._form()
+            updates = {k: v.strip() or None for k, v in form.items() if v != self._baseline[k]}
+            if not updates:
+                self.status_label.setText("没有待保存的修改")
+                return
+            if updates.get("year"):
+                year = updates["year"]
+                if not (len(year) == 4 and year.isascii() and year.isdigit() and 1000 <= int(year) <= 2999):
+                    raise ValueError("年份应为四位数字。")
+                updates["year"] = int(year)
+            if updates.get("doi"):
+                doi = valid_doi(updates["doi"])
+                if not doi:
+                    raise ValueError("DOI 格式有误，请检查后保存。")
+                updates["doi"] = doi
+            if updates.get("impact_factor"):
+                factor = float(updates["impact_factor"])
+                if not isfinite(factor) or factor < 0:
+                    raise ValueError("影响因子应为非负数。")
+                updates["impact_factor"] = factor
+            if "entry_type" in updates:
+                updates["publication_type"] = self._infer_publication_type(updates["entry_type"])
+            if ({"title", "authors", "year"} & updates.keys()
+                    and "bibtex_key" not in updates and not self._baseline["bibtex_key"]):
                 from core.extractor import generate_bibtex_key
-                new_bibkey = generate_bibtex_key({
-                    'title': new_title,
-                    'authors': new_authors,
-                    'year': new_year
-                })
-                current_bibkey = new_bibkey
-                self.bibtex_key_edit.setText(new_bibkey)
-            
-            updates = {
-                'title': new_title,
-                'authors': new_authors,
-                'year': new_year,
-                'venue': self.venue_edit.text().strip() or None,
-                'doi': self.doi_edit.text().strip() or None,
-                'url': self.url_edit.text().strip() or None,
-                'volume': self.volume_edit.text().strip() or None,
-                'issue': self.issue_edit.text().strip() or None,
-                'pages': self.pages_edit.text().strip() or None,
-                'entry_type': self.entry_type_combo.currentText(),
-                'publication_type': self._infer_publication_type(self.entry_type_combo.currentText()),
-                'bibtex_key': current_bibkey,
-                'impact_factor': float(self.impact_factor_edit.text()) if self.impact_factor_edit.text().strip() else None
-            }
-            self.db.update_paper(self.current_paper['id'], **updates)
-            
-            # 保存标签
-            tag_names = [t.strip() for t in self.tag_edit.text().split(';') if t.strip()]
-            self.db.set_paper_tags(self.current_paper['id'], tag_names)
-            
-            # 自动添加期刊/会议标签
-            self.db.auto_tag_paper_by_type(
-                self.current_paper['id'],
-                entry_type=updates.get('entry_type'),
-                publication_type=updates.get('publication_type')
-            )
-            
-            # 更新current_paper以反映新值
-            self.current_paper.update(updates)
-            
+                updates["bibtex_key"] = generate_bibtex_key({**self._original, **updates})
+            tags = None
+            if "tags" in updates:
+                tags = [t.strip() for t in (updates.pop("tags") or "").split(";") if t.strip()]
+
+            saved = self.db.save_paper_edits(self._original, updates, tags=tags, original_tags=self._tags)
+            self.current_paper.update(saved)
+            self._original = saved
+            for key in ("doi", "bibtex_key"):
+                if key in updates:
+                    getattr(self, f"{key}_edit").setText(saved[key] or "")
+            self._load_tags()
+            self._baseline = self._form()
             self.status_label.setText("已保存")
             self.status_label.setStyleSheet("color: green; font-weight: bold;")
             self.data_changed.emit(self.current_paper)
-        except Exception as e:
-            self.status_label.setText(f"保存失败: {e}")
+        except Exception as exc:
+            self.status_label.setText(f"保存失败: {exc}")
             self.status_label.setStyleSheet("color: red;")
-    
-    def _resolve_doi(self):
-        if not self.current_paper:
+
+    def _load_tags(self):
+        tags = self.db.get_paper_tags(self.current_paper["id"]) if self.db else []
+        self._tags = [t["name"] for t in tags]
+        self.tag_edit.setText("; ".join(self._tags))
+
+    def refresh_tags(self):
+        if self.current_paper and self.tag_edit.text() == self._baseline["tags"]:
+            self._load_tags()
+            self._baseline["tags"] = self.tag_edit.text()
+
+    def _can_review(self):
+        window = self.window()
+        if self.ocr_in_progress or (hasattr(window, "_library_busy") and window._library_busy()):
+            self.status_label.setText("请等待扫描或识别完成后再核对")
+            return False
+        return True
+
+    def _query_one(self, mode):
+        if not self._can_review() or not self.current_paper:
             return
-        self.status_label.setText("DOI查找已触发，请稍后刷新查看结果")
-        self.status_label.setStyleSheet("color: blue;")
+        from ui.metadata_dialog import MetadataDialog
+
+        # 包括还没保存的手动输入。只向表单应用勾选项，不直接更新库。
+        target = self.current_paper
+        form = self._form()
+        dialog = MetadataDialog(mode, self, form={"id": target["id"], **form})
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            if target is not self.current_paper or form != self._form():
+                self.status_label.setText("当前论文或输入已经改变，请重新查询")
+                return
+            updates = dialog.updates[target["id"]]
+            if updates.get("doi") and self.db:
+                other = self.db.get_paper_by_doi(updates["doi"])
+                if other and other["id"] != target["id"]:
+                    self.status_label.setText(f"该 DOI 已属于记录 #{other['id']}，请在文献库检查中核对")
+                    return
+            for key, value in updates.items():
+                getattr(self, f"{key}_edit").setText(str(value))
+            self.status_label.setText(f"已填入 {len(updates)} 项，请核实后保存")
+            self.status_label.setStyleSheet("color: green;")
+        finally:
+            dialog.deleteLater()
+
+    def _review_selected(self, mode):
+        if not self.db or not self._can_review():
+            return
+        from core.metadata import prepare_batch
+        from ui.metadata_dialog import MetadataDialog
+
+        current = self.current_paper
+        papers = self.selected_papers or ([current] if current else [])
+        if not papers:
+            self.status_label.setText("请先选择论文")
+            return
+        dirty = current["id"] if current and self._form() != self._baseline else None
+        try:
+            batch = prepare_batch(self.db, (p["id"] for p in papers))
+        except Exception as exc:
+            QMessageBox.warning(self, "无法读取论文", str(exc))
+            return
+        dialog = MetadataDialog(mode, self, db=self.db, batch=batch, dirty=dirty)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            if current and current["id"] in dialog.updates and self.current_paper is current:
+                # 保留附件路径与 OCR 草稿，重新加载包括更新时间在内的实际数据库值。
+                saved = self.db.get_paper_by_id(current["id"])
+                if saved:
+                    ocr, parsed = self.ocr_result.toPlainText(), self.parsed_data
+                    self.load_paper({**current, **saved})
+                    self.ocr_result.setPlainText(ocr)
+                    self.parsed_data = parsed
+                else:
+                    self.load_paper(None)
+            self.data_changed.emit({"action": "refresh"})
+            self.status_label.setText(f"已更新 {len(dialog.updates)} 篇论文")
+            QMessageBox.information(self, "题录已更新", f"操作前的数据库备份已保存到\n{dialog.backup}")
+        finally:
+            dialog.deleteLater()
+
+    def _resolve_doi(self):
+        self._query_one("find")
+
+    def _query_by_doi(self):
+        self._query_one("doi")
 
     def _query_impact_factor(self):
-        if not self.db or not self.current_paper:
-            return
-        
-        journal = self.venue_edit.text().strip()
-        if not journal:
-            self.status_label.setText("请先输入期刊名称")
-            self.status_label.setStyleSheet("color: orange;")
-            return
-        
-        self.if_btn.setEnabled(False)
-        self.if_btn.setText("查询中...")
-        
-        try:
-            from core.journal_impact import query_impact_factor
-            impact_factor = query_impact_factor(journal)
-            
-            if impact_factor and impact_factor > 0:
-                self.impact_factor_edit.setText(f"{impact_factor:.1f}")
-                self.status_label.setText(f"已获取 {journal} IF: {impact_factor:.1f}")
-                self.status_label.setStyleSheet("color: green;")
-                
-                if self.current_paper:
-                    self.db.update_paper(self.current_paper['id'], impact_factor=impact_factor)
-                    self.status_label.setText(f"已获取并保存 {journal} IF: {impact_factor:.1f}")
-            else:
-                self.status_label.setText(f"未找到 {journal} 的影响因子")
-                self.status_label.setStyleSheet("color: orange;")
-        except Exception as e:
-            self.status_label.setText(f"查询失败: {e}")
-            self.status_label.setStyleSheet("color: red;")
-        finally:
-            self.if_btn.setEnabled(True)
-            self.if_btn.setText("查询")
+        self._query_one("impact")
+
+    def _update_selected_by_doi(self):
+        self._review_selected("doi")
 
     def _update_selected_impact_factors(self):
-        """更新选中文献的影响因子"""
-        if not self.db:
-            return
-        
-        papers = self.selected_papers if self.selected_papers else ([self.current_paper] if self.current_paper else [])
-        if not papers:
-            self.status_label.setText("请先选择要更新的文献")
-            self.status_label.setStyleSheet("color: orange;")
-            return
-        
-        self.status_label.setText(f"正在更新 {len(papers)} 篇文献的影响因子...")
-        self.status_label.setStyleSheet("color: blue;")
-        self.if_update_btn.setEnabled(False)
-        self.status_label.repaint()
-        
-        try:
-            from core.journal_impact import query_impact_factor
-            updated = 0
-            
-            for paper in papers:
-                venue = paper.get('venue')
-                if venue:
-                    impact_factor = query_impact_factor(venue)
-                    if impact_factor and impact_factor > 0:
-                        self.db.update_paper(paper['id'], impact_factor=impact_factor)
-                        self.db.upsert_journal_impact_factor(venue, impact_factor)
-                        updated += 1
-            
-            self.status_label.setText(f"更新完成，更新了 {updated}/{len(papers)} 篇文献的IF")
-            self.status_label.setStyleSheet("color: green;")
-            self.data_changed.emit({'action': 'refresh'})
-        except Exception as e:
-            self.status_label.setText(f"更新失败: {e}")
-            self.status_label.setStyleSheet("color: red;")
-        finally:
-            self.if_update_btn.setEnabled(True)
-    
-    def _query_by_doi(self):
-        """通过DOI查询文献信息"""
-        if not self.current_paper:
-            return
-        
-        doi = self.doi_edit.text().strip()
-        if not doi:
-            self.status_label.setText("请先输入DOI")
-            self.status_label.setStyleSheet("color: orange;")
-            return
-        
-        self.doi_query_btn.setEnabled(False)
-        self.doi_query_btn.setText("查询中...")
-        self.status_label.setText("正在通过DOI查询...")
-        self.status_label.setStyleSheet("color: blue;")
-        
-        try:
-            from core.resolver import query_crossref_by_doi
-            result = query_crossref_by_doi(doi)
-            
-            if result:
-                applied = []
-                
-                if result.get('title') and result['title'] != self.title_edit.text():
-                    self.title_edit.setText(result['title'])
-                    applied.append("标题")
-                
-                if result.get('authors') and result['authors'] != self.authors_edit.text():
-                    self.authors_edit.setText(result['authors'])
-                    applied.append("作者")
-                
-                if result.get('year') and str(result['year']) != self.year_edit.text():
-                    self.year_edit.setText(str(result['year']))
-                    applied.append("年份")
-                
-                if result.get('venue') and result['venue'] != self.venue_edit.text():
-                    self.venue_edit.setText(result['venue'])
-                    applied.append("出版物")
-                
-                if result.get('volume') and result['volume'] != self.volume_edit.text():
-                    self.volume_edit.setText(result['volume'])
-                    applied.append("卷")
-                
-                if result.get('issue') and result['issue'] != self.issue_edit.text():
-                    self.issue_edit.setText(result['issue'])
-                    applied.append("期")
-                
-                if result.get('pages') and result['pages'] != self.pages_edit.text():
-                    self.pages_edit.setText(result['pages'])
-                    applied.append("页码")
-                
-                if result.get('url') and not self.url_edit.text():
-                    self.url_edit.setText(result['url'])
-                
-                if applied:
-                    self.status_label.setText(f"已获取: {', '.join(applied)}，请确认后保存")
-                    self.status_label.setStyleSheet("color: green;")
-                else:
-                    self.status_label.setText("DOI信息与当前数据一致")
-                    self.status_label.setStyleSheet("color: orange;")
-            else:
-                self.status_label.setText("未找到该DOI的文献信息")
-                self.status_label.setStyleSheet("color: orange;")
-        
-        except Exception as e:
-            self.status_label.setText(f"查询失败: {e}")
-            self.status_label.setStyleSheet("color: red;")
-        finally:
-            self.doi_query_btn.setEnabled(True)
-            self.doi_query_btn.setText("查询")
-    
-    def _update_selected_by_doi(self):
-        """通过DOI更新选中文献的信息"""
-        if not self.db:
-            return
-        
-        papers = self.selected_papers if self.selected_papers else ([self.current_paper] if self.current_paper else [])
-        if not papers:
-            self.status_label.setText("请先选择要更新的文献")
-            self.status_label.setStyleSheet("color: orange;")
-            return
-        
-        from core.resolver import query_crossref_by_doi
-        
-        self.status_label.setText(f"正在通过DOI更新 {len(papers)} 篇文献...")
-        self.status_label.setStyleSheet("color: blue;")
-        self.doi_update_all_btn.setEnabled(False)
-        self.doi_update_all_btn.setText("更新中...")
-        self.status_label.repaint()
-        
-        try:
-            updated = 0
-            skipped = 0
-            failed = 0
-            
-            for paper in papers:
-                doi = paper.get('doi')
-                if not doi:
-                    skipped += 1
-                    continue
-                
-                try:
-                    result = query_crossref_by_doi(doi)
-                    if result:
-                        updates = {}
-                        for field in ['title', 'authors', 'year', 'venue', 'volume', 'issue', 'pages', 'url']:
-                            val = result.get(field)
-                            if val and str(val) != str(paper.get(field) or ''):
-                                updates[field] = val
-                        
-                        if updates:
-                            updates['source'] = 'doi_lookup'
-                            updates['confidence'] = 100
-                            self.db.update_paper(paper['id'], **updates)
-                            updated += 1
-                            logger.info(f"Updated paper {paper['id']} by DOI: {doi}")
-                        else:
-                            skipped += 1
-                    else:
-                        failed += 1
-                except Exception as e:
-                    failed += 1
-                    logger.error(f"Failed to update paper {paper['id']}: {e}")
-            
-            self.status_label.setText(f"DOI更新完成：更新 {updated} 篇，跳过 {skipped} 篇，失败 {failed} 篇")
-            self.status_label.setStyleSheet("color: green;")
-            self.data_changed.emit({'action': 'refresh'})
-            
-        except Exception as e:
-            self.status_label.setText(f"批量更新失败: {e}")
-            self.status_label.setStyleSheet("color: red;")
-        finally:
-            self.doi_update_all_btn.setEnabled(True)
-            self.doi_update_all_btn.setText("更新选中DOI")
-    
+        self._review_selected("impact")
+
     def _update_selected_bibkeys(self):
-        """重新生成选中文献的BibTeX Key"""
-        if not self.db:
-            return
-        
-        papers = self.selected_papers if self.selected_papers else ([self.current_paper] if self.current_paper else [])
-        if not papers:
-            self.status_label.setText("请先选择要更新的文献")
-            self.status_label.setStyleSheet("color: orange;")
-            return
-        
-        from core.extractor import generate_bibtex_key
-        
-        self.status_label.setText(f"正在更新 {len(papers)} 篇文献的BibKey...")
-        self.status_label.setStyleSheet("color: blue;")
-        self.bibkey_update_btn.setEnabled(False)
-        self.status_label.repaint()
-        
-        try:
-            updated = 0
-            
-            for paper in papers:
-                new_key = generate_bibtex_key(paper)
-                if new_key and new_key != paper.get('bibtex_key'):
-                    self.db.update_paper(paper['id'], bibtex_key=new_key)
-                    updated += 1
-                    logger.info(f"Updated bibkey for paper {paper['id']}: {new_key}")
-            
-            self.status_label.setText(f"BibKey更新完成，更新了 {updated}/{len(papers)} 篇文献")
-            self.status_label.setStyleSheet("color: green;")
-            self.data_changed.emit({'action': 'refresh'})
-            
-            # 如果当前论文被更新，刷新显示
-            if self.current_paper and self.current_paper in papers:
-                new_key = generate_bibtex_key(self.current_paper)
-                self.bibtex_key_edit.setText(new_key)
-            
-        except Exception as e:
-            self.status_label.setText(f"更新失败: {e}")
-            self.status_label.setStyleSheet("color: red;")
-        finally:
-            self.bibkey_update_btn.setEnabled(True)
-    
+        self._review_selected("bibkey")
+
     def _auto_tag_selected(self):
         """根据类型自动为选中文献添加期刊/会议/中文/英文标签"""
         if not self.db:
@@ -1018,9 +823,7 @@ class DetailPanel(QWidget):
             self.status_label.setStyleSheet("color: green;")
             
             # 刷新当前论文的标签显示
-            if self.current_paper:
-                tags = self.db.get_paper_tags(self.current_paper['id'])
-                self.tag_edit.setText('; '.join([t['name'] for t in tags]))
+            self.refresh_tags()
             
             self.data_changed.emit({'action': 'refresh'})
             

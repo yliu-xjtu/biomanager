@@ -430,6 +430,9 @@ class MainWindow(QMainWindow):
         check_action = QAction("文献库检查…", self)
         check_action.triggered.connect(self._show_library_maintenance)
         tools_menu.addAction(check_action)
+        format_action = QAction("规范作者和出版物…", self)
+        format_action.triggered.connect(self._review_paper_names)
+        tools_menu.addAction(format_action)
         
         view_menu = tools_menu.addMenu("查看")
         
@@ -1201,6 +1204,13 @@ class MainWindow(QMainWindow):
         self._open_attachment(self.paper_model.get_paper_at(index.row()))
 
     @Slot()
+    def _review_paper_names(self):
+        if self.tab_widget.currentIndex() != 0:
+            self.statusBar().showMessage("请在论文列表中选择需要规范的条目")
+            return
+        self.detail_panel._review_selected("format")
+
+    @Slot()
     def _show_library_maintenance(self):
         if not self.db or self._library_busy():
             return
@@ -1836,10 +1846,7 @@ class MainWindow(QMainWindow):
     
     def _refresh_paper_tags(self):
         self.refresh_table()
-        current = self.detail_panel.current_paper
-        if current:
-            tags = self.db.get_paper_tags(current['id'])
-            self.detail_panel.tag_edit.setText('; '.join(tag['name'] for tag in tags))
+        self.detail_panel.refresh_tags()
 
     def _context_add_tag(self, table_view, model):
         """右键菜单：添加标签"""
