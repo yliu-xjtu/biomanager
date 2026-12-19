@@ -1,100 +1,168 @@
-from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex
-from typing import List, Dict, Any
+"""论文、专利、软著共用的表格显示和视图排序。"""
 
-COLUMNS = ['', '标题', '作者', '年份', '刊物', '文件名', '识别状态', '识别分数']
-COL_WIDTHS = [35, 280, 160, 50, 120, 160, 80, 70]
+import math
+import re
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt
+
+COLUMNS = ['序号', '标题', '作者', '年份', '刊物', '文件名', '识别状态', '识别分数']
+COL_WIDTHS = [68, 280, 160, 50, 120, 160, 80, 70]
+_STATUS = {
+    'pending': '等待解析',
+    'success': '成功',
+    'needs_review': '需审核',
+    'needs_ocr': '需OCR',
+    'failed': '失败',
+}
+_DISPLAY, _BACKGROUND = Qt.DisplayRole, Qt.BackgroundRole
+_FLAGS = Qt.ItemIsSelectable | Qt.ItemIsEnabled
+
 
 def format_author_name(author: str) -> str:
-    if not author or ';' in author:
-        return author
+    # 保留作者原有姓名顺序。
     return author
-    parts = author.strip().split()
-    if len(parts) >= 2:
-        last_name = parts[-1]
-        first_name = ' '.join(parts[:-1])
-        return f"{last_name}, {first_name}"
-    return author
+
 
 def format_authors_for_display(authors_text: str) -> str:
     if not authors_text:
         return ''
-    authors = [a.strip() for a in authors_text.split(';') if a.strip()]
-    formatted = [format_author_name(a) for a in authors]
-    return '; '.join(formatted)
+    return '; '.join(filter(None, map(str.strip, authors_text.split(';'))))
 
-class PaperTableModel(QAbstractTableModel):
-    def __init__(self, data: List[Dict[str, Any]] = None):
+
+def _number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def format_confidence(value) -> str:
+    score = _number(value)
+    return f'{score:.1f}' if score is not None else ''
+
+
+class RecordTableModel(QAbstractTableModel):
+    """_source 保持数据库返回的顺序，_data 始终对应当前视图的行号。"""
+
+    score_column = None  # 证书按整行标色，论文只标识别分数列。
+
+    def __init__(self, data=None):
         super().__init__()
-        self._data = data or []
-    
-    def rowCount(self, parent=QModelIndex()) -> int:
-        return len(self._data)
-    
-    def columnCount(self, parent=QModelIndex()) -> int:
-        return len(COLUMNS)
-    
-    def data(self, index: QModelIndex, role=Qt.DisplayRole) -> Any:
-        if not index.isValid():
+        self._source = self._data = data or []
+        self._sort_column = 0
+        self._reverse = False
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._data)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.columns)
+
+    @staticmethod
+    def _display(item, field):
+        value = item.get(field)
+        if field == 'software_name' and not value:
+            value = item.get('title')
+        if field == 'authors':
+            return format_authors_for_display(str(value or ''))
+        if field == 'parse_status':
+            return str(_STATUS.get(value, value or ''))
+        if field == 'confidence':
+            return format_confidence(value)
+        return str(value) if value is not None else ''
+
+    def data(self, index, role=_DISPLAY):
+        # 表格绘制会为同一个单元格反复请求字体、对齐方式等角色。
+        if (role != _DISPLAY and role != _BACKGROUND) or not index.isValid():
             return None
-        
-        row = index.row()
-        col = index.column()
-        
-        if role == Qt.DisplayRole:
-            if col == 0:
-                return str(row + 1)
-            field_map = {
-                1: 'title',
-                2: 'authors',
-                3: 'year',
-                4: 'venue',
-                5: 'file_name',
-                6: 'parse_status',
-                7: 'confidence'
-            }
-            field = field_map.get(col, '')
-            value = self._data[row].get(field, '')
-            if col == 2:
-                return format_authors_for_display(str(value)) if value else ''
-            if col == 6:
-                status_map = {
-                    'pending': '等待解析',
-                    'success': '成功',
-                    'needs_review': '需审核',
-                    'needs_ocr': '需OCR',
-                    'failed': '失败'
-                }
-                return status_map.get(value, value or '')
-            if col == 7:
-                return f"{value:.1f}" if value else "0.0"
-            return str(value) if value else ''
-        
-        if role == Qt.BackgroundRole and col == 7:
-            confidence = self._data[row].get('confidence', 0)
-            if confidence < 50:
-                return Qt.lightGray
-            elif confidence < 80:
-                return Qt.yellow
-        
+        row, column = index.row(), index.column()
+        if not (0 <= row < len(self._data) and 0 <= column < len(self.fields)):
+            return None
+        item = self._data[row]
+        if role == _DISPLAY:
+            return str(row + 1) if column == 0 else self._display(item, self.fields[column])
+        if self.score_column is None or column == self.score_column:
+            score = _number(item.get('confidence'))
+            if score is not None and score < 80:
+                return Qt.lightGray if score < 50 else Qt.yellow
         return None
-    
-    def headerData(self, section: int, orientation: Qt.Orientation, role=Qt.DisplayRole) -> Any:
-        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
-            return COLUMNS[section]
-        if role == Qt.SizeHintRole and orientation == Qt.Horizontal:
-            return COL_WIDTHS[section]
+
+    def headerData(self, section, orientation, role=_DISPLAY):
+        if orientation != Qt.Horizontal or not 0 <= section < len(self.columns):
+            return None
+        if role == _DISPLAY:
+            return self.columns[section]
+        if role == Qt.ToolTipRole:
+            return '点击恢复手动顺序' if section == 0 else '点击按此列排序，再次点击切换升降序'
+        if role == Qt.SizeHintRole:
+            return QSize(self.widths[section], 30)
         return None
-    
-    def flags(self, index: QModelIndex) -> Qt.ItemFlags:
-        return Qt.ItemIsSelectable | Qt.ItemIsEnabled
-    
-    def update_data(self, data: List[Dict[str, Any]]):
+
+    def flags(self, index):
+        return _FLAGS if index.isValid() else Qt.NoItemFlags
+
+    def is_manual_order(self):
+        return self._sort_column == 0
+
+    def _key(self, item, field):
+        if field in ('year', 'confidence'):
+            return _number(item.get(field))
+        text = self._display(item, field).strip().casefold()
+        if field.endswith('_date'):
+            # 兼容 2023年9月 和 2023-10-01 等混合写法。
+            return tuple(map(int, re.findall(r'\d{1,4}', text))) or None
+        if field == 'version' and text:
+            return [int(s) if s.isdecimal() else s for s in re.split(r'(\d{1,18})', text)]
+        return text or None
+
+    def _ordered(self, items):
+        if self.is_manual_order():
+            return items
+        field = self.fields[self._sort_column]
+        # 缺值始终在末尾，同值保留手动顺序。
+        present, missing = [], []
+        for item in items:
+            value = self._key(item, field)
+            if value is None:
+                missing.append(item)
+            else:
+                present.append((value, item))
+        present.sort(key=lambda pair: pair[0], reverse=self._reverse)
+        return [item for _, item in present] + missing
+
+    def sort(self, column, order=Qt.AscendingOrder):
+        if not -1 <= column < len(self.fields):
+            return
+        self._sort_column = max(column, 0)
+        self._reverse = order == Qt.DescendingOrder
+        ordered = self._ordered(self._source)
+        if ordered is self._data or not ordered:
+            return
+        # 不能用模型重置或只交换行内容，否则会丢失选区或把操作指向另一条记录。
+        self.layoutAboutToBeChanged.emit()
+        indexes = self.persistentIndexList()
+        if indexes:
+            positions = {id(item): row for row, item in enumerate(ordered)}
+            targets = [self.index(positions[id(self._data[i.row()])], i.column()) for i in indexes]
+            self.changePersistentIndexList(indexes, targets)
+        self._data = ordered
+        self.layoutChanged.emit()
+
+    def update_data(self, data):
+        ordered = self._ordered(data)
         self.beginResetModel()
-        self._data = data
+        self._source, self._data = data, ordered
         self.endResetModel()
-    
-    def get_paper_at(self, row: int) -> Dict[str, Any]:
+
+
+class PaperTableModel(RecordTableModel):
+    columns, widths = COLUMNS, COL_WIDTHS
+    fields = ('', 'title', 'authors', 'year', 'venue', 'file_name', 'parse_status', 'confidence')
+    score_column = 7
+
+    def get_paper_at(self, row):
         return self._data[row] if 0 <= row < len(self._data) else None
-    
-    def get_selected_papers(self, rows: List[int]) -> List[Dict[str, Any]]:
+
+    def get_selected_papers(self, rows):
         return [self._data[r] for r in rows if 0 <= r < len(self._data)]

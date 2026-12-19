@@ -84,6 +84,7 @@ class PatentDetailPanel(QWidget):
         self.ocr_in_progress = False
         self.parsed_data = None
         self._setup_ui()
+        self.load_patent(None)
     
     def set_database(self, db, get_abs_path: Callable, patent_model=None):
         self.db = db
@@ -269,8 +270,23 @@ class PatentDetailPanel(QWidget):
             self.open_file_btn.setEnabled(False)
             self.save_btn.setEnabled(False)
             self.delete_btn.setEnabled(False)
+            self._original = {}
+            self._tags = []
+            self._baseline = self._form()
             return
-        
+
+        try:
+            tags = self.db.get_patent_tags(patent["id"]) if self.db else []
+        except Exception as exc:
+            self.load_patent(None)
+            self.status_label.setText(f"无法加载证书标签：{exc}")
+            self.status_label.setStyleSheet("color: red;")
+            return
+        self._fill_fields(patent, [t["name"] for t in tags])
+
+    def _fill_fields(self, patent, tag_names):
+        self._original = dict(patent)
+        self._tags = tag_names
         self.save_btn.setEnabled(True)
         self.delete_btn.setEnabled(True)
         
@@ -298,11 +314,9 @@ class PatentDetailPanel(QWidget):
         self.file_path_edit.setText(file_path)
         self.open_file_btn.setEnabled(bool(file_path))
         
-        # 加载标签
-        if self.db:
-            tags = self.db.get_patent_tags(patent['id'])
-            self.tag_edit.setText('; '.join([t['name'] for t in tags]))
-    
+        self.tag_edit.setText("; ".join(tag_names))
+        self._baseline = self._form()
+
     def _trigger_ocr(self):
         """触发OCR识别"""
         if not self.current_patent:
@@ -486,46 +500,48 @@ class PatentDetailPanel(QWidget):
         abs_path = self.get_abs_path(file_path) if self.get_abs_path else file_path
         open_local_path(self, abs_path)
 
+    def _form(self):
+        return {
+            "title": self.title_edit.text(),
+            "patent_type": self.patent_type_combo.currentText(),
+            "patent_number": self.patent_number_edit.text(),
+            "grant_number": self.grant_number_edit.text(),
+            "inventors": self.inventors_edit.text(),
+            "patentee": self.patentee_edit.text(),
+            "application_date": self.application_date_edit.text(),
+            "grant_date": self.grant_date_edit.text(),
+            "tags": self.tag_edit.text(),
+        }
+
     def _save(self):
         if not self.db or not self.current_patent:
             return
-        
         try:
-            self.db.update_patent(
-                self.current_patent['id'],
-                title=self.title_edit.text().strip(),
-                patent_type=self.patent_type_combo.currentText(),
-                patent_number=self.patent_number_edit.text().strip(),
-                grant_number=self.grant_number_edit.text().strip(),
-                inventors=self.inventors_edit.text().strip(),
-                patentee=self.patentee_edit.text().strip(),
-                application_date=self.application_date_edit.text().strip(),
-                grant_date=self.grant_date_edit.text().strip())
-            
-            # 保存标签
-            tag_names = [t.strip() for t in self.tag_edit.text().split(';') if t.strip()]
-            self.db.set_patent_tags(self.current_patent['id'], tag_names)
-            
-            self.data_changed.emit(self.current_patent['id'])
-            
+            updates = {k: v.strip() for k, v in self._form().items() if v != self._baseline[k]}
+            if not updates:
+                self.status_label.setText("没有待保存的修改")
+                return
+            tags = None
+            if "tags" in updates:
+                tags = [t.strip() for t in updates.pop("tags").split(";") if t.strip()]
+            saved, tag_names = self.db.save_certificate_edits(
+                "patent", self._original, updates, tags=tags, original_tags=self._tags
+            )
+            self.current_patent.update(saved)
+            self._fill_fields(saved, tag_names)
             self.status_label.setText("专利信息已保存")
             self.status_label.setStyleSheet("color: green;")
+            self.data_changed.emit(saved["id"])
         except Exception as e:
             self.status_label.setText(f"保存失败: {e}")
             self.status_label.setStyleSheet("color: red;")
-    
+
     def _delete(self):
-        if not self.db or not self.current_patent:
-            return
-        
-        reply = QMessageBox.question(self, "确认删除", "确定要删除此专利吗？",
-                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if reply == QMessageBox.No:
-            return
-        
-        try:
-            self.db.delete_patent(self.current_patent['id'])
-            self.data_changed.emit(-1)
+        from ui.delete_dialog import confirm_delete
+
+        def selection():
+            return [self.current_patent] if self.current_patent else []
+
+        if self.current_patent and confirm_delete(self, "patents", selection):
             self.load_patent(None)
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"删除失败: {e}")
+            self.data_changed.emit(-1)
