@@ -5,8 +5,8 @@ import re
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt
 
-COLUMNS = ['序号', '标题', '作者', '年份', '刊物', '文件名', '附件解析', '匹配分']
-COL_WIDTHS = [68, 280, 160, 50, 120, 160, 80, 70]
+COLUMNS = ['序号', '标题', '作者', '年份', '刊物', '文件名', '附件解析', '匹配分', 'DOI', '引用键', '标签']
+COL_WIDTHS = [68, 280, 160, 60, 120, 160, 80, 70, 210, 140, 160]
 _STATUS = {
     'pending': '等待解析',
     'success': '成功',
@@ -48,12 +48,14 @@ class RecordTableModel(QAbstractTableModel):
     """_source 保持数据库返回的顺序，_data 始终对应当前视图的行号。"""
 
     score_column = None  # 证书按整行标色，论文只标识别分数列。
+    optional_fields = ("tag_text",)
 
     def __init__(self, data=None):
         super().__init__()
         self._source = self._data = data or []
         self._sort_column = 0
         self._reverse = False
+        self.tag_names = {}
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self._data)
@@ -61,9 +63,10 @@ class RecordTableModel(QAbstractTableModel):
     def columnCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.columns)
 
-    @staticmethod
-    def _display(item, field):
+    def _display(self, item, field):
         value = item.get(field)
+        if field == "tag_text" and value is None:
+            return "；".join(self.tag_names.get(item.get("id"), ()))
         if field == 'software_name' and not value:
             value = item.get('title')
         if field == 'authors':
@@ -76,12 +79,15 @@ class RecordTableModel(QAbstractTableModel):
 
     def data(self, index, role=_DISPLAY):
         # 表格绘制会为同一个单元格反复请求字体、对齐方式等角色。
-        if (role != _DISPLAY and role != _BACKGROUND) or not index.isValid():
+        if role not in (_DISPLAY, _BACKGROUND, Qt.ToolTipRole) or not index.isValid():
             return None
         row, column = index.row(), index.column()
         if not (0 <= row < len(self._data) and 0 <= column < len(self.fields)):
             return None
         item = self._data[row]
+        if role == Qt.ToolTipRole:
+            value = self._display(item, self.fields[column])
+            return value or None
         if role == _DISPLAY:
             return str(row + 1) if column == 0 else self._display(item, self.fields[column])
         if self.score_column is None or column == self.score_column:
@@ -98,7 +104,7 @@ class RecordTableModel(QAbstractTableModel):
         if role == _DISPLAY:
             return self.columns[section]
         if role == Qt.ToolTipRole:
-            return '点击恢复手动顺序' if section == 0 else '点击按此列排序，再次点击切换升降序'
+            return ('点击恢复手动顺序' if section == 0 else '点击按此列排序，再次点击切换升降序') + '，右键管理显示列'
         if role == Qt.SizeHintRole:
             return QSize(self.widths[section], 30)
         return None
@@ -162,7 +168,9 @@ class RecordTableModel(QAbstractTableModel):
 
 class PaperTableModel(RecordTableModel):
     columns, widths = COLUMNS, COL_WIDTHS
-    fields = ('', 'title', 'authors', 'year', 'venue', 'file_name', 'parse_status', 'confidence')
+    fields = ('', 'title', 'authors', 'year', 'venue', 'file_name', 'parse_status', 'confidence',
+              'doi', 'bibtex_key', 'tag_text')
+    optional_fields = ("doi", "bibtex_key", "tag_text")
     score_column = 7
 
     def data(self, index, role=_DISPLAY):

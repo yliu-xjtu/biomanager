@@ -1,0 +1,180 @@
+"""本机常用文件夹和文件。所有操作仅修改快捷项，不移动或删除原件。"""
+import os
+import sys
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from unicodedata import normalize
+from uuid import uuid4
+
+from PySide6.QtCore import QLockFile
+
+from core import settings
+
+
+@dataclass(frozen=True)
+class Entry:
+    id: str
+    name: str
+    path: str
+    group: str
+
+
+def _label(value, *, empty=False):
+    if not isinstance(value, str) or (not empty and not value.strip()) or any(c in value for c in "\0\r\n"):
+        raise ValueError("请填写有效的名称或分组，不能包含换行。")
+    return value.strip()
+
+
+def _key(path):
+    # 不调用 resolve 或 realpath。软链接本身是用户选定的快捷项。
+    value = os.path.normcase(str(Path(path)))
+    return normalize("NFC", value).casefold() if sys.platform == "darwin" else value
+
+
+def _absolute(value):
+    if isinstance(value, os.PathLike):
+        value = os.fspath(value)
+    if not isinstance(value, str) or "\0" in value or not Path(value).is_absolute():
+        raise ValueError("请选择有效的绝对路径。")
+    return str(Path(value))
+
+
+def _many(values):
+    return (values,) if isinstance(values, (str, os.PathLike)) else values
+
+
+class Favorites:
+    def __init__(self, kind):
+        if kind not in ("folders", "files"):
+            raise ValueError("未知的常用项类型。")
+        self.kind = kind
+        self._path = settings.config_dir() / "favorites.json"
+        self.reload()
+
+    @property
+    def entries(self):
+        return list(self._entries)
+
+    def matching_ids(self, paths):
+        """用与添加时相同的路径规则，定位已经保存的快捷项。"""
+        keys = {_key(p) for p in paths}
+        return {entry.id for entry in self._entries if _key(entry.path) in keys}
+
+    def _read(self):
+        if self._path.is_symlink():
+            raise ValueError("常用项配置文件是符号链接，请检查配置目录。")
+        try:
+            data = settings._read_file(self._path)
+            rows = data.get(self.kind, [])
+            if not isinstance(rows, list):
+                raise TypeError
+            entries = [Entry(**row) for row in rows]
+            ids, paths = set(), set()
+            for item in entries:
+                _label(item.id)
+                _label(item.name)
+                _label(item.group, empty=True)
+                key = _key(_absolute(item.path))
+                if item.id in ids or key in paths:
+                    raise ValueError
+                ids.add(item.id)
+                paths.add(key)
+            return data, entries
+        except FileNotFoundError:
+            return {}, []
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ValueError("常用项配置损坏，请先检查配置目录中的 favorites.json。原文件已保留。") from exc
+        except OSError as exc:
+            raise OSError("无法读取常用项，请检查配置目录的访问权限。") from exc
+
+    def reload(self):
+        self._entries = self._read()[1]
+
+    def _save(self, entries):
+        if entries == self._entries:
+            return
+        try:
+            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lock = QLockFile(str(self._path) + ".lock")
+            if not lock.tryLock(100):
+                raise ValueError("常用项正在保存或目录不可写，请稍后重试。")
+            try:
+                # 锁内重读并保留另一类快捷项。只有当前分类与预览一致才可提交。
+                data, current = self._read()
+                if current != self._entries:
+                    raise ValueError("常用项已在其他窗口修改，请刷新后重试。")
+                data[self.kind] = [asdict(entry) for entry in entries]
+                settings._write_file(self._path, data)
+                self._entries = entries
+            finally:
+                lock.unlock()
+        except OSError as exc:
+            raise OSError("无法保存常用项，请检查配置目录的权限和可用空间。") from exc
+
+    def _check(self, path):
+        target = Path(path)
+        if self.kind == "folders":
+            if not target.is_dir():
+                raise ValueError("请选择现有的文件夹。")
+        elif not target.is_file():
+            raise ValueError("请选择现有的文件。")
+
+    def add(self, paths, group=""):
+        group = _label(group, empty=True)
+        added, duplicates, invalid = [], 0, 0
+        known = {_key(e.path) for e in self._entries}
+        for value in _many(paths):
+            try:
+                path = _absolute(value)
+                self._check(path)
+                name = _label(Path(path).name or path)
+            except (ValueError, OSError, TypeError):
+                invalid += 1
+                continue
+            key = _key(path)
+            if key in known:
+                duplicates += 1
+                continue
+            known.add(key)
+            added.append(Entry(uuid4().hex, name, path, group))
+        self._save(self._entries + added)
+        return added, duplicates, invalid
+
+    def _indices(self, ids):
+        wanted = set(_many(ids))
+        indices = [i for i, e in enumerate(self._entries) if e.id in wanted]
+        if len(wanted) != len(indices):
+            raise ValueError("常用项已不存在，请刷新后重新选择。")
+        return indices
+
+    def edit(self, id, *, name, path, group):
+        index, = self._indices([id])
+        entries = self.entries
+        path = _absolute(path)
+        if path != entries[index].path:
+            self._check(path)
+            if any(e.id != id and _key(e.path) == _key(path) for e in entries):
+                raise ValueError("该路径已在常用项中。")
+        entries[index] = Entry(id, _label(name), path, _label(group, empty=True))
+        self._save(entries)
+
+    def remove(self, ids):
+        indices = set(self._indices(ids))
+        self._save([e for i, e in enumerate(self._entries) if i not in indices])
+
+    def move(self, id, offset):
+        if type(offset) is not int or offset not in (-1, 1):
+            raise ValueError("每次只能上移或下移一项。")
+        index, = self._indices([id])
+        target = index + offset
+        entries = self.entries
+        if 0 <= target < len(entries):
+            entries[index], entries[target] = entries[target], entries[index]
+            self._save(entries)
+
+    def regroup(self, ids, group):
+        group = _label(group, empty=True)
+        entries = self.entries
+        for i in self._indices(ids):
+            entries[i] = replace(entries[i], group=group)
+        self._save(entries)
