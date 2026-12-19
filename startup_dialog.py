@@ -1,31 +1,19 @@
-import sys
 import os
-import json
 
-from PySide6.QtWidgets import QApplication, QMessageBox, QDialog, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog
-from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QDialog,
+    QFileDialog,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+)
 
-CONFIG_FILE = 'app_config.json'
+from core.settings import load_last_db_path as load_last_db_path
+from core.settings import save_last_db_path as save_last_db_path
+
 DEFAULT_DB_NAME = 'literature.db'
 
-def load_last_db_path():
-    """加载上次打开的数据库路径"""
-    try:
-        if os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-            return config.get('last_db_path')
-    except Exception:
-        pass
-    return None
-
-def save_last_db_path(db_path):
-    """保存上次打开的数据库路径"""
-    try:
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump({'last_db_path': db_path}, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Warning: Failed to save config: {e}")
 
 class StartupDialog(QDialog):
     def __init__(self):

@@ -1,11 +1,11 @@
-import os
 import hashlib
 import logging
-import json
-from typing import List, Dict, Tuple, Optional
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
+from typing import Dict, List, Optional, Tuple
 
-from core.paths import attachment_path
+from core.paths import RegisteredPaths, attachment_path, path_key
+from core.settings import read_preferences
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -13,15 +13,8 @@ logger = logging.getLogger(__name__)
 
 def get_excluded_folders() -> List[str]:
     """从配置文件读取排除的文件夹列表"""
-    config_path = 'preferences.json'
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                settings = json.load(f)
-                return settings.get('excluded_folders', [])
-        except Exception as e:
-            logger.warning(f"Failed to read excluded folders from config: {e}")
-    return []
+    folders = read_preferences().get('excluded_folders', [])
+    return [f for f in folders if isinstance(f, str)] if isinstance(folders, list) else []
 
 
 def is_path_excluded(path: str, root_dir: str, excluded_folders: List[str]) -> bool:
@@ -33,10 +26,10 @@ def is_path_excluded(path: str, root_dir: str, excluded_folders: List[str]) -> b
     try:
         rel_path = os.path.relpath(path, root_dir)
         # 统一使用正斜杠
-        rel_path = rel_path.replace('\\', '/')
+        rel_path = path_key(rel_path)
         
         for excluded in excluded_folders:
-            excluded = excluded.replace('\\', '/')
+            excluded = path_key(excluded)
             # 检查路径是否以排除文件夹开头
             if rel_path == excluded or rel_path.startswith(excluded + '/'):
                 return True
@@ -138,14 +131,14 @@ def compare_file_changes(existing_info: Dict, new_info: Dict) -> bool:
             existing_info.get('mtime') != new_info.get('mtime'))
 
 
-def registered_paths(db) -> set[str]:
+def registered_paths(db) -> RegisteredPaths:
     """每批扫描只读一次原始路径，避免对每个文件遍历三张表。"""
     with db.connection() as conn:
-        return {path for (path,) in conn.execute("""
+        return RegisteredPaths(path for (path,) in conn.execute("""
             SELECT path FROM pdf_files
             UNION ALL SELECT file_path FROM patents
             UNION ALL SELECT file_path FROM softwares
-        """) if path}
+        """) if path)
 
 
 def library_path(path: str, root_dir: str, registered: set[str] | None = None) -> str:
@@ -154,23 +147,32 @@ def library_path(path: str, root_dir: str, registered: set[str] | None = None) -
         relative = os.path.relpath(path, root_dir)
     except ValueError:
         return os.path.abspath(path)
-    if registered and relative not in registered and os.sep in relative:
-        legacy = relative.replace(os.sep, "/" if os.sep == "\\" else "\\")
-        # 必须是同一个路径，不能因为内容相同或存在硬链接就丢掉其他附件。
-        if legacy in registered and attachment_path(root_dir, legacy) == Path(root_dir) / relative:
-            return legacy
+    if relative.startswith(os.pardir + os.sep):
+        # 文件选择器可能返回库目录符号链接解析后的真实路径。
+        source, real_root = Path(path).absolute(), Path(root_dir).resolve()
+        if source.is_relative_to(real_root):
+            relative = str(source.relative_to(real_root))
+    if os.name != "nt" and PureWindowsPath(relative).is_absolute():
+        # POSIX 中合法的本地文件名，须与 Windows 旧库的绝对路径区分。
+        relative = "./" + relative
+    if registered:
+        if not isinstance(registered, RegisteredPaths):
+            registered = RegisteredPaths(registered)
+        return registered.match(root_dir, relative)
     return relative
 
 
-def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True) -> str:
+def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True, registered=None) -> str:
     """库内文件直接使用。外部同名文件复用相同内容的副本，避免覆盖其他文件。"""
     import shutil
     from itertools import count
 
     source = Path(path).resolve(strict=True)
-    root = Path(root_dir).resolve()
-    if source.is_relative_to(root):
-        return str(source)
+    # 仅用真实路径判断边界。返回路径仍以数据库目录为基准，例如 macOS 的 /var 和 /private/var。
+    root = Path(root_dir).absolute()
+    real_root = root.resolve()
+    if source.is_relative_to(real_root):
+        return str(root / source.relative_to(real_root))
 
     digest = None
     if db is not None and reuse_paper:
@@ -178,18 +180,21 @@ def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True) -> 
         duplicate = db.get_paper_by_pdf_sha256(digest)
         if duplicate:
             # 旧附件可能已移动或替换，复用之前先检查库内的实际文件。
-            saved = attachment_path(root, duplicate["file_path"]).resolve()
-            if saved.is_relative_to(root) and saved.is_file() and compute_sha256(saved) == digest:
+            saved = attachment_path(root, duplicate["file_path"])
+            if saved and saved.resolve().is_relative_to(real_root) and saved.is_file() and compute_sha256(saved) == digest:
                 return str(saved)
 
     for counter in count():
         target = root / (source.name if counter == 0 else f"{source.stem}_{counter}{source.suffix}")
         if db is not None and not target.exists():
             # 失效证书没有指纹可供核对，必须留给用户手动重定位。
-            if db.has_certificate(target.name):
+            if registered is None:
+                registered = registered_paths(db)
+            name = library_path(target, root, registered)
+            if db.has_certificate(name):
                 continue
-            reserved = db.get_pdf_by_path(target.name)
-            if reserved and (not reuse_paper or reserved["sha256"] != digest) and db.get_paper_by_pdf_path(target.name):
+            reserved = db.get_pdf_by_path(name)
+            if reserved and (not reuse_paper or reserved["sha256"] != digest) and db.get_paper_by_pdf_path(name):
                 continue
         try:
             output = target.open("xb")

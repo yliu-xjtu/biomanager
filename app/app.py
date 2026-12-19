@@ -1,92 +1,131 @@
-import sys
-import os
-
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
-
 import logging
-from PySide6.QtWidgets import QApplication, QMessageBox, QDialog
+import os
+import sys
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from PySide6.QtGui import QIcon
-from ui.main_window import MainWindow
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+
+from core.extractor import set_bibkey_mode
+from core.settings import log_path, read_preferences
 from db.database import Database
-from startup_dialog import load_last_db_path, save_last_db_path, StartupDialog
+from startup_dialog import StartupDialog, load_last_db_path, save_last_db_path
 
-
-def get_resource_path(relative_path):
-    """获取资源文件的绝对路径，兼容打包后的环境"""
-    if hasattr(sys, '_MEIPASS'):
-        # PyInstaller 打包后的临时目录
-        return os.path.join(sys._MEIPASS, relative_path)
-    return os.path.join(PROJECT_ROOT, relative_path)
-
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('app.log', encoding='utf-8'),
-        logging.StreamHandler()
-    ]
-)
 logger = logging.getLogger(__name__)
 
-def main():
-    logger.info("启动本地 PDF 文献管理器")
-    
+
+def configure_logging():
+    # Finder 和打包后的程序可能没有可写的当前目录，也可能没有标准错误输出。
+    handlers = [logging.StreamHandler()] if sys.stderr is not None else []
+    try:
+        file_log = RotatingFileHandler(log_path(), maxBytes=2_000_000, backupCount=2, encoding="utf-8")
+        # 常规提取日志可能含论文及证书内容，不写入磁盘。
+        file_log.setLevel(logging.WARNING)
+        handlers.append(file_log)
+    except OSError:
+        pass
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s",
+        handlers=handlers or [logging.NullHandler()], force=True,
+    )
+
+
+def create_app():
     app = QApplication(sys.argv)
-    app.setStyle('Fusion')
-    
-    # 设置应用图标（兼容打包后环境）
-    icon_path = get_resource_path("resources/icons/app.png")
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QIcon(icon_path))
-    
+    app.setApplicationName("BioManager")
+    app.setApplicationDisplayName("BioManager")
+    if sys.platform != "darwin":
+        app.setStyle("Fusion")
+    resources = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT))
+    app.setWindowIcon(QIcon(str(resources / "resources/icons/app.png")))
+    set_bibkey_mode(read_preferences().get("bibkey_mode", "medium"))
+    return app
+
+
+def main():
+    from ui.main_window import MainWindow
+
+    configure_logging()
+    app = create_app()
     db = None
-    window = None
     is_new_db = False
-    
-    while True:
-        db_path = load_last_db_path()
-        
-        if db_path and os.path.exists(db_path):
-            try:
-                db = Database(db_path)
-                logger.info(f"自动打开数据库: {db_path}")
-                break
-            except Exception as e:
-                logger.warning(f"无法打开上次使用的数据库: {e}")
-                db_path = None
-        
+    last_path = load_last_db_path()
+    if last_path and os.path.isfile(last_path):
+        try:
+            db = Database(last_path)
+        except Exception as exc:
+            logger.warning("无法打开上次使用的数据库：%s", exc)
+
+    while db is None:
         dialog = StartupDialog()
-        if dialog.exec() == QDialog.Accepted and dialog.result_path:
-            try:
-                db_path = dialog.result_path
-                db = Database(db_path)
-                logger.info(f"数据库已打开: {db_path}")
-                save_last_db_path(db_path)
-                is_new_db = dialog.is_new_db
-                break
-            except Exception as e:
-                logger.error(f"无法打开数据库: {e}")
-                QMessageBox.critical(None, "错误", f"无法打开数据库:\n{e}")
-        else:
-            QMessageBox.information(None, "提示", "未选择数据库，程序将退出")
-            return
-    
-    window = MainWindow(db, db_path)
+        if dialog.exec() != QDialog.Accepted or not dialog.result_path:
+            return 0
+        try:
+            db = Database(dialog.result_path)
+        except Exception as exc:
+            QMessageBox.critical(None, "错误", f"无法打开数据库：\n{exc}")
+            continue
+        save_last_db_path(db.db_path)
+        is_new_db = dialog.is_new_db
+
+    window = MainWindow(db, db.db_path)
     window.show()
-    
-    # 如果是新创建的数据库，触发扫描
-    print(f"[DEBUG] main: is_new_db={is_new_db}")
     if is_new_db:
-        print("[DEBUG] main: triggering scan")
         window._refresh_database()
-    else:
-        print("[DEBUG] main: not a new db, skipping scan")
-    
     logger.info("程序启动成功")
-    sys.exit(app.exec())
+    return app.exec()
+
+
+def smoke_test():
+    """在独立的临时目录验证源代码或发行包，不访问用户文献库和真实偏好。"""
+    import fitz
+
+    from core.settings import write_preferences
+
+    with TemporaryDirectory(prefix="BioManager-") as tmp:
+        root = Path(tmp)
+        os.environ["BIOMANAGER_DATA_DIR"] = str(root / "settings")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        configure_logging()
+        try:
+            from ui.main_window import MainWindow
+
+            write_preferences({"dark_mode": False})
+            app = create_app()
+            if app.windowIcon().pixmap(32, 32).isNull():
+                raise RuntimeError("缺少应用图标")
+            pdf = root / "样本 1.pdf"
+            with fitz.open() as doc:
+                doc.new_page().insert_text((30, 50), "BioManager")
+                doc.save(str(pdf))
+            with fitz.open(str(pdf)) as doc:
+                if "BioManager" not in doc[0].get_text():
+                    raise RuntimeError("无法读取 PDF")
+            db = Database(str(root / "测试文献库.db"))
+            save_last_db_path(db.db_path)
+            if load_last_db_path() != db.db_path:
+                raise RuntimeError("无法保存数据库路径")
+            db.upsert_paper(title="测试文献")
+            window = MainWindow(db, db.db_path)
+            window.show()
+            app.processEvents()
+            window.paper_table_view.selectRow(0)
+            if window.detail_panel.title_edit.text() != "测试文献" or not window.isVisible():
+                raise RuntimeError("无法显示文献详情")
+            window.close()
+            return 0
+        except Exception:
+            logger.exception("启动自检失败")
+            return 1
+        finally:
+            logging.shutdown()
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(smoke_test() if "--smoke-test" in sys.argv else main())

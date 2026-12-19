@@ -409,7 +409,6 @@ def extract_patent_info_from_text(text: str) -> Dict[str, any]:
                     # 在倒数第二位前插入小数点
                     pn = pn[:-1] + '.' + pn[-1]
                 result['patent_number'] = pn
-                logger.info(f"Matched patent number: {pn}")
                 break
         
         # 如果上面没匹配到，尝试分段匹配
@@ -448,7 +447,6 @@ def extract_patent_info_from_text(text: str) -> Dict[str, any]:
                 inventors = inventors.strip(';')
                 if inventors and len(inventors) > 1:
                     result['inventors'] = inventors[:500]
-                    logger.info(f"Matched inventors: {inventors[:100]}")
                     break
         
         # 如果还没匹配到发明人，尝试从文本结构中提取
@@ -465,7 +463,6 @@ def extract_patent_info_from_text(text: str) -> Dict[str, any]:
                 parts = re.split(r'[;；]', inventors)
                 if len(parts) >= 2 and all(1 <= len(p) <= 15 for p in parts if p):
                     result['inventors'] = inventors[:500]
-                    logger.info(f"Matched inventors (pattern): {inventors[:100]}")
                     break
         
         # 专利权人
@@ -475,7 +472,6 @@ def extract_patent_info_from_text(text: str) -> Dict[str, any]:
                 patentee = match.group(1).strip()
                 patentee = re.sub(r'[\n\r\s]+', '', patentee)
                 result['patentee'] = patentee[:200]
-                logger.info(f"Matched patentee: {patentee}")
                 break
         
         # 申请日
@@ -547,7 +543,6 @@ def extract_software_info_from_text(text: str) -> Dict[str, any]:
                     name = re.sub(r'[Vv][\d.]+(?:\.\d+)?(?:版)?', '', name).strip()
                 
                 result['software_name'] = name
-                logger.info(f"Matched software name: {name}")
                 break
         
         # 登记号
@@ -555,7 +550,6 @@ def extract_software_info_from_text(text: str) -> Dict[str, any]:
             match = re.search(regex, text)
             if match:
                 result['registration_number'] = match.group(1)
-                logger.info(f"Matched registration number: {match.group(1)}")
                 break
         
         # 著作权人
@@ -565,7 +559,6 @@ def extract_software_info_from_text(text: str) -> Dict[str, any]:
                 holder = match.group(1).strip()
                 holder = re.sub(r'\s+', '', holder)
                 result['copyright_holder'] = holder
-                logger.info(f"Matched copyright holder: {holder}")
                 break
         
         # 开发完成日期
@@ -575,7 +568,6 @@ def extract_software_info_from_text(text: str) -> Dict[str, any]:
                 date_str = match.group(1)
                 date_str = re.sub(r'\s+', '', date_str)
                 result['development_date'] = date_str
-                logger.info(f"Matched development date: {date_str}")
                 break
 
     except Exception as e:
@@ -737,7 +729,7 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
                 except Exception as e:
                     logger.warning(f"OCR remedy failed: {e}")
             
-            logger.info(f"Extracted patent: {result['data'].get('patent_number')}, {result['data'].get('title', '')[:30]}")
+            logger.info("已提取专利信息")
             
         elif is_software_certificate(text):
             result['type'] = 'software'
@@ -765,9 +757,9 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
                 except Exception as e:
                     logger.warning(f"OCR remedy failed: {e}")
             
-            logger.info(f"Extracted software: {result['data'].get('registration_number')}, {result['data'].get('software_name', '')[:30]}")
+            logger.info("已提取软著信息")
         else:
-            logger.info(f"No certificate detected in text (first 200 chars): {text[:200]}")
+            logger.info("未检测到证书")
 
         result['raw_text'] = text
 

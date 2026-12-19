@@ -1,9 +1,10 @@
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                                 QTableView, QPushButton, QLabel, QLineEdit, 
-                                QFileDialog, QProgressBar, QMessageBox, QSplitter, QApplication, QInputDialog, QDialog, QGroupBox, QFormLayout, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QStackedWidget, QFrame, QListWidget, QListWidgetItem, QMenu, QTextEdit)
-from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker, QTimer
+                                QFileDialog, QProgressBar, QMessageBox, QSplitter, QApplication, QInputDialog, QDialog, QGroupBox, QFormLayout, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QStackedWidget, QFrame, QListWidget, QListWidgetItem, QMenu, QTextEdit, QScrollArea)
+from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker, QTimer, QItemSelectionModel
 from PySide6.QtGui import QAction, QKeySequence, QShortcut, QIcon
 from core.paths import attachment_path
+from core.settings import read_preferences, write_preferences
 from ui.file_opener import open_local_path
 from ui.list_filter import ListFilter
 from ui.table_model import PaperTableModel
@@ -14,35 +15,22 @@ from ui.patent_detail_panel import PatentDetailPanel
 from ui.software_detail_panel import SoftwareDetailPanel
 import os
 import subprocess
+import sys
 import logging
-import json
 import re
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
 
-# 设置中文字体
-import matplotlib.font_manager as fm
+IS_MACOS = sys.platform == "darwin"
 
-def set_chinese_font():
-    """尝试设置中文字体"""
-    font_paths = [
-        'C:/Windows/Fonts/simhei.ttf',
-        'C:/Windows/Fonts/simsun.ttc',
-        'C:/Windows/Fonts/msyh.ttc',
-        'C:/Windows/Fonts/NotoSansCJK-Regular.ttc',
-    ]
-    
-    for font_path in font_paths:
-        if os.path.exists(font_path):
-            font_prop = fm.FontProperties(fname=font_path)
-            plt.rcParams['font.sans-serif'] = [font_prop.get_name()]
-            plt.rcParams['axes.unicode_minus'] = False
-            return font_prop
-    
-    return None
 
-_chinese_font = set_chinese_font()
+def _key_text(key):
+    """Qt 在 macOS 上将 Ctrl 映射为 Command，显示也使用同一键序列。"""
+    return QKeySequence(key).toString(QKeySequence.NativeText)
+
+
+def _move_key(direction):
+    # 在 Mac 上保留 Command + 方向键原本的导航用途。
+    return ("Ctrl+Alt+" if IS_MACOS else "Ctrl+") + direction
+
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +141,15 @@ def get_resource_path(relative_path):
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), relative_path)
 
 
+def _save_preferences(parent, settings):
+    try:
+        write_preferences(settings)
+    except (OSError, ValueError) as exc:
+        QMessageBox.warning(parent, "设置未保存", f"无法写入偏好设置，请检查配置文件和目录权限。\n{exc}")
+        return False
+    return True
+
+
 class MainWindow(QMainWindow):
     def __init__(self, db, db_path):
         super().__init__()
@@ -179,13 +176,16 @@ class MainWindow(QMainWindow):
     def _get_abs_path(self, rel_path):
         if not rel_path:
             return None
-        return str(attachment_path(self.root_dir, rel_path))
+        path = attachment_path(self.root_dir, rel_path)
+        return str(path) if path else None
     
     def _setup_ui(self):
         db_name = os.path.basename(self.db_path)
         self.setWindowTitle(f"本地 PDF 文献管理器 - {db_name}")
-        self.resize(1400, 900)
-        self.move(100, 50)
+        # 使用逻辑像素和当前屏幕可用区域，给标题栏、菜单栏和 Dock 留出空间。
+        available = self.screen().availableGeometry()
+        self.resize(min(1400, available.width() - 32), min(900, available.height() - 64))
+        self.move(available.center() - self.rect().center())
         
         central = QWidget()
         self.setCentralWidget(central)
@@ -200,28 +200,23 @@ class MainWindow(QMainWindow):
         self.btn_stop_scan.hide()
         toolbar.addWidget(self.btn_stop_scan)
         
-        spacer = QWidget()
-        spacer.setFixedWidth(20)
-        toolbar.addWidget(spacer)
+        toolbar.addSpacing(6)
         
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("搜索论文、DOI、引用键或文件名…")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setFixedWidth(300)
-        toolbar.addWidget(self.search_edit)
+        self.search_edit.setMinimumWidth(115)
+        self.search_edit.setMaximumWidth(300)
+        toolbar.addWidget(self.search_edit, 1)
         
-        spacer2 = QWidget()
-        spacer2.setFixedWidth(10)
-        toolbar.addWidget(spacer2)
+        toolbar.addSpacing(6)
         
         self.tag_filter = QComboBox()
         self.tag_filter.addItem("全部标签")
         self.tag_filter.setMinimumWidth(120)
         toolbar.addWidget(self.tag_filter)
         
-        spacer3 = QWidget()
-        spacer3.setFixedWidth(10)
-        toolbar.addWidget(spacer3)
+        toolbar.addSpacing(6)
         
         # 年份筛选
         self.year_filter = QComboBox()
@@ -230,27 +225,25 @@ class MainWindow(QMainWindow):
         self.year_filter.setToolTip("按年份筛选")
         toolbar.addWidget(self.year_filter)
         
-        spacer4 = QWidget()
-        spacer4.setFixedWidth(15)
-        toolbar.addWidget(spacer4)
+        toolbar.addSpacing(6)
         
         # 排序按钮
         self.btn_move_up = QPushButton("上移")
         self.btn_move_up.setFixedWidth(50)
-        self.btn_move_up.setToolTip("将选中项上移 (Ctrl+Up)")
+        self.btn_move_up.setToolTip(f"将选中项上移 ({_key_text(_move_key('Up'))})")
         self.btn_move_up.clicked.connect(self._move_item_up)
         toolbar.addWidget(self.btn_move_up)
         
         self.btn_move_down = QPushButton("下移")
         self.btn_move_down.setFixedWidth(50)
-        self.btn_move_down.setToolTip("将选中项下移 (Ctrl+Down)")
+        self.btn_move_down.setToolTip(f"将选中项下移 ({_key_text(_move_key('Down'))})")
         self.btn_move_down.clicked.connect(self._move_item_down)
         toolbar.addWidget(self.btn_move_down)
         
         self.progress_bar = QProgressBar()
         self.progress_bar.setFixedWidth(120)
         self.progress_bar.setVisible(False)
-        toolbar.addWidget(self.progress_bar)
+        self.statusBar().addPermanentWidget(self.progress_bar)
         
         toolbar.addStretch()
         
@@ -335,15 +328,12 @@ class MainWindow(QMainWindow):
         self.software_table_view.setColumnWidth(1, 250)
         
         self.detail_panel = DetailPanel()
-        self.detail_panel.setFixedWidth(450)
         self.detail_panel.set_database(self.db, self._get_abs_path)
         
         self.patent_detail_panel = PatentDetailPanel()
-        self.patent_detail_panel.setFixedWidth(450)
         self.patent_detail_panel.set_database(self.db, self._get_abs_path, self.patent_model)
         
         self.software_detail_panel = SoftwareDetailPanel()
-        self.software_detail_panel.setFixedWidth(450)
         self.software_detail_panel.set_database(self.db, self._get_abs_path, self.software_model)
         
         paper_container = QWidget()
@@ -368,9 +358,20 @@ class MainWindow(QMainWindow):
         self.stacked_detail.addWidget(self.patent_detail_panel)
         self.stacked_detail.addWidget(self.software_detail_panel)
         
+        # 窗口较矮时单独滚动详情面板，保证保存按钮始终可达。
+        self.detail_scroll = QScrollArea()
+        self.detail_scroll.setFrameShape(QFrame.NoFrame)
+        self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setWidget(self.stacked_detail)
+        self.stacked_detail.setAutoFillBackground(False)
+        self.detail_scroll.setMinimumWidth(330)
+        self.detail_scroll.setMinimumHeight(240)
         splitter.addWidget(self.tab_widget)
-        splitter.addWidget(self.stacked_detail)
-        splitter.setSizes([950, 450])
+        splitter.addWidget(self.detail_scroll)
+        splitter.setCollapsible(1, False)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([max(300, self.width() - 480), 460])
         
         layout.addWidget(splitter)
     
@@ -379,23 +380,24 @@ class MainWindow(QMainWindow):
         
         file_menu = menubar.addMenu("文件")
         
-        open_db_action = QAction("打开数据库...\tCtrl+O", self)
+        open_db_action = QAction("打开数据库...", self)
         open_db_action.setShortcut(QKeySequence("Ctrl+O"))
         open_db_action.triggered.connect(self._open_database)
         file_menu.addAction(open_db_action)
         
-        new_db_action = QAction("新建数据库...\tCtrl+N", self)
+        new_db_action = QAction("新建数据库...", self)
         new_db_action.setShortcut(QKeySequence("Ctrl+N"))
         new_db_action.triggered.connect(self._new_database)
         file_menu.addAction(new_db_action)
         
-        close_db_action = QAction("关闭当前数据库\tCtrl+W", self)
+        close_db_action = QAction("关闭当前数据库", self)
         close_db_action.setShortcut(QKeySequence("Ctrl+W"))
         close_db_action.triggered.connect(self._close_database)
         file_menu.addAction(close_db_action)
         
-        refresh_db_action = QAction("刷新数据库\tF5", self)
-        refresh_db_action.setShortcut(QKeySequence("F5"))
+        refresh_db_action = QAction("刷新数据库", self)
+        refresh_db_action.setShortcuts([QKeySequence("Ctrl+R"), QKeySequence("F5")]
+                                       if IS_MACOS else [QKeySequence("F5")])
         refresh_db_action.triggered.connect(self._refresh_database)
         file_menu.addAction(refresh_db_action)
         
@@ -419,12 +421,12 @@ class MainWindow(QMainWindow):
         
         file_menu.addSeparator()
         
-        add_paper_action = QAction("添加论文...\tCtrl+P", self)
+        add_paper_action = QAction("添加论文...", self)
         add_paper_action.setShortcut(QKeySequence("Ctrl+P"))
         add_paper_action.triggered.connect(self._show_add_paper_dialog)
         file_menu.addAction(add_paper_action)
         
-        delete_action = QAction("删除选中项目\tDelete", self)
+        delete_action = QAction("删除选中项目", self)
         delete_action.triggered.connect(self._delete_selected_items)
         file_menu.addAction(delete_action)
         
@@ -474,6 +476,8 @@ class MainWindow(QMainWindow):
         settings_menu = menubar.addMenu("设置")
         
         scan_prefs_action = QAction("扫描设置...", self)
+        if IS_MACOS:
+            scan_prefs_action.setShortcut(QKeySequence("Ctrl+,"))
         scan_prefs_action.triggered.connect(self._show_preferences)
         settings_menu.addAction(scan_prefs_action)
         
@@ -523,6 +527,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         
         exit_action = QAction("退出", self)
+        exit_action.setMenuRole(QAction.QuitRole)
         exit_action.setShortcut(QKeySequence("Ctrl+Q"))
         exit_action.triggered.connect(self.close)
         file_menu.addAction(exit_action)
@@ -538,25 +543,27 @@ class MainWindow(QMainWindow):
             ("Ctrl+O", "打开数据库"),
             ("Ctrl+N", "新建数据库"),
             ("Ctrl+W", "关闭数据库"),
+            ("Ctrl+P", "添加论文"),
             ("F5", "刷新数据库"),
             ("Ctrl+F", "搜索框聚焦"),
-            ("Enter / 双击", "打开PDF/证书"),
+            ("Ctrl+Shift+F", "全文搜索"),
+            ("Return", "打开 PDF 或证书（也可双击）"),
+            ("Ctrl+E", "打开附件所在文件夹"),
             ("Delete", "在列表中删除选中项目"),
             ("Ctrl+C", "在论文列表中复制引用"),
             ("Esc", "清空搜索框"),
-            ("Ctrl+S", "保存修改（论文/专利/软著详情）"),
-            ("Ctrl+Up", "上移选中项"),
-            ("Ctrl+Down", "下移选中项"),
+            ("Ctrl+S", "保存当前详情"),
+            (_move_key("Up"), "上移选中项"),
+            (_move_key("Down"), "下移选中项"),
             ("Ctrl+Q", "退出程序"),
-            ("Ctrl+1/2/3", "切换到论文/专利/软著标签"),
         ]
-        
-        text = "快捷键列表\n" + "="*30 + "\n\n"
-        for key, desc in shortcuts:
-            text += f"{key:<15} {desc}\n"
-        
-        QMessageBox.information(self, "快捷键", text)
-    
+        if IS_MACOS:
+            shortcuts.extend([("Ctrl+R", "刷新数据库"), ("Ctrl+,", "打开扫描设置"),
+                              ("Ctrl+Backspace", "在列表中删除选中项目")])
+        lines = [f"{_key_text(key)}    {desc}" for key, desc in shortcuts]
+        lines.append(" / ".join(_key_text(f"Ctrl+{i}") for i in (1, 2, 3)) + "    切换论文、专利、软著")
+        QMessageBox.information(self, "快捷键", "\n".join(lines))
+
     def _connect_signals(self):
         self.btn_scan.clicked.connect(self._start_scan)
         self.search_edit.textChanged.connect(self._on_filter_changed)
@@ -580,13 +587,19 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+1"), self, lambda: self.tab_widget.setCurrentIndex(0))
         QShortcut(QKeySequence("Ctrl+2"), self, lambda: self.tab_widget.setCurrentIndex(1))
         QShortcut(QKeySequence("Ctrl+3"), self, lambda: self.tab_widget.setCurrentIndex(2))
+        table_keys = [
+            ("Return", self._open_selected_file),
+            ("Enter", self._open_selected_file),
+            ("Delete", self._delete_selected_items),
+            (_move_key("Up"), self._move_item_up),
+            (_move_key("Down"), self._move_item_down),
+            ("Ctrl+E", self._open_selected_folder),
+        ]
+        if IS_MACOS:
+            # Mac 笔记本的 Delete 键在 Qt 中是 Backspace。仅列表聚焦时接受组合键。
+            table_keys.append(("Ctrl+Backspace", self._delete_selected_items))
         for table in (self.paper_table_view, self.patent_table_view, self.software_table_view):
-            for key, handler in (("Return", self._open_selected_file),
-                                 ("Enter", self._open_selected_file),
-                                 ("Delete", self._delete_selected_items),
-                                 ("Ctrl+Up", self._move_item_up),
-                                 ("Ctrl+Down", self._move_item_down),
-                                 ("Ctrl+E", self._open_selected_folder)):
+            for key, handler in table_keys:
                 shortcut = QShortcut(QKeySequence(key), table, handler)
                 shortcut.setContext(Qt.WidgetShortcut)
         copy_citation = QShortcut(QKeySequence("Ctrl+C"), self.paper_table_view, self._copy_selected_citation)
@@ -648,8 +661,10 @@ class MainWindow(QMainWindow):
             try:
                 if registered is None:
                     registered = registered_paths(self.db)
-                dest_path = copy_dropped_pdf(pdf_path, self.root_dir, self.db, reuse_paper=current_tab == 0)
+                dest_path = copy_dropped_pdf(pdf_path, self.root_dir, self.db,
+                                             reuse_paper=current_tab == 0, registered=registered)
                 rel_path = library_path(dest_path, self.root_dir, registered)
+                registered.add(rel_path)
                 if self.db.has_certificate(rel_path):
                     skipped_count += 1
                     continue
@@ -877,6 +892,7 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, index):
         self.stacked_detail.setCurrentIndex(index)
+        self.detail_scroll.verticalScrollBar().setValue(0)
         placeholders = ["搜索论文、DOI、引用键或文件名…", "搜索专利、发明人或专利号…", "搜索软著、权利人或登记号…"]
         self.search_edit.setPlaceholderText(placeholders[index])
         # 切换类别时清空旧条件，仅查询一次新列表。
@@ -905,7 +921,7 @@ class MainWindow(QMainWindow):
         return QMessageBox.question(
             self, "有未保存的修改",
             f"{'、'.join(edited)} 的修改尚未保存。要放弃修改并继续吗？\n"
-            "取消后可返回详情，按 Ctrl+S 保存。",
+            f"取消后可返回详情，按 {_key_text('Ctrl+S')} 保存。",
             QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
         ) == QMessageBox.Discard
 
@@ -925,7 +941,11 @@ class MainWindow(QMainWindow):
                     if self._editor(tab)[1] is current:
                         for row, item in enumerate(view.model()._data):
                             if item["id"] == current["id"]:
-                                view.selectRow(row)
+                                # 直接按索引恢复，避免未展示或重排后的表格按过时的屏幕坐标选择相邻行。
+                                view.selectionModel().setCurrentIndex(
+                                    view.model().index(row, 0),
+                                    QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows,
+                                )
                                 break
 
                 QTimer.singleShot(0, view, restore_selection)
@@ -1001,7 +1021,7 @@ class MainWindow(QMainWindow):
                     for combo, value in ((self.tag_filter, tag), (self.year_filter, year)):
                         combo.setCurrentIndex(max(0, combo.findText(value)) if value else 0)
                 if not reload_rows:
-                    self.statusBar().showMessage("筛选将隐藏正在编辑的记录，请先按 Ctrl+S 保存或撤销修改")
+                    self.statusBar().showMessage(f"筛选将隐藏正在编辑的记录，请先按 {_key_text('Ctrl+S')} 保存或撤销修改")
                     return
                 items = self._list_filter.items
                 visible = next((row for row in items if row["id"] == current["id"]), None)
@@ -1440,29 +1460,14 @@ class MainWindow(QMainWindow):
     def _toggle_dark_mode(self):
         from ui.theme import get_theme
         is_dark = self.dark_mode_action.isChecked()
+        if not _save_preferences(self, {"dark_mode": is_dark}):
+            self.dark_mode_action.setChecked(not is_dark)
+            return
         QApplication.instance().setStyleSheet(get_theme(is_dark))
-        
-        settings = self._read_settings()
-        settings['dark_mode'] = is_dark
-        self._write_settings(settings)
-    
-    def _read_settings(self):
-        config_path = 'preferences.json'
-        if os.path.exists(config_path):
-            try:
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except:
-                pass
-        return {}
-    
-    def _write_settings(self, settings):
-        with open('preferences.json', 'w', encoding='utf-8') as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
     
     def _load_theme_setting(self):
-        settings = self._read_settings()
-        is_dark = settings.get('dark_mode', True)
+        settings = read_preferences()
+        is_dark = bool(settings.get('dark_mode', True))
         self.dark_mode_action.setChecked(is_dark)
         from ui.theme import get_theme
         QApplication.instance().setStyleSheet(get_theme(is_dark))
@@ -1956,7 +1961,7 @@ class PreferencesDialog(QDialog):
             QMessageBox.warning(self, "警告", "请先选择要删除的文件夹")
     
     def _load_settings(self):
-        settings = self._read_settings()
+        settings = read_preferences()
         
         ocr_engines = settings.get('ocr_engines', {})
         self.ocr_url_edit.setText(ocr_engines.get('current', {}).get('url', ''))
@@ -2083,8 +2088,6 @@ class PreferencesDialog(QDialog):
             QMessageBox.warning(self, "警告", "Tesseract不可用，请检查路径设置")
     
     def _save_settings(self):
-        settings = self._read_settings()
-        
         # 收集排除文件夹列表
         excluded_folders = []
         for i in range(self.exclude_list.count()):
@@ -2092,7 +2095,7 @@ class PreferencesDialog(QDialog):
             if folder:
                 excluded_folders.append(folder)
         
-        settings.update({
+        settings = {
             'ocr_engines': {
                 'current': {
                     'url': self.ocr_url_edit.text().strip(),
@@ -2106,38 +2109,12 @@ class PreferencesDialog(QDialog):
             'api_url': self.api_url_edit.text().strip(),
             'api_key': self.api_key_edit.text().strip(),
             'excluded_folders': excluded_folders
-        })
-        self._write_settings(settings)
+        }
+        if not _save_preferences(self, settings):
+            return
         
         self.accept()
         QMessageBox.information(self, "完成", "设置已保存")
-    
-    def _read_settings(self):
-        config_path = 'preferences.json'
-        if os.path.exists(config_path):
-            try:
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except:
-                pass
-        return {
-            'ocr_engines': {
-                'current': {'url': '', 'key': ''},
-                'tesseract': {'path': ''}
-            },
-            'use_llm': False,
-            'api_url': '', 
-            'api_key': '',
-            'proxy_enabled': False,
-            'proxy_host': '127.0.0.1',
-            'proxy_port': '1080',
-            'proxy_type': 'SOCKS5',
-            'excluded_folders': []
-        }
-    
-    def _write_settings(self, settings):
-        with open('preferences.json', 'w', encoding='utf-8') as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
 
 
 class LiteratureSettingsDialog(QDialog):
@@ -2187,17 +2164,16 @@ class LiteratureSettingsDialog(QDialog):
         self.setLayout(layout)
     
     def _load_settings(self):
-        settings = self._read_settings()
+        settings = read_preferences()
         bibkey_mode = settings.get('bibkey_mode', 'medium')
         idx = self.bibkey_mode_combo.findData(bibkey_mode)
         if idx >= 0:
             self.bibkey_mode_combo.setCurrentIndex(idx)
     
     def _save_settings(self):
-        settings = self._read_settings()
         bibkey_mode = self.bibkey_mode_combo.currentData()
-        settings['bibkey_mode'] = bibkey_mode
-        self._write_settings(settings)
+        if not _save_preferences(self, {"bibkey_mode": bibkey_mode}):
+            return
         
         # 应用BibKey模式到全局
         from core.extractor import set_bibkey_mode
@@ -2205,20 +2181,6 @@ class LiteratureSettingsDialog(QDialog):
         
         self.accept()
         QMessageBox.information(self, "完成", "设置已保存")
-    
-    def _read_settings(self):
-        config_path = 'preferences.json'
-        if os.path.exists(config_path):
-            try:
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except:
-                pass
-        return {'bibkey_mode': 'medium'}
-    
-    def _write_settings(self, settings):
-        with open('preferences.json', 'w', encoding='utf-8') as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
 
 
 class ProxySettingsDialog(QDialog):
@@ -2288,7 +2250,7 @@ class ProxySettingsDialog(QDialog):
         self.proxy_settings.setEnabled(index == 1)
     
     def _load_settings(self):
-        settings = self._read_settings()
+        settings = read_preferences()
         self.proxy_enabled.setCurrentIndex(1 if settings.get('proxy_enabled', False) else 0)
         self.proxy_host_edit.setText(settings.get('proxy_host', '127.0.0.1'))
         self.proxy_port_edit.setText(settings.get('proxy_port', '1080'))
@@ -2335,15 +2297,14 @@ class ProxySettingsDialog(QDialog):
             self.proxy_test_btn.setText("测试代理连接")
     
     def _save_settings(self):
-        # 读取现有设置（保留其他设置）
-        settings = self._read_settings()
-        settings.update({
+        settings = {
             'proxy_enabled': self.proxy_enabled.currentIndex() == 1,
             'proxy_host': self.proxy_host_edit.text().strip() or '127.0.0.1',
             'proxy_port': self.proxy_port_edit.text().strip() or '1080',
             'proxy_type': self.proxy_type_combo.currentText()
-        })
-        self._write_settings(settings)
+        }
+        if not _save_preferences(self, settings):
+            return
         
         # 应用代理设置到全局
         from core.proxy import apply_proxy_settings
@@ -2351,32 +2312,6 @@ class ProxySettingsDialog(QDialog):
         
         self.accept()
         QMessageBox.information(self, "完成", "代理设置已保存")
-    
-    def _read_settings(self):
-        config_path = 'preferences.json'
-        if os.path.exists(config_path):
-            try:
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-            except:
-                pass
-        return {
-            'ocr_engines': {
-                'current': {'url': '', 'key': ''},
-                'tesseract': {'path': ''}
-            },
-            'use_llm': False,
-            'api_url': '', 
-            'api_key': '',
-            'proxy_enabled': False,
-            'proxy_host': '127.0.0.1',
-            'proxy_port': '1080',
-            'proxy_type': 'SOCKS5'
-        }
-    
-    def _write_settings(self, settings):
-        with open('preferences.json', 'w', encoding='utf-8') as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
 
 
 class JournalImpactDialog(QDialog):
@@ -2678,7 +2613,7 @@ class TypeDistributionDialog(QDialog):
         
         self.chart_frame = QFrame()
         self.chart_frame.setMinimumHeight(320)
-        self.chart_frame.setStyleSheet("background-color: white; border: 1px solid #ccc;")
+        self.chart_frame.setFrameShape(QFrame.StyledPanel)
         layout.addWidget(self.chart_frame)
         
         btn_layout = QHBoxLayout()
@@ -2719,48 +2654,14 @@ class TypeDistributionDialog(QDialog):
             self.stats_label.setText(f"加载失败: {e}")
     
     def _draw_pie_chart(self):
-        try:
-            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
-            from matplotlib.figure import Figure
-            
-            types = ['论文', '专利', '软著']
-            counts = [self.paper_count, self.patent_count, self.software_count]
-            
-            if sum(counts) == 0:
-                return
-            
-            fig = Figure(figsize=(5, 4), dpi=100)
-            ax = fig.add_subplot(111)
-            
-            colors = ['#2196F3', '#4CAF50', '#FF9800']
-            
-            wedges, texts, autotexts = ax.pie(
-                counts, 
-                labels=types,
-                autopct='%1.1f%%',
-                colors=colors,
-                startangle=90,
-                pctdistance=0.6,
-                textprops={'fontsize': 11}
-            )
-            
-            for autotext in autotexts:
-                autotext.set_fontsize(10)
-                autotext.set_color('white')
-                autotext.set_weight('bold')
-            
-            ax.set_title('科研成果类型分布', fontsize=14, fontweight='bold')
-            
-            canvas = FigureCanvas(fig)
-            canvas.setParent(self.chart_frame)
-            
-            layout = QVBoxLayout(self.chart_frame)
-            layout.addWidget(canvas)
-            layout.setContentsMargins(0, 0, 0, 0)
-        
-        except Exception as e:
-            print(f"Chart drawing error: {e}")
-    
+        from ui.type_chart import TypeChart
+
+        counts = [self.paper_count, self.patent_count, self.software_count]
+        chart = TypeChart(counts)
+        layout = QVBoxLayout(self.chart_frame)
+        layout.addWidget(chart)
+        layout.setContentsMargins(0, 0, 0, 0)
+
     def _export_markdown(self):
         total = self.paper_count + self.patent_count + self.software_count
         
@@ -3068,7 +2969,7 @@ class PaperDetailViewDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         
-        self.save_btn = QPushButton("保存 (Ctrl+S)")
+        self.save_btn = QPushButton(f"保存 ({_key_text('Ctrl+S')})")
         self.save_btn.clicked.connect(self._save_current)
         btn_layout.addWidget(self.save_btn)
         
@@ -3145,7 +3046,11 @@ class PaperDetailViewDialog(QDialog):
             self.status_label.setStyleSheet("color: orange;")
             return
         
-        abs_path = str(attachment_path(self.root_dir, file_path))
+        target = attachment_path(self.root_dir, file_path)
+        if target is None:
+            self.status_label.setText("请先到文献库检查中重新定位附件")
+            return
+        abs_path = str(target)
         if not os.path.exists(abs_path):
             self.status_label.setText(f"文件不存在: {abs_path}")
             self.status_label.setStyleSheet("color: red;")

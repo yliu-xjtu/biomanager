@@ -100,11 +100,12 @@ class DownloadThread(QThread):
     error = Signal(str)
     progress = Signal(int, str)  # 进度百分比, 状态文本
     
-    def __init__(self, doi: str, url: str, save_dir: str, filename: str = None):
+    def __init__(self, doi: str, url: str, save_dir: str, filename: str = None, *, db=None):
         super().__init__()
         self.doi = doi
         self.url = url
         self.save_dir = save_dir
+        self.db = db
         self.filename = filename
     
     def run(self):
@@ -141,12 +142,17 @@ class DownloadThread(QThread):
     
     def _save_download(self, content: bytes) -> str:
         """独占创建新文件，重名时保留已有 PDF。"""
+        from core.scanner import library_path, registered_paths
+
+        registered = registered_paths(self.db) if self.db else set()
         filename = os.path.basename(self.filename or self._generate_filename())
         stem, ext = os.path.splitext(filename)
         index = 0
         while True:
             path = os.path.join(self.save_dir, filename)
             try:
+                if library_path(path, self.save_dir, registered) in registered:
+                    raise FileExistsError(path)
                 output = open(path, 'xb')
             except FileExistsError:
                 index += 1
@@ -649,7 +655,7 @@ class AddPaperDialog(QDialog):
         self.download_thread = DownloadThread(
             doi=paper_data.get('doi'),
             url=paper_data.get('url'),
-            save_dir=self.root_dir
+            save_dir=self.root_dir, db=self.db
         )
         self.download_thread.finished.connect(lambda path: self._on_download_finished(path, paper_data))
         self.download_thread.error.connect(lambda err: self._on_download_error(err, paper_data))

@@ -21,6 +21,9 @@ class OCRThread(QThread):
 
 def start_ocr(panel, record):
     worker = OCRThread(panel, record)
+    if not worker.pdf_path:
+        panel.status_label.setText("请先到文献库检查中重新定位附件")
+        return
     panel.ocr_thread = worker
     panel.ocr_in_progress = True
     panel.ocr_btn.setEnabled(False)
