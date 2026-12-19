@@ -3,12 +3,18 @@ import sys
 from pathlib import Path
 
 root = Path(SPECPATH)
+sys.path.insert(0, str(root / "tools"))
+from prepare_ocr import prepare
+
+# Direct PyInstaller invocations must verify the same models as build_desktop.py.
+ocr_files = prepare(offline=True)
 analysis = Analysis(
     [str(root / "app/app.py")],
     pathex=[str(root)],
     datas=[
         ("db/schema.sql", "db"),
         ("resources/icons/app.png", "resources/icons"),
+        *((str(file), "resources/tessdata") for file in ocr_files),
         ("csl/gb-t-7714-2015.csl", "csl"),
         ("LICENSE", "."),
     ],

@@ -100,6 +100,11 @@ def smoke_test():
             app = create_app()
             if app.windowIcon().pixmap(32, 32).isNull():
                 raise RuntimeError("缺少应用图标")
+            if getattr(sys, "frozen", False):
+                from core.local_ocr import find_tessdata, test_engine
+
+                if not test_engine(find_tessdata("")):
+                    raise RuntimeError("内置 OCR 识别测试失败")
             pdf = root / "样本 1.pdf"
             with fitz.open() as doc:
                 doc.new_page().insert_text((30, 50), "BioManager")
