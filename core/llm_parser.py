@@ -23,8 +23,9 @@ DEFAULT_PROMPT = """这是一篇论文的文本内容，请你从中提取以下
 def load_settings():
     return read_preferences() or {'use_llm': False, 'api_url': '', 'api_key': ''}
 
-def parse_with_llm(text: str) -> dict:
-    settings = load_settings()
+def parse_with_llm(text: str, *, settings=None) -> dict:
+    if settings is None:
+        settings = load_settings()
     if not settings.get('use_llm', False):
         return None
     
@@ -51,7 +52,8 @@ def parse_with_llm(text: str) -> dict:
     try:
         from core.proxy import get_proxies
         proxies = get_proxies()
-        response = requests.post(api_url, headers=headers, json=data, timeout=60, proxies=proxies)
+        response = requests.post(api_url, headers=headers, json=data, timeout=60, proxies=proxies,
+                                 allow_redirects=False)
         if response.status_code == 200:
             result = response.json()
             content = result.get('choices', [{}])[0].get('message', {}).get('content', '')

@@ -238,13 +238,24 @@ def _paper_metadata(meta: Dict, filename: str, lookup=None) -> Tuple[Dict, str]:
     from core.names import normalize_authors, normalize_venue
     from core.resolver import detect_publication_type, resolve_doi, titles_conflict
 
-    fields = {key: meta.get(key) for key in ("title", "authors", "year", "venue", "doi", "url")}
+    fields = {key: meta.get(key) for key in (
+        "title", "authors", "year", "venue", "doi", "url", "volume", "issue", "pages",
+    )}
     local_doi = fields["doi"] = valid_doi(fields["doi"])
     existing = lookup(local_doi) if local_doi and lookup else None
     uncertain = meta.get("doi_uncertain") or (meta.get("doi") and not local_doi)
-    if uncertain or (existing and titles_conflict(fields["title"], existing["title"])):
+    if meta.get("local_ocr"):
+        # 扫描件中数字、字母容易混淆。OCR 的 DOI 仅作手动核对候选，不作自动归并键。
         fields.update(doi=None, source="review")
         status = "needs_review"
+    elif uncertain or (existing and titles_conflict(fields["title"], existing["title"])):
+        fields.update(doi=None, source="review")
+        status = "needs_review"
+    elif meta.get("layout") and all(fields[key] for key in ("title", "authors", "venue", "year")):
+        # 版面可靠的题录无需外部查询，尤其要避免中文原题名被英文译名覆盖。
+        review = meta.get("filename_hints") or meta.get("ocr_fields") or not local_doi
+        fields["source"] = "review" if review else "pdf"
+        status = "needs_review" if review else "success"
     elif needs_ocr(meta.get("text", "")):
         status = "needs_ocr"
     elif existing:
@@ -282,6 +293,9 @@ def _paper_metadata(meta: Dict, filename: str, lookup=None) -> Tuple[Dict, str]:
     fields["authors"] = normalize_authors(fields["authors"] or "") or None
     fields["venue"] = normalize_venue(fields["venue"] or "") or None
     fields["publication_type"] = detect_publication_type(fields["venue"])
+    if (fields["publication_type"] == "other" and meta.get("layout") == "zh" and fields["venue"]
+            and (fields["issue"] or "专刊" in (meta.get("text") or "")[:100])):
+        fields["publication_type"] = "journal"
     if fields["publication_type"] == "conference":
         fields["entry_type"] = "inproceedings"
     fields["bibtex_key"] = generate_bibtex_key(fields)
@@ -321,7 +335,12 @@ def import_paper(db, path: str, rel_path: str) -> Optional[int]:
         if linked:
             doi = valid_doi(meta.get("doi"))
             previous = valid_doi(linked.get("doi"))
-            if meta.get("doi_uncertain") or titles_conflict(meta.get("title"), linked.get("title")):
+            if (titles_conflict(meta.get("title"), linked.get("title"))
+                    or (doi and previous and doi.casefold() != previous.casefold())):
+                # 保留真实文件指纹供索引和人工核对，但不能把这篇论文当作副本归属。
+                info["parse_error"] = "附件内容与原题录冲突，请核对论文与 PDF 的关联。"
+                status = "needs_review"
+            elif meta.get("local_ocr") or meta.get("doi_uncertain"):
                 status = "needs_review"
             elif needs_ocr(meta.get("text", "")):
                 status = "needs_ocr"

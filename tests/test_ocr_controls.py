@@ -1,0 +1,240 @@
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QThreadPool
+from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
+
+from core.settings import read_preferences, write_preferences
+from ui.detail_panel import DetailPanel
+from ui.main_window import PreferencesDialog
+from ui.patent_detail_panel import PatentDetailPanel
+from ui.software_detail_panel import SoftwareDetailPanel
+
+
+class OCRControlsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.start_patch(patch.dict(os.environ, BIOMANAGER_DATA_DIR=tmp.name))
+        self.start_patch(patch("config.OCR_API_URL", ""))
+        self.start_patch(patch("config.OCR_API_KEY", ""))
+        self.info = self.start_patch(patch.object(QMessageBox, "information"))
+        self.warning = self.start_patch(patch.object(QMessageBox, "warning"))
+        self.question = self.start_patch(patch.object(QMessageBox, "question", return_value=QMessageBox.No))
+        self.post = self.start_patch(patch("requests.post", side_effect=AssertionError("unexpected network")))
+        self.addCleanup(self.post.assert_not_called)
+        self.cloud = {"url": "https://example.invalid/ocr", "key": "synthetic-credential"}
+
+    def start_patch(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def show_settings(self):
+        dialog = PreferencesDialog()
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.app.processEvents()
+        return dialog
+
+    def run_ocr_test(self, dialog):
+        dialog.ocr_test_btn.click()
+        self.assertFalse(dialog.ocr_group.isEnabled())
+        self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+        self.app.processEvents()
+        self.assertTrue(dialog.ocr_group.isEnabled())
+
+    def test_local_default_tests_unsaved_directory_offline(self):
+        write_preferences({"ocr_engines": {"tesseract": {"data_dir": "/missing", "path": "old-binary"}}})
+        dialog = self.show_settings()
+        self.assertEqual(dialog.ocr_mode_combo.currentData(), "local")
+        self.assertTrue(dialog.data_dir.isVisible())
+        self.assertFalse(dialog.ocr_key_edit.isVisible())
+        self.assertIn("不上传", dialog.ocr_hint.text())
+        dialog.data_dir.clear()
+        with patch("core.local_ocr.find_tessdata", return_value=Path("bundled")) as find, \
+                patch("core.local_ocr.test_engine", return_value=True) as test, \
+                patch("subprocess.run") as run:
+            self.run_ocr_test(dialog)
+        find.assert_called_once_with("")
+        test.assert_called_once_with(Path("bundled"))
+        run.assert_not_called()
+        self.info.assert_called_once()
+        self.assertEqual(read_preferences()["ocr_engines"]["tesseract"]["data_dir"], "/missing")
+
+    def test_legacy_cloud_can_switch_to_local_without_losing_settings(self):
+        legacy = {"current": {**self.cloud, "option": 2}, "tesseract": {"path": "old-binary"}, "custom": 3}
+        write_preferences({"ocr_engines": legacy, "unrelated": 4})
+        dialog = self.show_settings()
+        self.assertEqual(dialog.ocr_mode_combo.currentData(), "cloud")
+        self.assertTrue(dialog.ocr_key_edit.isVisible())
+        self.assertEqual(dialog.ocr_key_edit.echoMode(), QLineEdit.Password)
+        self.assertFalse(dialog.data_dir.isVisible())
+        self.assertIn("发送", dialog.ocr_hint.text())
+        dialog.ocr_mode_combo.setCurrentIndex(0)
+        dialog.data_dir.setText("/models")
+        dialog.save_btn.click()
+        saved = read_preferences()
+        self.assertEqual(saved["unrelated"], 4)
+        self.assertEqual(saved["ocr_engines"], {
+            **legacy, "mode": "local", "tesseract": {"path": "old-binary", "data_dir": "/models"},
+        })
+        self.assertEqual(self.show_settings().ocr_mode_combo.currentData(), "local")
+
+    def test_cloud_test_uses_sample_and_does_not_display_response(self):
+        dialog = self.show_settings()
+        dialog.ocr_mode_combo.setCurrentIndex(1)
+        dialog.ocr_url_edit.setText(self.cloud["url"])
+        dialog.ocr_key_edit.setText(self.cloud["key"])
+        with patch("core.ocr.cloud_ocr", return_value="[OCR Error] " + self.cloud["key"]) as service:
+            self.run_ocr_test(dialog)
+        service.assert_called_once()
+        image, url, key = service.call_args.args
+        self.assertTrue(image.startswith(b"\x89PNG"))
+        self.assertEqual((url, key), (self.cloud["url"], self.cloud["key"]))
+        self.warning.assert_called_once()
+        self.assertNotIn(self.cloud["key"], str(self.warning.call_args))
+        self.assertFalse(read_preferences())
+
+    def test_config_only_credentials_are_not_copied_into_preferences(self):
+        with patch("config.OCR_API_URL", self.cloud["url"]), patch("config.OCR_API_KEY", self.cloud["key"]):
+            dialog = self.show_settings()
+            self.assertEqual(dialog.ocr_mode_combo.currentData(), "cloud")
+            self.assertFalse(dialog.ocr_key_edit.text())
+            dialog.save_btn.click()
+        self.assertEqual(read_preferences()["ocr_engines"]["mode"], "cloud")
+        self.assertNotIn(self.cloud["key"], str(read_preferences()))
+
+    def test_unconfigured_cloud_and_plain_http_are_rejected(self):
+        dialog = self.show_settings()
+        dialog.ocr_mode_combo.setCurrentIndex(1)
+        dialog.save_btn.click()
+        dialog.ocr_url_edit.setText("http://example.invalid/ocr")
+        dialog.ocr_key_edit.setText(self.cloud["key"])
+        dialog.ocr_test_btn.click()
+        dialog.save_btn.click()
+        self.assertEqual(self.warning.call_count, 3)
+        self.assertFalse(read_preferences())
+
+    def test_missing_local_model_does_not_fall_back_to_saved_cloud(self):
+        write_preferences({"ocr_engines": {"mode": "local", "current": self.cloud}})
+        panel = DetailPanel()
+        panel.load_paper({"id": 1, "title": "A", "file_path": "a.pdf"})
+        with patch("core.local_ocr.find_tessdata", return_value=None), patch("ui.ocr_worker.OCRThread.start") as start:
+            panel._trigger_ocr()
+        start.assert_not_called()
+        self.question.assert_not_called()
+        self.assertIn("语言包", self.warning.call_args.args[2])
+        self.assertTrue(panel.ocr_btn.isEnabled())
+
+    def test_declining_upload_preserves_results_in_all_panels(self):
+        write_preferences({"ocr_engines": {"mode": "cloud", "current": self.cloud}})
+        for kind, loader in ((DetailPanel, "load_paper"), (PatentDetailPanel, "load_patent"),
+                             (SoftwareDetailPanel, "load_software")):
+            with self.subTest(kind=kind.__name__), patch("ui.ocr_worker.OCRThread.start") as start:
+                self.question.reset_mock()
+                panel = kind()
+                getattr(panel, loader)({"id": 1, "title": "A", "file_path": "a.pdf"})
+                panel.ocr_result.setPlainText("existing")
+                panel._trigger_ocr()
+                self.question.assert_called_once()
+                self.assertEqual(self.question.call_args.args[-1], QMessageBox.No)
+                start.assert_not_called()
+                self.assertEqual(panel.ocr_result.toPlainText(), "existing")
+                self.assertFalse(panel.ocr_in_progress)
+
+    def test_cloud_request_keeps_the_confirmed_service_and_hides_credentials(self):
+        url = self.cloud["url"] + "?session=private-query"
+        write_preferences({"ocr_engines": {"mode": "cloud", "current": {**self.cloud, "url": url}}})
+
+        def change_settings(*args):
+            other = {"url": "https://other.invalid/ocr", "key": "other"}
+            write_preferences({"ocr_engines": {"mode": "cloud", "current": other}})
+            return QMessageBox.Yes
+
+        self.question.side_effect = change_settings
+        panel = DetailPanel()
+        panel.load_paper({"id": 1, "title": "A", "file_path": "a.pdf"})
+        with patch("core.ocr.ocr_pdf_page", return_value="[OCR Warning] empty") as request:
+            panel._trigger_ocr()
+            worker = panel.ocr_thread
+            self.assertTrue(worker.wait(3000))
+            self.app.processEvents()
+        prompt = self.question.call_args.args[2]
+        self.assertIn("example.invalid", prompt)
+        self.assertNotIn("private-query", prompt)
+        self.assertNotIn(self.cloud["key"], prompt)
+        request.assert_called_once_with("a.pdf", page_num=0, cloud_config=(url, self.cloud["key"]))
+        self.assertIsNone(worker.cloud_config)
+
+    def test_queued_local_job_cannot_become_an_upload(self):
+        panel = DetailPanel()
+        panel.load_paper({"id": 1, "title": "A", "file_path": "a.pdf"})
+        with patch("core.ocr.is_ocr_configured", return_value=True), patch("ui.ocr_worker.OCRThread.start"):
+            panel._trigger_ocr()
+        write_preferences({"ocr_engines": {"mode": "cloud", "current": self.cloud}})
+        with patch("core.local_ocr.local_ocr_page", return_value="[OCR Warning] empty") as local, \
+                patch("core.ocr.cloud_ocr") as remote:
+            panel.ocr_thread.run()
+            panel._on_ocr_finished()
+        local.assert_called_once_with("a.pdf", 0)
+        remote.assert_not_called()
+        self.question.assert_not_called()
+
+    def test_automatic_ocr_never_sends_text_to_legacy_llm(self):
+        write_preferences({"use_llm": True, "api_url": self.cloud["url"], "api_key": self.cloud["key"]})
+        panel = DetailPanel()
+        panel.load_paper({"id": 1, "title": "A", "file_path": "a.pdf"})
+        with patch("core.ocr.is_ocr_configured", return_value=True), \
+                patch("core.ocr.ocr_pdf_page", return_value="DOI: 10.1234/sample"), \
+                patch("core.llm_parser.parse_with_llm") as llm:
+            panel._trigger_ocr()
+            self.assertTrue(panel.ocr_thread.wait(3000))
+            self.app.processEvents()
+        llm.assert_not_called()
+        self.question.assert_not_called()
+        self.assertEqual(panel.doi_edit.text(), "10.1234/sample")
+
+    def test_declining_manual_llm_falls_back_to_local_parsing(self):
+        write_preferences({"use_llm": True, "api_url": self.cloud["url"], "api_key": self.cloud["key"]})
+        panel = DetailPanel()
+        panel.load_paper({"id": 1, "title": "A", "file_path": "a.pdf"})
+        panel.ocr_result.setPlainText("DOI: 10.1234/sample")
+        panel.parse_btn.click()
+        self.question.assert_called_once()
+        self.assertEqual(self.question.call_args.args[-1], QMessageBox.No)
+        self.assertEqual(panel.doi_edit.text(), "10.1234/sample")
+
+    def test_manual_llm_uses_only_confirmed_service_without_redirects(self):
+        url = self.cloud["url"] + "?session=private-query"
+        write_preferences({"use_llm": True, "api_url": url, "api_key": self.cloud["key"]})
+
+        def change_settings(*args):
+            write_preferences({"api_url": "https://other.invalid", "api_key": "other"})
+            return QMessageBox.Yes
+
+        self.question.side_effect = change_settings
+        panel = DetailPanel()
+        panel.load_paper({"id": 1, "title": "A", "file_path": "a.pdf"})
+        panel.ocr_result.setPlainText("Sample text")
+        with patch("core.llm_parser.requests.post") as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {"choices": [{"message": {"content": "年份: 2022"}}]}
+            panel.parse_btn.click()
+        prompt = self.question.call_args.args[2]
+        self.assertIn("example.invalid", prompt)
+        self.assertNotIn("private-query", prompt)
+        self.assertNotIn(self.cloud["key"], prompt)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], url)
+        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer " + self.cloud["key"])
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+        self.assertEqual(panel.year_edit.text(), "2022")

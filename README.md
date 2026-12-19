@@ -10,7 +10,7 @@ BioManager 是一款本地文献管理工具，帮助科研人员管理论文、
 - **手动添加论文**：通过DOI或标题搜索，自动获取元数据，支持PDF下载
 - 使用 Crossref 和 OpenAlex 查找 DOI，核对后按字段补全题录
 - 在本地预览作者及出版物名称的格式修正，保留原有作者顺序
-- 支持OCR识别扫描版PDF
+- 内置中英文离线 OCR，支持从本地 PDF 重新提取题录并逐项核对
 - 导出BibTeX、RIS、GB/T 7714格式引用
 - 期刊影响因子查询（支持批量选中文献后，批量更新文献的影响因子信息）
 - 全文搜索功能
@@ -59,6 +59,7 @@ Mac 用户可在 **苹果菜单 → 关于本机** 查看芯片或处理器。Ma
 ```bash
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python tools/prepare_ocr.py
 .venv/bin/python app/app.py
 ```
 
@@ -67,8 +68,11 @@ python3.12 -m venv .venv
 ```powershell
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe tools\prepare_ocr.py
 .venv\Scripts\python.exe app\app.py
 ```
+
+从源码运行时，`tools/prepare_ocr.py` 首次联网下载固定版本的中英文语言包并校验 SHA-256。之后可用 `python tools/prepare_ocr.py --offline` 检查缓存。只解析有文字层的 PDF 时可跳过下载。
 
 ### 自行打包
 
@@ -79,7 +83,7 @@ python -m pip install -r requirements-build.txt
 python tools/build_desktop.py
 ```
 
-构建脚本会从独立目录启动打包程序，在临时文献库中测试 PDF 读写、图标、用户设置及详情显示。Mac 上生成 `dist/BioManager.app` 和对应架构的 DMG，Windows 上生成 `dist/BioManager.exe`。分发前请使用干净的源码副本，勿将个人密钥写入源码。自动构建只上传安装文件和校验文件，保留 30 天。
+构建脚本会从独立目录启动打包程序，在临时文献库中测试内置 OCR 实际识别、PDF 读写、图标、用户设置及详情显示。Mac 上生成 `dist/BioManager.app` 和对应架构的 DMG，Windows 上生成 `dist/BioManager.exe`。分发前请使用干净的源码副本，勿将个人密钥写入源码。自动构建只上传安装文件和校验文件，保留 30 天。
 
 ### 在 Mac 和 Windows 之间迁移文献库
 
@@ -97,25 +101,15 @@ python tools/build_desktop.py
 
 首次启动会尝试从旧源码根目录或可执行文件所在目录迁移 `preferences.json` 和 `app_config.json`，保留旧文件。Linux 支持 XDG 自定义目录。偏好文件可能包含服务密钥，迁移文献库时无需复制该文件。
 
-## OCR配置
+## OCR 文字识别
 
-本项目使用百度PaddleOCR服务进行OCR识别。
+新版桌面安装包内置 Tesseract 简体中文和英文语言包，无需 API Key 或额外安装。打开 **设置 → 扫描设置**，选择 **本地 OCR（无需密钥）**，语言包目录留空，点击 **测试 OCR** 可以验证。自定义目录需同时包含 `chi_sim.traineddata` 和 `eng.traineddata`，不需要指定可执行文件。
 
-### 获取API
+- **自动导入** 优先读取 PDF 文字层。遇到扫描件或乱码时尝试在本机识别首页题录区域。少数中文期刊的卷号印在图片刊头里，需中英文卷号和年份相互印证。OCR 读出的 DOI 不用于自动归并。
+- **手动识别** 在论文、专利或软著详情中点击 **触发OCR** 识别整个首页。结果需核对，尤其注意姓名、脚注和数字。选用在线 PaddleOCR 时，在扫描设置中填写 HTTPS 服务地址和密钥。旧版有效配置会保留。每次发送首页图片前需确认目标服务器，取消不会上传。
+- **大模型解析** 仅在论文详情手动点击 **解析并应用** 且确认后，才向已配置的服务发送文本框的前 3000 个字符。自动 OCR 完成后使用本地规则。请勿把密钥写进代码或提交偏好文件。
 
-1. 访问 [百度PaddleOCR](https://aistudio.baidu.com/paddleocr)
-2. 注册/登录账号
-3. 创建应用，获取API URL和API Key
-
-### 配置方法
-
-**通过界面配置**
-1. 打开程序，点击菜单 `设置 → 扫描设置`
-2. 在OCR设置区域填入API URL和API Key
-3. 点击"测试OCR服务"验证配置
-4. 点击"保存"
-
-扫描版文档可按需启用在线 OCR。调用在线服务会向已配置的服务商发送待识别内容。
+自动 OCR 不上传文档。普通扫描中，若本地信息不足，程序仍可能向 Crossref、OpenAlex 查询题录。要仅使用本机资料核对已有论文，请使用 **工具 → 从 PDF 重新提取题录…**。
 
 ## 使用说明
 
@@ -147,14 +141,17 @@ python tools/build_desktop.py
 
 ### 核对论文题录
 
-扫描时，程序从 PDF 属性及首页提取题录，排除参考文献和正文引用中的 DOI。首页出现多个无法区分的 DOI，或 DOI 对应的论文与当前题名明显不符时，程序将其留待核对。仅在后续页面出现的 DOI 需要手动确认。没有明确 DOI 时，程序会结合题名、首作者、年份和刊名评估在线候选。不同 DOI 的前两名相差 5 分以内时，不自动采用。
+扫描时，程序优先利用 PDF 属性、首页版面、刊头、页码和推荐引用格式提取题录。对可识别的中文期刊和 IEEE 论文，保留原始题名及署名顺序。题名、作者、刊会名和年份齐全时优先使用这些本地结果。程序排除参考文献和正文引用中的 DOI。首页出现多个无法区分的 DOI，或 DOI 对应的论文与当前题名明显不符时，程序将其留待核对。仅在后续页面出现的 DOI 需要手动确认。需在线查找且没有明确 DOI 时，程序会结合题名、首作者、年份和刊名评估在线候选。不同 DOI 的前两名相差 5 分以内时，不自动采用。
 
 | 入口 | 操作 |
 | --- | --- |
+| 工具 → 从 PDF 重新提取题录… | 在论文列表选中一篇或多篇，逐字段对照 PDF 和当前记录。F5 会跳过已入库且内容未变的附件。 |
 | 论文详情 → 查找 DOI | 有 DOI 时定向查询。没有 DOI 时，使用当前表单的题名、作者、年份等信息检索。证据不足的候选仅供查看。 |
 | DOI 或 IF 旁的查询按钮 | 单篇查询会显示字段对照。点 **应用到表单** 后仍可修改，点 **保存** 才写入数据库。 |
 | 论文列表多选 → 按DOI更新、更新IF 或 更新BibKey | 核对每篇论文的建议。默认只勾选空缺字段，替换非空值需要单独勾选。已编辑但尚未保存的当前论文会跳过。 |
 | 工具 → 规范作者和出版物 | 在论文列表选中待处理记录。离线整理作者分隔符、空白和已知刊名缩写，可逐项采用或勾选全部格式修正。 |
+
+重新提取不会重新导入附件。默认只勾选有依据的空缺字段。已有内容、文件名推断和 OCR 结果请逐项核对。题名明显不符或存在多份附件时，所有字段都要手动选择。多附件只读取列表所示的第一份，失效时请先重新定位。
 
 批量写入前会给出补空和替换的数量。确认后，程序会复核记录，并在数据库同目录创建 `*_before_metadata_*.db`。任一写入失败会回滚整批修改。取消查询时，正在进行的网络请求可能需要等待结束，已返回的建议不会写入数据库。
 
@@ -302,9 +299,9 @@ biomanager/
 
 | 问题 | 解决方案 |
 |------|----------|
-| 扫描很慢 | 检查网络连接，或配置代理 |
+| 扫描很慢 | 确认是否包含大量扫描件，或是否在等待在线题录查询 |
 | DOI解析失败 | 检查网络连接和代理设置 |
-| OCR按钮无效 | 需配置OCR API（见上方说明） |
+| OCR按钮无效 | 在扫描设置中测试本地 OCR。源码版请先准备语言包 |
 | 无法打开PDF | 检查PDF文件路径是否有效 |
 | 表格显示乱码 | 检查系统区域设置，程序支持UTF-8 |
 
@@ -314,12 +311,12 @@ biomanager/
 - **数据库**: SQLite3
 - **PDF解析**: PyMuPDF (fitz)
 - **在线API**: Crossref, OpenAlex
-- **OCR**: 百度PaddleOCR
+- **OCR** 通过 PyMuPDF 使用本地 Tesseract，可选在线 PaddleOCR
 - **图表**: Qt QPainter
 
 ## 运行回归测试
 
-安装源码运行依赖后，在仓库根目录执行 `python -m unittest discover -s tests -v`。测试使用临时 SQLite 数据库、生成的样例 PDF 和离屏 Qt 窗口，模拟在线检索、下载、OCR 和系统打开文件操作，无需配置 API 密钥。
+安装源码运行依赖后，在仓库根目录执行 `python -m unittest discover -s tests -v`。测试使用临时 SQLite 数据库、生成的样例 PDF 和离屏 Qt 窗口，模拟在线检索、下载、在线 OCR 和系统打开文件操作，无需配置 API 密钥。本地位图识别测试使用真实语言包，源码环境缺少语言包时跳过该项。
 
 执行 `python -m tools.benchmark_library` 可在临时库中生成 1 万篇模拟题录，查看列表刷新、连续输入及标签筛选的用时。脚本分别报告首轮和随后五轮的中位数，不包含屏幕绘制。
 
@@ -337,4 +334,5 @@ MIT License
 - [PyMuPDF](https://pymupdf.readthedocs.io/)
 - [Crossref API](https://www.crossref.org/documentation/retrieve-metadata/rest-api/)
 - [OpenAlex API](https://docs.openalex.org/)
+- [Tesseract tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) 简体中文和英文语言包，随包附带 Apache-2.0 许可及来源说明。
 - [百度PaddleOCR](https://aistudio.baidu.com/paddleocr)

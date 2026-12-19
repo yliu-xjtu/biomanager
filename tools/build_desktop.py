@@ -42,6 +42,7 @@ def mac_image():
 
 
 def main():
+    run(sys.executable, "tools/prepare_ocr.py")
     run(sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "build.spec")
     if sys.platform == "darwin":
         package = mac_image()

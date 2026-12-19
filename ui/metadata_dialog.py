@@ -18,11 +18,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.local_review import exclude_duplicate_dois, suggest_pdf
 from core.metadata import LABELS, Suggestion, apply_batch, empty, suggest
 
 _TITLES = {
     "find": "查找 DOI", "doi": "按 DOI 补全", "impact": "核对影响因子",
     "format": "规范作者和出版物", "bibkey": "核对 BibTeX 键",
+    "pdf": "从 PDF 重新提取题录",
 }
 
 
@@ -33,6 +35,7 @@ class _Lookup(QThread):
         super().__init__(parent)
         self.dirty = dirty
         self.papers = papers
+        self.db, self.batch = parent.db, parent.batch
         self.mode = mode
         self.results = []
 
@@ -43,12 +46,17 @@ class _Lookup(QThread):
             try:
                 if paper["id"] == self.dirty:
                     result = Suggestion(paper, {}, "本篇有未保存的编辑，已跳过。请先保存，再进行批量核对。")
+                elif self.mode == "pdf":
+                    result = suggest_pdf(self.db, self.batch, paper)
                 else:
                     result = suggest(paper, self.mode)
             except Exception as exc:
-                result = Suggestion(paper, {}, f"查询失败，请稍后重试。\n{exc}")
+                message = "未能提取题录。" if self.mode == "pdf" else "查询失败，请稍后重试。"
+                result = Suggestion(paper, {}, f"{message}\n{exc}")
             self.results.append(result)
             self.progress.emit(len(self.results))
+        if self.mode == "pdf":
+            exclude_duplicate_dois(self.results)
 
 
 def _label(text=""):
@@ -80,11 +88,14 @@ class MetadataDialog(QDialog):
         self.closing = False
         papers = batch.papers if batch else [form]
         self.setWindowTitle(_TITLES[mode])
-        self.resize(1000 if len(papers) > 1 else 785, 575)
+        screen = self.screen().availableGeometry()
+        self.resize(min(screen.width() - 32, 1000 if len(papers) > 1 else 785), min(screen.height() - 64, 575))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
         hint = "默认只勾选空缺字段。已有值需逐项勾选才会替换。"
+        if mode == "pdf":
+            hint = "仅在本机读取已关联的 PDF。默认只勾选可补充的空缺字段。"
         hint += " 写入前自动备份数据库。" if batch else " 应用后仍需在详情中保存。"
         layout.addWidget(_label(hint))
 
@@ -157,6 +168,14 @@ class MetadataDialog(QDialog):
         self.worker.progress.connect(self.progress.setValue)
         self.worker.finished.connect(self._finished)
         self.worker.start()
+
+    def exec(self):
+        try:
+            return super().exec()
+        finally:
+            if self.worker:
+                self.worker.requestInterruption()
+                self.worker.wait()
 
     def reject(self):
         if self.worker:
@@ -255,7 +274,7 @@ class MetadataDialog(QDialog):
         self.updates = {r.paper["id"]: {k: v for k, v in r.values.items() if k in keys}
                         for r, keys in zip(self.results, self.checked) if keys}
         total = sum(map(len, self.checked))
-        replaced = sum(len(keys - r.defaults) for r, keys in zip(self.results, self.checked) if keys)
+        replaced = sum(not empty(r.paper.get(k)) for r, keys in zip(self.results, self.checked) for k in keys)
         self.summary.setText(f"已选 {len(self.updates)} / {len(self.results)} 篇  ·  补空 {total - replaced} 项"
                              f"  ·  替换已有值 {replaced} 项")
         self.apply_button.setEnabled(bool(total))
@@ -271,7 +290,13 @@ class MetadataDialog(QDialog):
             if answer != QMessageBox.Yes:
                 return
             try:
-                self.backup = apply_batch(self.db, self.batch, self.mode, self.updates)
+                if self.mode == "pdf":
+                    from ui.paper_files_dialog import _Busy
+                    self.backup = _Busy(self).run(
+                        "正在核对 PDF、备份文献库并保存题录…",
+                        lambda: apply_batch(self.db, self.batch, self.mode, self.updates, reviewed=self.results))
+                else:
+                    self.backup = apply_batch(self.db, self.batch, self.mode, self.updates)
             except Exception as exc:
                 QMessageBox.warning(self, "未写入本次修改", str(exc))
                 return

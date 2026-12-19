@@ -49,6 +49,7 @@ test/
 
 # Build artifacts
 build/
+/resources/tessdata/
 # Keep dist/BioManager.exe but ignore other dist files
 dist/*.log
 dist/*.json

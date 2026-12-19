@@ -224,8 +224,10 @@ class MetadataUITests(unittest.TestCase):
         p = self.panel
         p.load_paper(self.db.get_paper_by_id(self.b))
         p.ocr_result.setPlainText("DOI: 10.1234/a")
-        with patch("core.llm_parser.parse_with_llm", return_value={"authors": "Another"}):
+        with patch.object(p, "_confirm_llm", return_value={"use_llm": True}), \
+                patch("core.llm_parser.parse_with_llm", return_value={"authors": "Another"}) as parse:
             p._parse_manual_text()
+        parse.assert_called_once()
         self.assertFalse(p.authors_edit.text())
         self.assertIn("不符", p.status_label.text())
 
