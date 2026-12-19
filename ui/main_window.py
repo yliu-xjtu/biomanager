@@ -570,6 +570,7 @@ class MainWindow(QMainWindow):
         self.tag_filter.currentIndexChanged.connect(self._on_filter_changed)
         self.year_filter.currentIndexChanged.connect(self._on_filter_changed)
         self.detail_panel.data_changed.connect(lambda p: self.refresh_table())
+        self.detail_panel.manage_files.connect(self._manage_paper_files)
         self.patent_detail_panel.data_changed.connect(lambda p: self.refresh_patents())
         self.software_detail_panel.data_changed.connect(lambda p: self.refresh_softwares())
         for tab, table in enumerate((self.paper_table_view, self.patent_table_view, self.software_table_view)):
@@ -1179,7 +1180,7 @@ class MainWindow(QMainWindow):
         self.detail_panel._review_selected("format")
 
     @Slot()
-    def _show_library_maintenance(self):
+    def _show_library_maintenance(self, *, missing_path=None):
         if not self.db or self._library_busy():
             return
         from ui.library_maintenance import LibraryMaintenanceDialog
@@ -1190,7 +1191,12 @@ class MainWindow(QMainWindow):
             ("software", self.software_detail_panel.current_software, self.software_detail_panel.load_software),
         )
         displayed = {kind: record["id"] for kind, record, _ in editors if record}
-        dialog = LibraryMaintenanceDialog(self.db, self, open_records=displayed)
+        dirty = ("paper" in displayed and self.detail_panel._form() != self.detail_panel._baseline)
+        dialog = LibraryMaintenanceDialog(self.db, self, open_records=displayed,
+                                          dirty_paper=displayed["paper"] if dirty else None)
+        if missing_path:
+            dialog.tabs.setCurrentIndex(1)
+            dialog.search.setText(missing_path)
         dialog.exec()
         changed = dialog.changed
         dialog.deleteLater()
@@ -1512,14 +1518,14 @@ class MainWindow(QMainWindow):
             
             menu.addSeparator()
             
-            # 绑定PDF文件
-            bind_pdf_action = QAction("绑定PDF文件...", self)
-            bind_pdf_action.triggered.connect(lambda: self._context_bind_pdf(table_view, model))
-            menu.addAction(bind_pdf_action)
+            files = menu.addAction("管理 PDF 附件…")
+            files.triggered.connect(lambda: self._manage_paper_files(record["id"]))
+            add_pdf = menu.addAction("添加 PDF 附件…")
+            add_pdf.triggered.connect(lambda: self._context_bind_pdf(table_view, model, paper=record))
             
             # 重命名PDF文件
-            rename_pdf_action = QAction("重命名PDF文件...", self)
-            rename_pdf_action.triggered.connect(lambda: self._context_rename_pdf(table_view, model))
+            rename_pdf_action = QAction("重命名当前 PDF…", menu)
+            rename_pdf_action.triggered.connect(lambda: self._context_rename_pdf(table_view, model, paper=record))
             menu.addAction(rename_pdf_action)
             
             menu.addSeparator()
@@ -1578,77 +1584,57 @@ class MainWindow(QMainWindow):
         citation = format_gbt7714(data)
         QApplication.clipboard().setText(citation)
     
-    def _context_bind_pdf(self, table_view, model):
-        """右键菜单：绑定PDF文件到论文"""
-        if self._scan_in_progress():
+    @Slot(int)
+    def _manage_paper_files(self, paper_id):
+        if not self.db or self._library_busy():
             return
-        indexes = table_view.selectionModel().selectedRows()
-        if not indexes:
-            return
-        
-        row = indexes[0].row()
-        paper = model._data[row]
-        paper_id = paper.get('id')
-        
-        if not paper_id:
-            QMessageBox.warning(self, "错误", "无法获取论文ID")
-            return
-        
-        # 检查是否已有PDF
-        existing_path = paper.get('file_path') or paper.get('rel_path')
-        if existing_path:
-            reply = QMessageBox.question(
-                self, "确认",
-                f"该论文已绑定PDF文件:\n{existing_path}\n\n是否替换为新文件？",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No
-            )
-            if reply == QMessageBox.No:
-                return
-        
-        # 选择PDF文件
-        pdf_path, _ = QFileDialog.getOpenFileName(
-            self, "选择PDF文件", self.root_dir, "PDF Files (*.pdf)"
-        )
-        
-        if not pdf_path:
-            return
-        
+        from ui.paper_files_dialog import PaperFilesDialog
+
         try:
-            from core.scanner import get_file_info, library_path, registered_paths
-
-            pdf = get_file_info(pdf_path)
-            if pdf.get("error"):
-                raise OSError(pdf["error"])
-            pdf["path"] = library_path(pdf_path, self.root_dir, registered_paths(self.db))
-            if self.db.has_certificate(pdf["path"]):
-                QMessageBox.warning(self, "无法绑定", "所选文件已登记为证书，请核对原件。")
-                return
-            pdf["parse_status"] = "success"
-            filename = pdf["filename"]
-            self.db.save_import(pdf, paper_id=paper_id, replace_path=existing_path)
-
-            # 刷新表格
+            dialog = PaperFilesDialog(self.db, paper_id, self, keyword=self.search_edit.text())
+        except Exception as exc:
+            QMessageBox.warning(self, "无法打开 PDF 附件", str(exc))
+            return
+        dialog.exec()
+        if dialog.changed:
             self.refresh_table()
-            
-            self.statusBar().showMessage(f"已绑定PDF: {filename}")
-            QMessageBox.information(self, "成功", f"已将PDF文件绑定到论文:\n{(paper.get('title') or '(无标题)')[:50]}...")
-            
-        except Exception as e:
-            logger.error(f"Failed to bind PDF: {e}")
-            QMessageBox.critical(self, "错误", f"绑定PDF失败: {e}")
-    
-    def _context_rename_pdf(self, table_view, model):
-        """右键菜单：重命名PDF文件"""
-        if self._scan_in_progress():
+        locate = dialog.locate_path
+        dialog.deleteLater()
+        if locate:
+            self._show_library_maintenance(missing_path=locate)
+
+    def _context_bind_pdf(self, table_view, model, *, paper=None):
+        """右键添加 PDF 不再隐含替换。指定关联的替换操作位于附件管理器。"""
+        if not self.db or self._library_busy():
             return
-        indexes = table_view.selectionModel().selectedRows()
-        if not indexes:
+        from core.paper_files import list_paper_files
+        from ui.paper_files_dialog import bind_file
+
+        if paper is None:
+            indexes = table_view.selectionModel().selectedRows()
+            if len(indexes) != 1:
+                return
+            paper = model._data[indexes[0].row()]
+        try:
+            snapshot = list_paper_files(self.db, paper["id"])
+        except Exception as exc:
+            QMessageBox.warning(self, "无法读取 PDF 附件", str(exc))
             return
-        
-        row = indexes[0].row()
-        paper = model._data[row]
-        
+        path = bind_file(self, self.db, snapshot)
+        if path:
+            self.refresh_table()
+            self.statusBar().showMessage(f"已添加 PDF 附件：{path}")
+
+    def _context_rename_pdf(self, table_view, model, *, paper=None):
+        """右键菜单始终操作用户实际点击的论文。"""
+        if self._library_busy():
+            return
+        if paper is None:
+            indexes = table_view.selectionModel().selectedRows()
+            if len(indexes) != 1:
+                return
+            paper = model._data[indexes[0].row()]
+
         # 获取当前PDF路径
         rel_path = paper.get('file_path') or paper.get('rel_path')
         if not rel_path:
@@ -2717,8 +2703,8 @@ class FulltextSearchDialog(QDialog):
         layout.addWidget(self.stats_label)
         
         self.result_table = QTableWidget()
-        self.result_table.setColumnCount(4)
-        self.result_table.setHorizontalHeaderLabels(["标题", "作者", "年份", "匹配内容"])
+        self.result_table.setColumnCount(5)
+        self.result_table.setHorizontalHeaderLabels(["标题", "作者", "年份", "PDF 附件", "匹配内容"])
         self.result_table.horizontalHeader().setStretchLastSection(True)
         self.result_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.result_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -2726,6 +2712,7 @@ class FulltextSearchDialog(QDialog):
         self.result_table.setColumnWidth(0, 250)
         self.result_table.setColumnWidth(1, 150)
         self.result_table.setColumnWidth(2, 50)
+        self.result_table.setColumnWidth(3, 156)
         layout.addWidget(self.result_table)
         
         btn_layout = QHBoxLayout()
@@ -2756,7 +2743,7 @@ class FulltextSearchDialog(QDialog):
             self.result_table.setRowCount(len(results))
             
             for i, r in enumerate(results):
-                title_item = QTableWidgetItem(r.get('title') or r.get('filename') or '')
+                title_item = QTableWidgetItem((r.get("title") or "无标题") if r.get("id") is not None else "未关联论文")
                 self.result_table.setItem(i, 0, title_item)
                 
                 authors_item = QTableWidgetItem(r.get('authors') or '')
@@ -2780,8 +2767,12 @@ class FulltextSearchDialog(QDialog):
                     else:
                         snippet = content[:100].replace('\n', ' ') + '...'
                 
+                path = r.get("rel_path") or ""
+                file_item = QTableWidgetItem(r.get("filename") or path.replace("\\", "/").rsplit("/", 1)[-1])
+                file_item.setToolTip(path)
+                self.result_table.setItem(i, 3, file_item)
                 snippet_item = QTableWidgetItem(snippet)
-                self.result_table.setItem(i, 3, snippet_item)
+                self.result_table.setItem(i, 4, snippet_item)
                 
                 self.result_table.item(i, 0).setData(Qt.UserRole, r.get('rel_path'))
             

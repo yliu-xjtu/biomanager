@@ -145,6 +145,7 @@ class AttachmentLabel(QLabel):
 
 class DetailPanel(QWidget):
     data_changed = Signal(dict)
+    manage_files = Signal(int)
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -173,6 +174,11 @@ class DetailPanel(QWidget):
         self.filepath_label = AttachmentLabel()
         self.filepath_label.setStyleSheet("font-size: 12px;")
         file_info.addWidget(self.filepath_label, 1)
+        self.files_button = QPushButton("PDF 附件")
+        self.files_button.setToolTip("查看全部附件，添加 PDF 或替换所选关联")
+        self.files_button.setEnabled(False)
+        self.files_button.clicked.connect(self._show_files)
+        file_info.addWidget(self.files_button)
         
         layout.addLayout(file_info)
         
@@ -421,7 +427,7 @@ class DetailPanel(QWidget):
             self._clear_fields()
             return
         
-        self.filepath_label.setText(paper.get('file_path', '') or '')
+        self._display_files(paper)
         
         self.title_edit.setText(paper.get('title', '') or '')
         self.authors_edit.setText(paper.get('authors', '') or '')
@@ -454,6 +460,17 @@ class DetailPanel(QWidget):
         self.ocr_result.clear()
         self.parsed_data = None
     
+    def _display_files(self, paper):
+        path = paper.get("file_path") or ""
+        self.filepath_label.setText(path)
+        count = paper.get("file_count", int(bool(path)))
+        self.files_button.setEnabled(bool(paper))
+        self.files_button.setText(f"PDF 附件（{count}）" if paper else "PDF 附件")
+
+    def _show_files(self):
+        if self.current_paper:
+            self.manage_files.emit(self.current_paper["id"])
+
     def sync_attachment(self, row):
         """绑定或重命名附件后只更新文件信息，不重载用户正在编辑的题录。"""
         keys = ("file_path", "file_name", "sha256", "parse_status")
@@ -462,12 +479,14 @@ class DetailPanel(QWidget):
         if any(self.current_paper.get(k) != row.get(k) for k in keys):
             # 更新对象身份，旧附件尚未返回的 OCR 结果不能套用到新附件上。
             self.current_paper = {**self.current_paper, **{k: row.get(k) for k in keys}}
-            self.filepath_label.setText(row.get("file_path") or "")
             self.ocr_result.clear()
             self.parsed_data = None
+        # 添加或替换次要附件不会改变当前 OCR 的来源，保留识别草稿及进行中的任务。
+        self.current_paper.update(file_count=row["file_count"], file_names=row["file_names"])
+        self._display_files(row)
 
     def _clear_fields(self):
-        self.filepath_label.setText("")
+        self._display_files({})
         for edit in [self.title_edit, self.authors_edit, self.year_edit, 
                      self.venue_edit, self.doi_edit, self.url_edit,
                      self.volume_edit, self.issue_edit, self.pages_edit,

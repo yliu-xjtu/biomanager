@@ -161,6 +161,16 @@ class PaperTableModel(RecordTableModel):
     fields = ('', 'title', 'authors', 'year', 'venue', 'file_name', 'parse_status', 'confidence')
     score_column = 7
 
+    def data(self, index, role=_DISPLAY):
+        if (role in (_DISPLAY, Qt.ToolTipRole) and index.column() == 5
+                and 0 <= index.row() < len(self._data)):
+            paper = self._data[index.row()]
+            if paper.get("file_count", 0) > 1:
+                if role == Qt.ToolTipRole:
+                    return "\n".join(paper["file_names"])
+                return f'{paper["file_count"]} 份 · {paper["file_name"]}'
+        return super().data(index, role)
+
     def get_paper_at(self, row):
         return self._data[row] if 0 <= row < len(self._data) else None
 
