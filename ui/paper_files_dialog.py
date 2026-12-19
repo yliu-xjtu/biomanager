@@ -1,6 +1,5 @@
 """查看一篇论文的全部 PDF。新增保留已有附件，替换只影响选中的关联。"""
 from pathlib import Path
-from unicodedata import normalize
 
 from PySide6.QtCore import Qt, QThread
 from PySide6.QtWidgets import (
@@ -12,6 +11,7 @@ from PySide6.QtWidgets import (
 from core.paper_files import apply_binding, list_paper_files, prepare_binding
 from core.paths import attachment_path
 from ui.file_opener import open_local_path
+from ui.list_filter import _fold, _terms
 
 
 class _FileTask(QThread):
@@ -36,7 +36,7 @@ class _Busy(QDialog):
             super().reject()
 
     def run(self, text, action):
-        self.setWindowTitle("PDF 附件")
+        self.setWindowTitle((self.parentWidget() and self.parentWidget().windowTitle()) or "正在处理")
         self.setWindowFlag(Qt.WindowCloseButtonHint, False)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(text))
@@ -164,7 +164,7 @@ class PaperFilesDialog(QDialog):
         self.replace_button = button("替换所选…", self._replace_or_locate)
         self.add_button = button("添加 PDF…", self._add)
         button("关闭", self.accept)
-        self._load(keyword=normalize("NFC", keyword.strip().casefold()))
+        self._load(keyword=keyword)
 
     def _load(self, *, keyword="", selected_path=None):
         self.snapshot = list_paper_files(self.db, self.paper_id)
@@ -175,11 +175,15 @@ class PaperFilesDialog(QDialog):
                              if files else "尚未添加 PDF。可为同一篇论文保留正文、预印本和补充材料。")
         self.table.setRowCount(0)
         self.table.setRowCount(len(files))
-        match = None
+        terms = set(_terms(keyword, 0))
+        match, best = 0, ()
         for row, item in enumerate(files):
             name = item.path.replace("\\", "/").rsplit("/", 1)[-1]
-            if item.path == selected_path or (match is None and keyword and keyword in normalize("NFC", name.casefold())):
-                match = row
+            # 新增或替换的文件优先。否则匹配最多的检索词，同分优先可用的附件。
+            folded = _fold(name)
+            rank = (item.path == selected_path, sum(term in folded for term in terms), item.available)
+            if rank > best:
+                match, best = row, rank
             values = (name, "可用" if item.available else "失效", _size(item.size),
                       "已建立" if item.indexed else "未建立", f"{len(item.owners)} 篇")
             for col, value in enumerate(values):
@@ -189,8 +193,6 @@ class PaperFilesDialog(QDialog):
                     cell.setTextAlignment(Qt.AlignCenter)
                 self.table.setItem(row, col, cell)
         if files:
-            if match is None:
-                match = next((i for i, item in enumerate(files) if item.available), 0)
             self.table.selectRow(match)
             self.table.scrollToItem(self.table.item(match, 0))
         self._selection()

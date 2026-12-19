@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
+from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                 QTableView, QPushButton, QLabel, QLineEdit, 
                                 QFileDialog, QProgressBar, QMessageBox, QSplitter, QApplication, QInputDialog, QDialog, QGroupBox, QFormLayout, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QStackedWidget, QFrame, QListWidget, QListWidgetItem, QMenu, QTextEdit, QScrollArea)
 from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker, QTimer, QItemSelectionModel
@@ -7,7 +7,10 @@ from core.paths import attachment_path
 from core.import_services import DetectedCertificate, ImportSession, Services
 from core.settings import read_preferences, write_preferences
 from ui.file_opener import open_local_path
+from ui.favorites import FavoritesPage, LABELS as FAVORITE_LABELS, local_paths
 from ui.list_filter import ListFilter
+from ui.library_view import EMPTY_FILTER, matching, selected_rows, statuses, update_table
+from ui.table_layout import TableLayout
 from ui.table_model import PaperTableModel
 from ui.patent_table_model import PatentTableModel
 from ui.software_table_model import SoftwareTableModel
@@ -17,6 +20,7 @@ from ui.software_detail_panel import SoftwareDetailPanel
 import os
 import sys
 import logging
+import sqlite3
 import re
 
 IS_MACOS = sys.platform == "darwin"
@@ -245,6 +249,9 @@ class MainWindow(QMainWindow):
         
         self.scan_thread = None
         self._list_filter = None
+        self._filters = {}
+        self._favorite_pages = {}
+        self._details_collapsed = False
         self._setup_ui()
         self._setup_menu()
         self._connect_signals()
@@ -270,6 +277,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central)
         
         toolbar = QHBoxLayout()
+        toolbar.setSpacing(4)
         self.btn_scan = QPushButton("扫描文件夹")
         toolbar.addWidget(self.btn_scan)
         self.btn_stop_scan = QPushButton("停止扫描")
@@ -281,45 +289,51 @@ class MainWindow(QMainWindow):
         self.btn_smart.clicked.connect(self._smart_review)
         toolbar.addWidget(self.btn_smart)
         
-        toolbar.addSpacing(6)
-        
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("搜索论文、DOI、引用键或文件名…")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumWidth(115)
-        self.search_edit.setMaximumWidth(300)
+        self.search_edit.setMinimumWidth(96)
+        self.search_edit.setToolTip('空格组合关键词，例如“作者 2025 刊名”。用双引号匹配连续短语。')
         toolbar.addWidget(self.search_edit, 1)
-        
-        toolbar.addSpacing(6)
         
         self.tag_filter = QComboBox()
         self.tag_filter.addItem("全部标签")
-        self.tag_filter.setMinimumWidth(120)
+        self.tag_filter.setMaximumWidth(180)
+        self.tag_filter.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         toolbar.addWidget(self.tag_filter)
-        
-        toolbar.addSpacing(6)
         
         # 年份筛选
         self.year_filter = QComboBox()
         self.year_filter.addItem("全部年份")
-        self.year_filter.setMinimumWidth(90)
         self.year_filter.setToolTip("按年份筛选")
         toolbar.addWidget(self.year_filter)
         
-        toolbar.addSpacing(6)
-        
+        self.state_filter = QComboBox()
+        self.state_filter.addItem("全部状态")
+        for box, label in ((self.tag_filter, "全部标签"), (self.year_filter, "全部年份"),
+                           (self.state_filter, "未关联附件")):
+            width = self.fontMetrics().horizontalAdvance(label) + 19
+            box.setStyleSheet(f"QComboBox {{ min-width: {width}px; padding-right: 8px; }}")
+        self.state_filter.setToolTip("筛选待核对、未标标签或信息不全的记录")
+        toolbar.addWidget(self.state_filter)
+        self.btn_reset = QPushButton("重置")
+        self.btn_reset.setToolTip("清空本页所有筛选条件")
+        self.btn_reset.clicked.connect(self._reset_filters)
+        toolbar.addWidget(self.btn_reset)
+        self.btn_details = QPushButton("收起详情")
+        self.btn_details.clicked.connect(self._toggle_detail)
+        toolbar.addWidget(self.btn_details)
+
         # 排序按钮
         self.btn_move_up = QPushButton("上移")
         self.btn_move_up.setFixedWidth(50)
         self.btn_move_up.setToolTip(f"将选中项上移 ({_key_text(_move_key('Up'))})")
         self.btn_move_up.clicked.connect(self._move_item_up)
-        toolbar.addWidget(self.btn_move_up)
         
         self.btn_move_down = QPushButton("下移")
         self.btn_move_down.setFixedWidth(50)
         self.btn_move_down.setToolTip(f"将选中项下移 ({_key_text(_move_key('Down'))})")
         self.btn_move_down.clicked.connect(self._move_item_down)
-        toolbar.addWidget(self.btn_move_down)
         
         self.progress_bar = QProgressBar()
         self.progress_bar.setFixedWidth(120)
@@ -331,88 +345,44 @@ class MainWindow(QMainWindow):
         self.btn_import_review.clicked.connect(self._review_import)
         self.statusBar().addPermanentWidget(self.btn_import_review)
         
-        toolbar.addStretch()
-        
-        layout.addLayout(toolbar)
+        self.library_toolbar = QWidget()
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        self.library_toolbar.setLayout(toolbar)
+        layout.addWidget(self.library_toolbar)
         
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(6)
         
         self.paper_model = PaperTableModel()
-        self.paper_table_view = QTableView()
-        self.paper_table_view.setModel(self.paper_model)
-        self.paper_table_view.setSelectionBehavior(QTableView.SelectRows)
-        self.paper_table_view.setSelectionMode(QTableView.ExtendedSelection)
-        self.paper_table_view.setWordWrap(False)
-        self.paper_table_view.setAlternatingRowColors(True)
-        header = self.paper_table_view.horizontalHeader()
-        header.setVisible(True)
-        header.setFixedHeight(30)
-        vheader = self.paper_table_view.verticalHeader()
-        vheader.setDefaultSectionSize(22)
-        vheader.setVisible(False)
-        self.paper_table_view.setSortingEnabled(True)
-        self.paper_table_view.sortByColumn(-1, Qt.AscendingOrder)
-        self.paper_table_view.doubleClicked.connect(self._on_double_click)
-        self.paper_table_view.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.paper_table_view.customContextMenuRequested.connect(lambda pos: self._show_context_menu(pos, 'paper'))
-        self.paper_table_view.setColumnWidth(0, 68)
-        self.paper_table_view.setColumnWidth(1, 280)
-        self.paper_table_view.setColumnWidth(2, 160)
-        self.paper_table_view.setColumnWidth(3, 50)
-        self.paper_table_view.setColumnWidth(4, 120)
-        self.paper_table_view.setColumnWidth(5, 150)
-        self.paper_table_view.setColumnWidth(6, 80)
-        self.paper_table_view.setColumnWidth(7, 70)
-        
         self.patent_model = PatentTableModel()
-        self.patent_table_view = QTableView()
-        self.patent_table_view.setModel(self.patent_model)
-        self.patent_table_view.setSelectionBehavior(QTableView.SelectRows)
-        self.patent_table_view.setSelectionMode(QTableView.ExtendedSelection)
-        self.patent_table_view.setWordWrap(False)
-        self.patent_table_view.setAlternatingRowColors(True)
-        header = self.patent_table_view.horizontalHeader()
-        header.setVisible(True)
-        header.setFixedHeight(30)
-        vheader = self.patent_table_view.verticalHeader()
-        vheader.setDefaultSectionSize(22)
-        vheader.setVisible(False)
-        self.patent_table_view.setSortingEnabled(True)
-        self.patent_table_view.sortByColumn(-1, Qt.AscendingOrder)
-        self.patent_table_view.doubleClicked.connect(self._on_patent_double_click)
-        self.patent_table_view.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.patent_table_view.customContextMenuRequested.connect(lambda pos: self._show_context_menu(pos, 'patent'))
-        self.patent_table_view.setColumnWidth(0, 68)   # 序号
-        self.patent_table_view.setColumnWidth(1, 250)  # 专利名称
-        self.patent_table_view.setColumnWidth(2, 50)   # 专利类型 (缩小)
-        self.patent_table_view.setColumnWidth(3, 180)  # 专利号 (增加)
-        self.patent_table_view.setColumnWidth(4, 200)  # 发明人 (增加)
-        self.patent_table_view.setColumnWidth(5, 90)   # 申请日期
-        self.patent_table_view.setColumnWidth(6, 90)   # 授权日期
-        self.patent_table_view.setColumnWidth(7, 150)  # 权利人
-        
         self.software_model = SoftwareTableModel()
-        self.software_table_view = QTableView()
-        self.software_table_view.setModel(self.software_model)
-        self.software_table_view.setSelectionBehavior(QTableView.SelectRows)
-        self.software_table_view.setSelectionMode(QTableView.ExtendedSelection)
-        self.software_table_view.setWordWrap(False)
-        self.software_table_view.setAlternatingRowColors(True)
-        header = self.software_table_view.horizontalHeader()
-        header.setVisible(True)
-        header.setFixedHeight(30)
-        vheader = self.software_table_view.verticalHeader()
-        vheader.setDefaultSectionSize(22)
-        vheader.setVisible(False)
-        self.software_table_view.setSortingEnabled(True)
-        self.software_table_view.sortByColumn(-1, Qt.AscendingOrder)
-        self.software_table_view.doubleClicked.connect(self._on_software_double_click)
-        self.software_table_view.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.software_table_view.customContextMenuRequested.connect(lambda pos: self._show_context_menu(pos, 'software'))
-        self.software_table_view.setColumnWidth(0, 68)
-        self.software_table_view.setColumnWidth(1, 250)
-        
+        self.tables = self.paper_table_view, self.patent_table_view, self.software_table_view = (
+            QTableView(), QTableView(), QTableView()
+        )
+        self.table_layouts = []
+        for tab, (table, model, kind, open_row) in enumerate(zip(
+                self.tables, (self.paper_model, self.patent_model, self.software_model),
+                ("paper", "patent", "software"),
+                (self._on_double_click, self._on_patent_double_click, self._on_software_double_click))):
+            table.setModel(model)
+            table.setSelectionBehavior(QTableView.SelectRows)
+            table.setSelectionMode(QTableView.ExtendedSelection)
+            table.setWordWrap(False)
+            table.setAlternatingRowColors(True)
+            table.horizontalHeader().setFixedHeight(30)
+            table.verticalHeader().setDefaultSectionSize(24)
+            table.verticalHeader().setVisible(False)
+            table.setSortingEnabled(True)
+            table.sortByColumn(-1, Qt.AscendingOrder)
+            table.doubleClicked.connect(open_row)
+            table.setContextMenuPolicy(Qt.CustomContextMenu)
+            table.customContextMenuRequested.connect(lambda pos, k=kind: self._show_context_menu(pos, k))
+            for col, width in enumerate(model.widths):
+                table.setColumnWidth(col, width)
+                if model.fields[col] in model.optional_fields:
+                    table.setColumnHidden(col, True)
+            self.table_layouts.append(TableLayout(table, tab))
+
         self.detail_panel = DetailPanel()
         self.detail_panel.set_database(self.db, self._get_abs_path)
         
@@ -452,7 +422,29 @@ class MainWindow(QMainWindow):
         self.stacked_detail.setAutoFillBackground(False)
         self.detail_scroll.setMinimumWidth(330)
         self.detail_scroll.setMinimumHeight(240)
-        splitter.addWidget(self.tab_widget)
+        left = QWidget()
+        listing = QVBoxLayout(left)
+        listing.setContentsMargins(0, 0, 0, 0)
+        listing.addWidget(self.tab_widget, 1)
+        actions = QHBoxLayout()
+        actions.setSpacing(5)
+        self.list_count = QLabel()
+        self.statusBar().addPermanentWidget(self.list_count)
+        self.btn_preview = QPushButton("预览")
+        self.btn_preview.setToolTip("按空格快速预览附件")
+        self.btn_preview.clicked.connect(self._preview)
+        self.btn_tags = QPushButton("批量标签")
+        self.btn_tags.clicked.connect(self._batch_tags)
+        self.btn_report = QPushButton("成果清单…")
+        self.btn_report.setToolTip("按年份和类别统计，导出 Excel")
+        self.btn_report.clicked.connect(self._report)
+        for button in (self.btn_preview, self.btn_tags, self.btn_move_up, self.btn_move_down, self.btn_report):
+            actions.addWidget(button)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.library_actions = QWidget()
+        self.library_actions.setLayout(actions)
+        listing.addWidget(self.library_actions)
+        splitter.addWidget(left)
         splitter.addWidget(self.detail_scroll)
         splitter.setCollapsible(1, False)
         splitter.setStretchFactor(0, 1)
@@ -484,7 +476,8 @@ class MainWindow(QMainWindow):
         refresh_db_action = QAction("刷新数据库", self)
         refresh_db_action.setShortcuts([QKeySequence("Ctrl+R"), QKeySequence("F5")]
                                        if IS_MACOS else [QKeySequence("F5")])
-        refresh_db_action.triggered.connect(self._refresh_database)
+        self.refresh_action = refresh_db_action
+        refresh_db_action.triggered.connect(self._refresh_current_page)
         file_menu.addAction(refresh_db_action)
         
         rebuild_db_action = QAction("重建数据库", self)
@@ -517,6 +510,10 @@ class MainWindow(QMainWindow):
         file_menu.addAction(delete_action)
         
         tools_menu = menubar.addMenu("工具")
+        self.preview_action = tools_menu.addAction("快速预览附件", self._preview)
+        self.tags_action = tools_menu.addAction("批量标签…", self._batch_tags)
+        self.tags_action.setShortcut(QKeySequence("Ctrl+Shift+T"))
+        tools_menu.addSeparator()
         self.smart_action = QAction("智能识别…", self)
         self.smart_action.triggered.connect(self._smart_review)
         tools_menu.addAction(self.smart_action)
@@ -584,6 +581,19 @@ class MainWindow(QMainWindow):
         proxy_action = QAction("代理设置...", self)
         proxy_action.triggered.connect(self._show_proxy_settings)
         settings_menu.addAction(proxy_action)
+
+        advanced = settings_menu.addMenu("高级功能")
+        self.favorite_actions = {}
+        prefs = read_preferences()
+        for number, (kind, label) in enumerate(FAVORITE_LABELS.items(), start=4):
+            action = advanced.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(prefs.get("show_" + kind) is True)
+            self.favorite_actions[kind] = action
+            action.triggered.connect(lambda enabled, key=kind: self._set_favorite_tab(key, enabled))
+            if action.isChecked():
+                self._set_favorite_tab(kind, True, persist=False)
+            QShortcut(QKeySequence(f"Ctrl+{number}"), self, lambda key=kind: self._focus_favorites(key))
         
         settings_menu.addSeparator()
         
@@ -594,6 +604,8 @@ class MainWindow(QMainWindow):
         
         file_menu.addSeparator()
         
+        report = file_menu.addAction("成果清单与年度汇总…", self._report)
+        report.setShortcut(QKeySequence("Ctrl+Shift+E"))
         export_bibtex = QAction("导出 BibTeX", self)
         export_bibtex.triggered.connect(lambda: self._export('bibtex'))
         file_menu.addAction(export_bibtex)
@@ -619,6 +631,8 @@ class MainWindow(QMainWindow):
         export_softwares_csv = QAction("导出软著 CSV", self)
         export_softwares_csv.triggered.connect(lambda: self._export('softwares_csv'))
         file_menu.addAction(export_softwares_csv)
+        self.record_actions = (delete_action, report, export_bibtex, export_ris, export_gbt, copy_gbt,
+                               export_patents_csv, export_softwares_csv, extract_action, format_action)
         
         file_menu.addSeparator()
         
@@ -643,10 +657,16 @@ class MainWindow(QMainWindow):
             ("F5", "刷新数据库"),
             ("Ctrl+F", "搜索框聚焦"),
             ("Ctrl+Shift+F", "全文搜索"),
+            ("Space", "快速预览附件，再按空格关闭"),
+            ("Ctrl+Shift+T", "批量标签"),
+            ("Ctrl+Shift+E", "成果清单与年度汇总"),
+            ("Ctrl+Shift+R", "清空本页所有筛选"),
+            ("Ctrl+I", "收起或显示详情"),
             ("Return", "打开 PDF 或证书（也可双击）"),
             ("Ctrl+E", "打开附件所在文件夹"),
             ("Delete", "在列表中删除选中项目"),
-            ("Ctrl+C", "在论文列表中复制引用"),
+            ("Ctrl+C", "按列表顺序复制选中项的引用"),
+            ("Ctrl+Shift+C", "按列表顺序复制选中项名称"),
             ("Esc", "清空搜索框"),
             ("Ctrl+S", "保存当前详情"),
             (_move_key("Up"), "上移选中项"),
@@ -658,6 +678,11 @@ class MainWindow(QMainWindow):
                               ("Ctrl+Backspace", "在列表中删除选中项目")])
         lines = [f"{_key_text(key)}    {desc}" for key, desc in shortcuts]
         lines.append(" / ".join(_key_text(f"Ctrl+{i}") for i in (1, 2, 3)) + "    切换论文、专利、软著")
+        if self._favorite_pages:
+            for i, key in enumerate(FAVORITE_LABELS, 4):
+                if key in self._favorite_pages:
+                    lines.append(f"{_key_text(f'Ctrl+{i}')}    {FAVORITE_LABELS[key]}")
+            lines.append(f"常用页    {_key_text('Ctrl+C')} 复制路径，{_key_text('Ctrl+E')} 定位，F2 编辑")
         QMessageBox.information(self, "快捷键", "\n".join(lines))
 
     def _connect_signals(self):
@@ -665,11 +690,15 @@ class MainWindow(QMainWindow):
         self.search_edit.textChanged.connect(self._on_filter_changed)
         self.tag_filter.currentIndexChanged.connect(self._on_filter_changed)
         self.year_filter.currentIndexChanged.connect(self._on_filter_changed)
+        self.state_filter.currentIndexChanged.connect(self._on_filter_changed)
+        QShortcut(QKeySequence("Ctrl+Shift+R"), self, self._reset_filters)
+        QShortcut(QKeySequence("Ctrl+I"), self, self._toggle_detail)
         self.detail_panel.data_changed.connect(lambda p: self.refresh_table())
         self.detail_panel.manage_files.connect(self._manage_paper_files)
         self.patent_detail_panel.data_changed.connect(lambda p: self.refresh_patents())
         self.software_detail_panel.data_changed.connect(lambda p: self.refresh_softwares())
         for tab, table in enumerate((self.paper_table_view, self.patent_table_view, self.software_table_view)):
+            table.selectionModel().selectionChanged.connect(self._selection_status)
             table.selectionModel().currentChanged.connect(
                 lambda index, previous, page=tab: self._on_current_changed(page, index)
             )
@@ -685,6 +714,9 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+2"), self, lambda: self.tab_widget.setCurrentIndex(1))
         QShortcut(QKeySequence("Ctrl+3"), self, lambda: self.tab_widget.setCurrentIndex(2))
         table_keys = [
+            ("Space", self._preview),
+            ("Ctrl+C", self._copy_selected_citation),
+            ("Ctrl+Shift+C", self._copy_titles),
             ("Return", self._open_selected_file),
             ("Enter", self._open_selected_file),
             ("Delete", self._delete_selected_items),
@@ -699,60 +731,82 @@ class MainWindow(QMainWindow):
             for key, handler in table_keys:
                 shortcut = QShortcut(QKeySequence(key), table, handler)
                 shortcut.setContext(Qt.WidgetShortcut)
-        copy_citation = QShortcut(QKeySequence("Ctrl+C"), self.paper_table_view, self._copy_selected_citation)
-        copy_citation.setContext(Qt.WidgetShortcut)
         QShortcut(QKeySequence("Ctrl+S"), self, self._save_current_detail)
         QShortcut(QKeySequence("Escape"), self, self._clear_search)
     
-    def dragEnterEvent(self, event):
-        """拖拽进入事件"""
-        if event.mimeData().hasUrls():
-            # 检查是否有PDF文件
-            for url in event.mimeData().urls():
-                if url.toLocalFile().lower().endswith('.pdf'):
-                    event.acceptProposedAction()
-                    return
+    def _favorites(self):
+        page = self.tab_widget.currentWidget()
+        return page if isinstance(page, FavoritesPage) else None
+
+    def _set_favorite_tab(self, kind, enabled, *, persist=True):
+        action = self.favorite_actions[kind]
+        if persist and not _save_preferences(self, {"show_" + kind: enabled}):
+            action.setChecked(not enabled)
+            return
+        if enabled:
+            if kind not in self._favorite_pages:
+                page = FavoritesPage(kind, self.tab_widget)
+                self._favorite_pages[kind] = page
+                index = 3 if kind == "folders" else self.tab_widget.count()
+                self.tab_widget.insertTab(index, page, FAVORITE_LABELS[kind])
+            if persist:
+                self._focus_favorites(kind)
+        elif kind in self._favorite_pages:
+            page = self._favorite_pages.pop(kind)
+            self.tab_widget.removeTab(self.tab_widget.indexOf(page))
+            page.deleteLater()
+
+    def _focus_favorites(self, kind):
+        page = self._favorite_pages.get(kind)
+        if page is not None:
+            self.tab_widget.setCurrentWidget(page)
+            (page.table if page.rows else page.add_button).setFocus()
+
+    def _accept_drop(self, event):
+        # Finder 可能建议移动原件。所有页签仅接受本机路径，明确要求源端保留原件。
+        if event.possibleActions() & Qt.CopyAction:
+            paths = local_paths(event.mimeData())
+            if not self._favorites():
+                paths = [p for p in paths if p.lower().endswith(".pdf")]
+            if paths:
+                event.setDropAction(Qt.CopyAction)
+                event.accept()
+                return paths
         event.ignore()
-    
+        return []
+
+    def dragEnterEvent(self, event):
+        self._accept_drop(event)
+
     def dragMoveEvent(self, event):
-        """拖拽移动事件"""
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-    
+        self._accept_drop(event)
+
     def dropEvent(self, event):
-        """拖拽放下事件"""
-        if not self.db or not self.root_dir:
+        paths = self._accept_drop(event)
+        if not paths:
+            return
+        page = self._favorites()
+        if page:
+            page.add_paths(paths)
+        elif not self.db or not self.root_dir:
+            event.ignore()
             QMessageBox.warning(self, "警告", "请先打开或创建数据库")
-            event.ignore()
-            return
-        
-        pdf_files = []
-        for url in event.mimeData().urls():
-            file_path = url.toLocalFile()
-            if file_path.lower().endswith('.pdf'):
-                pdf_files.append(file_path)
-        
-        if not pdf_files:
-            event.ignore()
-            return
-        
-        event.acceptProposedAction()
-        
-        # 处理拖入的PDF文件
-        self._process_dropped_files(pdf_files)
-    
+        else:
+            self._process_dropped_files(paths)
+
     def _process_dropped_files(self, pdf_files):
         """扫描和拖入走同一后台任务，固定拖入时所在的分类。"""
         self._scan_directory(self.root_dir, dropped=list(pdf_files), tab=self.tab_widget.currentIndex())
 
     def _focus_search(self):
-        self.search_edit.setFocus()
-        self.search_edit.selectAll()
+        page = self._favorites()
+        search = page.search if page else self.search_edit
+        search.setFocus()
+        search.selectAll()
     
     def _clear_search(self):
-        self.search_edit.clear()
+        page = self._favorites()
+        (page.search if page else self.search_edit).clear()
     
     def _save_current_detail(self):
         """Ctrl+S: 保存当前详情面板的修改"""
@@ -825,20 +879,18 @@ class MainWindow(QMainWindow):
         self._open_selected_file(folder=True)
 
     def _copy_selected_citation(self):
-        """Ctrl+C: 复制选中项的引用"""
-        current_tab = self.tab_widget.currentIndex()
-        if current_tab == 0:
-            indexes = self.paper_table_view.selectionModel().selectedRows()
-            if indexes:
-                row = indexes[0].row()
-                data = self.paper_model._data[row]
-                from core.export import format_gbt7714
-                citation = format_gbt7714(data)
-                QApplication.clipboard().setText(citation)
-                self.statusBar().showMessage("已复制引用到剪贴板")
-    
+        tab = self.tab_widget.currentIndex()
+        if self.tables[tab].selectionModel().hasSelection():
+            self._export("gbt_copy")
+
+    def _copy_titles(self):
+        tab = self.tab_widget.currentIndex()
+        view = self.tables[tab]
+        self._context_copy_title(view, view.model(), ("paper", "patent", "software")[tab])
+
     def _update_scan_button_state(self):
         self.btn_scan.setEnabled(self.db is not None and self.scan_thread is None)
+        self.btn_scan.setVisible(self.scan_thread is None)
         self.btn_stop_scan.setVisible(self.scan_thread is not None)
         self.btn_stop_scan.setEnabled(self.scan_thread is not None)
         self.btn_scan.setToolTip("扫描文件夹，跳过已导入的文件" if self.db else "请先打开或创建数据库")
@@ -866,6 +918,8 @@ class MainWindow(QMainWindow):
         if self._library_busy() or (self.isVisible() and not self._confirm_discard()):
             event.ignore()
             return
+        for layout in self.table_layouts:
+            layout.flush()
         super().closeEvent(event)
 
     @Slot()
@@ -879,16 +933,24 @@ class MainWindow(QMainWindow):
         self._refresh_list(2)
 
     def _on_tab_changed(self, index):
+        library = index in range(3)
+        self.refresh_action.setText("刷新数据库" if library else "刷新常用项")
+        for widget in (self.library_toolbar, self.library_actions, self.list_count):
+            widget.setVisible(library)
+        self.detail_scroll.setVisible(library and not self._details_collapsed)
+        for action in self.record_actions:
+            action.setEnabled(library)
+        if not library:
+            for action in (self.smart_action, self.preview_action, self.tags_action):
+                action.setEnabled(False)
+            if self.scan_thread is None:
+                self.statusBar().clearMessage()
+            return
         self.stacked_detail.setCurrentIndex(index)
         self.detail_scroll.verticalScrollBar().setValue(0)
         placeholders = ["搜索论文、DOI、引用键或文件名…", "搜索专利、发明人或专利号…", "搜索软著、权利人或登记号…"]
         self.search_edit.setPlaceholderText(placeholders[index])
-        # 切换类别时清空旧条件，仅查询一次新列表。
-        with QSignalBlocker(self.search_edit), QSignalBlocker(self.tag_filter), QSignalBlocker(self.year_filter):
-            self.search_edit.clear()
-            self.tag_filter.setCurrentIndex(0)
-            self.year_filter.setCurrentIndex(0)
-        self._refresh_list(index)
+        self._refresh_list(index, restore_filters=True)
 
     def _editor(self, tab):
         panel = self.stacked_detail.widget(tab)
@@ -959,66 +1021,93 @@ class MainWindow(QMainWindow):
     def _on_software_double_click(self, index):
         self._open_attachment(self.software_model.get_software_at(index.row()))
 
-    @staticmethod
-    def _set_filter_options(combo, default, options):
-        """保留有效选项，失效时先恢复默认值再筛选数据。"""
-        selected = combo.currentText()
-        with QSignalBlocker(combo):
-            combo.clear()
-            combo.addItem(default)
-            combo.addItems(options)
-            combo.setCurrentIndex(max(0, combo.findText(selected)))
+    def _set_filters(self, values, *, reload_options=False):
+        text, tag, year, state = values
+        source = self._list_filter
+        with QSignalBlocker(self.search_edit):
+            self.search_edit.setText(text)
+        for combo, value, default in ((self.tag_filter, tag, "全部标签"),
+                                      (self.year_filter, year, "全部年份"),
+                                      (self.state_filter, state, "全部状态")):
+            with QSignalBlocker(combo):
+                if reload_options:
+                    combo.clear()
+                    combo.addItem(default)
+                    if combo is self.tag_filter:
+                        combo.addItems(sorted(source.tags))
+                    elif combo is self.year_filter:
+                        combo.addItems(sorted(set(source.years) - {None}, reverse=True))
+                    else:
+                        combo.addItems(statuses(source.tab))
+                combo.setCurrentIndex(max(0, combo.findText(value)) if value else 0)
+
+    def _filter_values(self):
+        return (self.search_edit.text(), *(box.currentText() if box.currentIndex() > 0 else None
+                                         for box in (self.tag_filter, self.year_filter, self.state_filter)))
+
+    def _reset_filters(self):
+        page = self._favorites()
+        if page:
+            page.reset()
+            return
+        self._set_filters(EMPTY_FILTER)
+        self._on_filter_changed()
 
     @Slot()
     def _on_filter_changed(self):
         self._refresh_list(self.tab_widget.currentIndex(), update_options=False)
 
-    def _refresh_list(self, tab, *, update_options=True):
-        """完整刷新后缓存当前页，连续输入和切换条件直接筛选相同的数据。"""
-        if not self.db:
+    def _refresh_list(self, tab, *, update_options=True, restore_filters=False):
+        """每类独立记住搜索状态。筛选时只读当前页缓存，不重查整库。"""
+        if not self.db or tab not in range(3):
             return
-        model = (self.paper_model, self.patent_model, self.software_model)[tab]
+        table = self.tables[tab]
         if tab != self.tab_widget.currentIndex():
-            # 扫描、切库和统计会刷新后台页，但不可替换前台页的筛选条件。
             getter = (self.db.get_all_papers, self.db.get_all_patents, self.db.get_all_softwares)[tab]
-            model.update_data(getter())
+            update_table(table, getter(), keep_selection=True)
             return
-
-        reload_rows = update_options or self._list_filter is None or not self._list_filter.is_current(self.db, tab)
+        reload_rows = update_options or not self._list_filter or not self._list_filter.is_current(self.db, tab)
         if reload_rows:
             self._list_filter = ListFilter(self.db, tab)
-            self._set_filter_options(self.tag_filter, "全部标签", sorted(self._list_filter.tags))
-            years = sorted(set(self._list_filter.years) - {None}, reverse=True)
-            self._set_filter_options(self.year_filter, "全部年份", years)
-        filters = (
-            self.search_edit.text(),
-            self.tag_filter.currentText() if self.tag_filter.currentIndex() > 0 else None,
-            self.year_filter.currentText() if self.year_filter.currentIndex() > 0 else None,
-        )
-        items = self._list_filter.matching(*filters)
+            table.model().tag_names = self._list_filter.tag_names
+            values = self._filters.get(tab, EMPTY_FILTER) if restore_filters else self._filter_values()
+            self._set_filters(values, reload_options=True)
+        filters = self._filter_values()
+        items = matching(self._list_filter, filters)
         panel, current, load = self._editor(tab)
         if current:
             visible = next((row for row in items if row["id"] == current["id"]), None)
-            if not visible and panel._form() != panel._baseline:
-                # 搜索框每个字符都会触发筛选，不能静默清空尚未保存的表单。
-                # 改标签或重命名后，旧条件也可能已经无法匹配，必要时解除筛选。
-                filters = self._applied_filter if not reload_rows else ("", None, None)
-                text, tag, year = filters
-                with QSignalBlocker(self.search_edit), QSignalBlocker(self.tag_filter), QSignalBlocker(self.year_filter):
-                    self.search_edit.setText(text)
-                    for combo, value in ((self.tag_filter, tag), (self.year_filter, year)):
-                        combo.setCurrentIndex(max(0, combo.findText(value)) if value else 0)
+            edited = panel._form() != panel._baseline
+            has_ocr = bool(panel.ocr_result.toPlainText().strip())
+            # 自动识别的原文不阻塞主动筛选。刷新列表时仍保留原文，手动粘贴的草稿也不丢。
+            if not visible and (edited or (has_ocr and (reload_rows or panel.ocr_result.document().isModified()))):
+                filters = self._filters.get(tab, EMPTY_FILTER) if not reload_rows else EMPTY_FILTER
+                self._set_filters(filters)
                 if not reload_rows:
-                    self.statusBar().showMessage(f"筛选将隐藏正在编辑的记录，请先按 {_key_text('Ctrl+S')} 保存或撤销修改")
+                    message = (f"筛选将隐藏正在编辑的记录，请先按 {_key_text('Ctrl+S')} 保存或撤销修改"
+                               if edited else "筛选将隐藏手动编辑的 OCR 文本，请先复制或应用内容，再清空文本框。")
+                    self.statusBar().showMessage(message)
                     return
                 items = self._list_filter.items
                 visible = next((row for row in items if row["id"] == current["id"]), None)
             if not visible:
                 load(None)
-            elif tab == 0 and reload_rows:
-                panel.sync_attachment(visible)
-        self._applied_filter = filters
-        model.update_data(items)
+            elif reload_rows:
+                # 只同步真正变化的字段。刷新、批量标签或调整顺序时保留未应用的 OCR 文字。
+                if not (edited or has_ocr) and any(
+                        current.get(k) != visible.get(k) for k in panel._baseline if k != "tags"):
+                    load(visible)
+                elif tab == 0:
+                    panel.sync_attachment(visible)
+                names = self._list_filter.tag_names.get(current["id"], [])
+                if panel.tag_edit.text() == panel._baseline["tags"] and sorted(panel._tags) != names:
+                    panel._tags = list(names)
+                    panel.tag_edit.setText("; ".join(names))
+                    panel._baseline["tags"] = panel.tag_edit.text()
+        self._filters[tab] = filters
+        self.btn_reset.setEnabled(any(filters))
+        self.tag_filter.setToolTip(self.tag_filter.currentText())
+        update_table(table, items, keep_selection=True)
         self.btn_smart.setVisible(tab != 2)
         self.smart_action.setEnabled(tab != 2)
         if tab != 2:
@@ -1028,7 +1117,8 @@ class MainWindow(QMainWindow):
             self.btn_smart.setToolTip("核对作者、题名、年份或期刊存在疑点的论文"
                                       if tab == 0 else "批量补齐证书中可核实的发明人和专利号")
         unit = ("篇", "项", "个")[tab]
-        self.statusBar().showMessage(f"筛选结果: {len(items)} / {len(self._list_filter.items)} {unit}")
+        self._selection_status()
+        self.statusBar().showMessage(f"筛选结果: {len(items)} / {len(self._list_filter.items)} {unit}", 4000)
 
     @Slot()
     def _start_scan(self):
@@ -1037,6 +1127,13 @@ class MainWindow(QMainWindow):
         directory = QFileDialog.getExistingDirectory(self, "选择包含 PDF 的文件夹", self.root_dir)
         if directory:
             self._scan_directory(directory)
+
+    def _refresh_current_page(self):
+        page = self._favorites()
+        if page:
+            page.reload()
+        else:
+            self._refresh_database()
 
     def _refresh_database(self):
         if self.db and self.root_dir:
@@ -1166,11 +1263,14 @@ class MainWindow(QMainWindow):
         if current and panel._form() != panel._baseline:
             self.statusBar().showMessage("请先保存或撤销当前修改，再打开详情。")
             return
+        self._filters.pop(tab, None)
         if self.tab_widget.currentIndex() == tab:
             self._on_tab_changed(tab)
         else:
             self.tab_widget.setCurrentIndex(tab)
-        table = (self.paper_table_view, self.patent_table_view)[tab]
+        if self.detail_scroll.isHidden():
+            self._toggle_detail()
+        table = self.tables[tab]
         for i, row in enumerate(table.model()._data):
             if row["id"] == item.record["id"]:
                 table.selectRow(i)
@@ -1343,6 +1443,11 @@ class MainWindow(QMainWindow):
                 self._refresh_list(tab)
 
     def _reload_library(self):
+        self._filters.clear()
+        for table in self.tables:
+            table.selectionModel().clear()
+            table.model().tag_names = {}
+        self._set_filters(EMPTY_FILTER)
         self._import_pending.clear()
         self._update_import_review()
         # 两个库中可能存在相同 ID，必须同时清空详情和批量编辑对象。
@@ -1429,6 +1534,8 @@ class MainWindow(QMainWindow):
         from ui.delete_dialog import confirm_delete
 
         tab = self.tab_widget.currentIndex()
+        if tab not in range(3):
+            return
         table, view = (
             ("papers", self.paper_table_view),
             ("patents", self.patent_table_view),
@@ -1445,131 +1552,107 @@ class MainWindow(QMainWindow):
             self._refresh_list(tab)
             self.statusBar().showMessage(message)
 
-    def _export(self, mode):
-        current_tab = self.tab_widget.currentIndex()
-        required_tab = {'bibtex': 0, 'ris': 0, 'patents_csv': 1, 'softwares_csv': 2}.get(mode)
-        if required_tab is not None and current_tab != required_tab:
-            name = self.tab_widget.tabText(required_tab)
-            QMessageBox.information(self, "提示", f"请切换到“{name}”标签页后导出")
+    @Slot()
+    def _selection_status(self):
+        tab = self.tab_widget.currentIndex()
+        if tab not in range(3):
             return
-        
-        if current_tab == 0:
-            selected = self.paper_table_view.selectionModel().selectedRows()
-            if selected:
-                rows = [idx.row() for idx in selected]
-                papers = self.paper_model.get_selected_papers(rows)
-            else:
-                papers = self.paper_model._data
-            
-            if mode in ['bibtex', 'gbt', 'gbt_copy', 'ris'] and not papers:
-                QMessageBox.information(self, "提示", "没有可导出的论文")
+        table = self.tables[tab]
+        n = len(table.selectionModel().selectedRows())
+        count = table.model().rowCount()
+        text = f"已选 {n} / {count} 项" if n else f"共 {count} 项"
+        self.list_count.setText(text)
+        self.list_count.setToolTip(text)
+        for widget in (self.btn_preview, self.btn_tags, self.preview_action, self.tags_action):
+            widget.setEnabled(n > 0)
+
+    def _toggle_detail(self):
+        if self._favorites():
+            return
+        visible = self.detail_scroll.isHidden()
+        self._details_collapsed = not visible
+        self.detail_scroll.setVisible(visible)
+        self.btn_details.setText("收起详情" if visible else "显示详情")
+
+    @Slot()
+    def _preview(self, *, row=None):
+        from ui.quick_preview import QuickPreviewDialog
+        tab = self.tab_widget.currentIndex()
+        if tab not in range(3):
+            return
+        table = self.tables[tab]
+        if row is None:
+            rows = table.selectionModel().selectedRows()
+            if not rows:
+                self.statusBar().showMessage("请先选择一条记录")
                 return
-            
-            if mode == 'bibtex':
-                from core.bibtex import export_bibtex
-                content = export_bibtex(papers)
-                path, _ = QFileDialog.getSaveFileName(self, "保存 BibTeX", "references.bib", "BibTeX Files (*.bib)")
-                if path:
-                    with open(path, 'w', encoding='utf-8') as f:
-                        f.write(content)
-                    QMessageBox.information(self, "完成", "BibTeX 已导出")
-            
-            elif mode == 'ris':
-                from core.export import export_ris
-                content = export_ris(papers)
-                path, _ = QFileDialog.getSaveFileName(self, "保存 RIS", "references.ris", "RIS Files (*.ris)")
-                if path:
-                    with open(path, 'w', encoding='utf-8') as f:
-                        f.write(content)
-                    QMessageBox.information(self, "完成", "RIS 已导出")
-            
-            elif mode == 'gbt':
-                from core.bibtex import export_gbt7714
-                content = export_gbt7714(papers)
-                path, _ = QFileDialog.getSaveFileName(self, "保存 GB/T 7714", "references.txt", "Text Files (*.txt)")
-                if path:
-                    with open(path, 'w', encoding='utf-8') as f:
-                        f.write(content)
-                    QMessageBox.information(self, "完成", "GB/T 7714 已导出")
-            
-            elif mode == 'gbt_copy':
-                from core.bibtex import export_gbt7714
-                content = export_gbt7714(papers)
-                QApplication.clipboard().setText(content)
-                self.statusBar().showMessage("已复制到剪贴板")
-        
-        elif current_tab == 1:
-            selected = self.patent_table_view.selectionModel().selectedRows()
-            if selected:
-                rows = [idx.row() for idx in selected]
-                patents = self.patent_model.get_selected_patents(rows)
-            else:
-                patents = self.patent_model._data
-            
-            if not patents:
-                QMessageBox.information(self, "提示", "没有可导出的专利")
-                return
-            
-            if mode == 'gbt':
-                from core.export import export_patents_gbt7714
-                content = export_patents_gbt7714(patents)
-                path, _ = QFileDialog.getSaveFileName(self, "保存 GB/T 7714", "references.txt", "Text Files (*.txt)")
-                if path:
-                    with open(path, 'w', encoding='utf-8') as f:
-                        f.write(content)
-                    QMessageBox.information(self, "完成", "GB/T 7714 已导出")
-            
-            elif mode == 'gbt_copy':
-                from core.export import export_patents_gbt7714
-                content = export_patents_gbt7714(patents)
-                QApplication.clipboard().setText(content)
-                self.statusBar().showMessage("已复制到剪贴板")
-            
-            elif mode == 'patents_csv':
-                from core.export import export_patents_csv
-                content = export_patents_csv(patents)
-                path, _ = QFileDialog.getSaveFileName(self, "保存专利CSV", "patents.csv", "CSV Files (*.csv)")
-                if path:
-                    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
-                        f.write(content)
-                    QMessageBox.information(self, "完成", "专利 CSV 已导出")
-        
-        else:
-            selected = self.software_table_view.selectionModel().selectedRows()
-            if selected:
-                rows = [idx.row() for idx in selected]
-                softwares = self.software_model.get_selected_softwares(rows)
-            else:
-                softwares = self.software_model._data
-            
-            if not softwares:
-                QMessageBox.information(self, "提示", "没有可导出的软著")
-                return
-            
-            if mode == 'gbt':
-                from core.export import export_softwares_gbt7714
-                content = export_softwares_gbt7714(softwares)
-                path, _ = QFileDialog.getSaveFileName(self, "保存 GB/T 7714", "references.txt", "Text Files (*.txt)")
-                if path:
-                    with open(path, 'w', encoding='utf-8') as f:
-                        f.write(content)
-                    QMessageBox.information(self, "完成", "GB/T 7714 已导出")
-            
-            elif mode == 'gbt_copy':
-                from core.export import export_softwares_gbt7714
-                content = export_softwares_gbt7714(softwares)
-                QApplication.clipboard().setText(content)
-                self.statusBar().showMessage("已复制到剪贴板")
-            
-            elif mode == 'softwares_csv':
-                from core.export import export_softwares_csv
-                content = export_softwares_csv(softwares)
-                path, _ = QFileDialog.getSaveFileName(self, "保存软著CSV", "softwares.csv", "CSV Files (*.csv)")
-                if path:
-                    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
-                        f.write(content)
-                    QMessageBox.information(self, "完成", "软著 CSV 已导出")
-    
+            current = table.currentIndex().row()
+            row = current if any(i.row() == current for i in rows) else rows[0].row()
+        records = table.model()._data
+        if 0 <= row < len(records):
+            dialog = QuickPreviewDialog(self, self.db, tab, records, row)
+            try:
+                dialog.exec()
+            finally:
+                dialog.deleteLater()
+
+    @Slot()
+    def _batch_tags(self):
+        from ui.batch_tags import BatchTagsDialog
+        if self._favorites() or self._library_busy():
+            return
+        tab = self.tab_widget.currentIndex()
+        records = selected_rows(self.tables[tab])
+        if not records:
+            return
+        panel, current, _ = self._editor(tab)
+        if (current and panel._form() != panel._baseline
+                and any(r["id"] == current["id"] for r in records)):
+            self.statusBar().showMessage("当前记录有草稿，请先保存或撤销修改。")
+            return
+        dialog = BatchTagsDialog(self, self.db, tab, records)
+        try:
+            dialog.exec()
+            if dialog.changed_ids:
+                self._refresh_list(tab)
+                backup = f"  ·  备份 {dialog.backup.name}" if dialog.backup else ""
+                self.statusBar().showMessage(f"已更新 {len(dialog.changed_ids)} 项标签" + backup)
+        finally:
+            dialog.deleteLater()
+
+    @Slot()
+    def _report(self):
+        from ui.achievement_report import AchievementReport
+        if self._favorites() or self._library_busy():
+            return
+        tab = self.tab_widget.currentIndex()
+        table = self.tables[tab]
+        if not self._list_filter.is_current(self.db, tab):
+            self._refresh_list(tab)
+            self.statusBar().showMessage("列表已变化，请核对导出范围后重试。")
+            return
+        dirty = any(row and panel._form() != panel._baseline
+                    for panel, row, _ in (self._editor(i) for i in range(3)))
+        try:
+            dialog = AchievementReport(self, self.db, tab, table.model()._data, selected_rows(table), dirty)
+        except (KeyError, OSError, sqlite3.Error, ValueError):
+            QMessageBox.warning(self, "无法生成清单", "文献库已变化或暂时无法读取，请刷新列表后重试。")
+            return
+        try:
+            dialog.exec()
+            if dialog.output:
+                self.statusBar().showMessage(f"已导出 {dialog.total} 项成果到 {dialog.output}")
+        finally:
+            dialog.deleteLater()
+
+    def _export(self, mode):
+        from ui.reference_export import export_references
+        tab = self.tab_widget.currentIndex()
+        if tab not in range(3):
+            return
+        table = self.tables[tab]
+        export_references(self, mode, tab, selected_rows(table) or table.model()._data)
+
     def _show_add_paper_dialog(self):
         """显示添加论文对话框"""
         if self._scan_in_progress():
@@ -1634,96 +1717,63 @@ class MainWindow(QMainWindow):
         if not index.isValid():
             return
         
-        menu = QMenu(self)
-        
         record = model._data[index.row()]
-        open_action = QAction("打开文件", menu)
-        open_action.triggered.connect(lambda: self._open_attachment(record))
-        menu.addAction(open_action)
-        
-        open_folder_action = QAction("打开所在文件夹", menu)
-        open_folder_action.triggered.connect(lambda: self._open_attachment(record, folder=True))
-        menu.addAction(open_folder_action)
-        
+        if not table_view.selectionModel().isRowSelected(index.row()):
+            table_view.selectRow(index.row())
+            current = self._editor(self.tab_widget.currentIndex())[1]
+            if current and current["id"] != record["id"]:
+                return  # 用户保留了另一条记录的草稿
+        menu = QMenu(self)
+        menu.addAction("打开文件", lambda: self._open_attachment(record))
+        menu.addAction("打开所在文件夹", lambda: self._open_attachment(record, folder=True))
+        menu.addAction("快速预览", lambda: self._preview(row=index.row()))
+        if self._favorite_pages and record.get("file_path"):
+            path = self._get_abs_path(record["file_path"])
+            if path:
+                for kind, destination in (("files", path), ("folders", os.path.dirname(path))):
+                    page = self._favorite_pages.get(kind)
+                    if page:
+                        menu.addAction("加入" + FAVORITE_LABELS[kind],
+                                       lambda checked=False, p=page, value=destination: self._pin_path(p, value))
         menu.addSeparator()
-        
-        copy_title_action = QAction("复制标题", self)
-        copy_title_action.triggered.connect(lambda: self._context_copy_title(table_view, model, item_type))
-        menu.addAction(copy_title_action)
-        
-        if item_type == 'paper':
-            copy_cite_action = QAction("复制引用 (GB/T 7714)", self)
-            copy_cite_action.triggered.connect(lambda: self._context_copy_citation(table_view, model))
-            menu.addAction(copy_cite_action)
-            
+        menu.addAction("复制标题", self._copy_titles)
+        menu.addAction("复制引用 (GB/T 7714)", self._copy_selected_citation)
+        menu.addAction("批量标签…", self._batch_tags)
+        menu.addAction("成果清单…", self._report)
+        if item_type == "paper":
             menu.addSeparator()
-            
-            files = menu.addAction("管理 PDF 附件…")
-            files.triggered.connect(lambda: self._manage_paper_files(record["id"]))
-            add_pdf = menu.addAction("添加 PDF 附件…")
-            add_pdf.triggered.connect(lambda: self._context_bind_pdf(table_view, model, paper=record))
-            
-            # 重命名PDF文件
-            rename_pdf_action = QAction("重命名当前 PDF…", menu)
-            rename_pdf_action.triggered.connect(lambda: self._context_rename_pdf(table_view, model, paper=record))
-            menu.addAction(rename_pdf_action)
-            
-            menu.addSeparator()
-            
-            tags_menu = menu.addMenu("标签")
-            
-            add_tag_action = QAction("添加标签...", self)
-            add_tag_action.triggered.connect(lambda: self._context_add_tag(table_view, model))
-            tags_menu.addAction(add_tag_action)
-            
-            manage_tags_action = QAction("管理标签...", self)
-            manage_tags_action.triggered.connect(lambda: self._context_manage_tags(table_view, model))
-            tags_menu.addAction(manage_tags_action)
-            
-            tags_menu.addSeparator()
-            
-            all_tags = self.db.get_all_tags()
-            if all_tags:
-                for tag in all_tags[:10]:
-                    tag_action = QAction(f"  {tag['name']}", self)
-                    tag_action.triggered.connect(lambda checked, t=tag: self._context_quick_add_tag(table_view, model, t['id']))
-                    tags_menu.addAction(tag_action)
-        
+            menu.addAction("管理 PDF 附件…", lambda: self._manage_paper_files(record["id"]))
+            menu.addAction("添加 PDF 附件…", lambda: self._context_bind_pdf(table_view, model, paper=record))
+            menu.addAction("重命名当前 PDF…", lambda: self._context_rename_pdf(table_view, model, paper=record))
+            tags = menu.addMenu("快速添加标签")
+            tags.addAction("新标签…", lambda: self._context_add_tag(table_view, model))
+            for tag in self.db.get_all_tags()[:10]:
+                action = tags.addAction(tag["name"].replace("&", "&&"))
+                action.triggered.connect(lambda checked, t=tag: self._context_add_tag(table_view, model, t))
         menu.addSeparator()
-        
-        delete_action = QAction("删除", self)
-        delete_action.triggered.connect(self._delete_selected_items)
-        menu.addAction(delete_action)
-        
-        menu.exec(table_view.viewport().mapToGlobal(pos))
-    
+        menu.addAction("删除", self._delete_selected_items)
+        # 右键菜单运行在嵌套事件循环中。数据重置后不沿用旧行号。
+        model.modelAboutToBeReset.connect(menu.close)
+        try:
+            menu.exec(table_view.viewport().mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
+
+    def _pin_path(self, page, path):
+        self.tab_widget.setCurrentWidget(page)
+        page.reset()
+        page.add_paths([path])
+
     def _context_copy_title(self, table_view, model, item_type):
-        """右键菜单：复制标题"""
-        indexes = table_view.selectionModel().selectedRows()
-        if not indexes:
-            return
-        row = indexes[0].row()
-        data = model._data[row]
-        
-        title = data.get('title')
-        if item_type == 'software':
-            title = data.get('software_name') or title
-        
-        if title:
-            QApplication.clipboard().setText(title)
-    
+        titles = [(r.get("software_name") if item_type == "software" else None) or r.get("title")
+                  for r in selected_rows(table_view)]
+        if titles:
+            QApplication.clipboard().setText("\n".join(t or "" for t in titles))
+            self.statusBar().showMessage(f"已复制 {len(titles)} 项名称")
+
     def _context_copy_citation(self, table_view, model):
-        """右键菜单：复制GB/T 7714引用"""
-        indexes = table_view.selectionModel().selectedRows()
-        if not indexes:
-            return
-        row = indexes[0].row()
-        data = model._data[row]
-        
-        from core.export import format_gbt7714
-        citation = format_gbt7714(data)
-        QApplication.clipboard().setText(citation)
-    
+        self._copy_selected_citation()
+
     @Slot(object)
     def _manage_paper_files(self, paper_id):
         if not self.db or self._library_busy():
@@ -1845,46 +1895,37 @@ class MainWindow(QMainWindow):
         self.refresh_table()
         self.detail_panel.refresh_tags()
 
-    def _context_add_tag(self, table_view, model):
-        """右键菜单：添加标签"""
-        indexes = table_view.selectionModel().selectedRows()
-        if not indexes:
+    def _context_add_tag(self, table_view, model, tag=None):
+        from db.batch_tags import apply_tags, prepare_tags
+        records = selected_rows(table_view)
+        if not records or self._library_busy():
             return
-        
-        tag_name, ok = QInputDialog.getText(self, "添加标签", "输入标签名称:")
-        if ok and tag_name.strip():
-            tag_id = self.db.get_or_create_tag(tag_name.strip())
-            for idx in indexes:
-                row = idx.row()
-                paper_id = model._data[row].get('id')
-                if paper_id:
-                    self.db.add_tag_to_paper(paper_id, tag_id)
-            self._refresh_paper_tags()
-            self.statusBar().showMessage(f"已添加标签: {tag_name}")
-    
-    def _context_manage_tags(self, table_view, model):
-        """右键菜单：管理标签"""
-        indexes = table_view.selectionModel().selectedRows()
-        if not indexes:
+        panel = self.detail_panel
+        if (panel.current_paper and panel.tag_edit.text() != panel._baseline["tags"]
+                and any(r["id"] == panel.current_paper["id"] for r in records)):
+            self.statusBar().showMessage("标签有未保存的修改，请先保存或撤销。")
             return
-        row = indexes[0].row()
-        paper_id = model._data[row].get('id')
-        if paper_id:
-            dialog = TagManagerDialog(self.db, paper_id, self)
-            dialog.exec()
-            self._refresh_paper_tags()
-    
-    def _context_quick_add_tag(self, table_view, model, tag_id):
-        """右键菜单：快速添加标签"""
-        indexes = table_view.selectionModel().selectedRows()
-        for idx in indexes:
-            row = idx.row()
-            paper_id = model._data[row].get('id')
-            if paper_id:
-                self.db.add_tag_to_paper(paper_id, tag_id)
+        try:
+            selection = prepare_tags(self.db, 0, records)
+            if tag is None:
+                name, ok = QInputDialog.getText(self, "添加标签", "输入标签名称")
+                if not ok or not name.strip():
+                    return
+                name = name.strip()
+            else:
+                name = tag["name"]
+                if selection.tags.get(name) != tag["id"]:
+                    raise ValueError("标签已变化，请重新选择。")
+            if {r["id"] for r in selected_rows(table_view)} != selection.records.keys():
+                raise ValueError("选中范围已变化，请重新选择。")
+            changed, backup = apply_tags(self.db, selection, [name])
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "未添加标签", str(exc))
+            return
         self._refresh_paper_tags()
-        self.statusBar().showMessage("标签已添加")
-    
+        note = f"  ·  备份 {backup.name}" if backup else ""
+        self.statusBar().showMessage(f"已更新 {len(changed)} 项标签" + note)
+
     def _show_journal_impact_factors(self):
         dialog = JournalImpactDialog(self)
         dialog.exec()
@@ -3194,102 +3235,6 @@ class FulltextSearchDialog(QDialog):
         row = index.row()
         rel_path = self.result_table.item(row, 0).data(Qt.UserRole)
         open_local_path(self, attachment_path(self.root_dir, rel_path) if rel_path else None)
-
-
-class TagManagerDialog(QDialog):
-    """标签管理对话框"""
-    def __init__(self, db, paper_id, parent=None):
-        super().__init__(parent)
-        self.db = db
-        self.paper_id = paper_id
-        self.setWindowTitle("管理标签")
-        self.setMinimumWidth(400)
-        self.setMinimumHeight(300)
-        self._setup_ui()
-        self._load_tags()
-    
-    def _setup_ui(self):
-        layout = QVBoxLayout()
-        layout.setSpacing(10)
-        
-        layout.addWidget(QLabel("当前标签:"))
-        
-        self.current_tags_list = QListWidget()
-        self.current_tags_list.setSelectionMode(QListWidget.ExtendedSelection)
-        layout.addWidget(self.current_tags_list)
-        
-        btn_layout1 = QHBoxLayout()
-        self.remove_btn = QPushButton("移除选中标签")
-        self.remove_btn.clicked.connect(self._remove_tags)
-        btn_layout1.addWidget(self.remove_btn)
-        btn_layout1.addStretch()
-        layout.addLayout(btn_layout1)
-        
-        layout.addWidget(QLabel("添加新标签:"))
-        
-        add_layout = QHBoxLayout()
-        self.new_tag_input = QLineEdit()
-        self.new_tag_input.setPlaceholderText("输入标签名称...")
-        self.new_tag_input.returnPressed.connect(self._add_tag)
-        add_layout.addWidget(self.new_tag_input)
-        
-        self.add_btn = QPushButton("添加")
-        self.add_btn.clicked.connect(self._add_tag)
-        add_layout.addWidget(self.add_btn)
-        layout.addLayout(add_layout)
-        
-        layout.addWidget(QLabel("所有标签:"))
-        
-        self.all_tags_list = QListWidget()
-        self.all_tags_list.setSelectionMode(QListWidget.ExtendedSelection)
-        self.all_tags_list.itemDoubleClicked.connect(self._add_existing_tag)
-        layout.addWidget(self.all_tags_list)
-        
-        btn_layout2 = QHBoxLayout()
-        btn_layout2.addStretch()
-        
-        self.close_btn = QPushButton("关闭")
-        self.close_btn.clicked.connect(self.accept)
-        btn_layout2.addWidget(self.close_btn)
-        layout.addLayout(btn_layout2)
-        
-        self.setLayout(layout)
-    
-    def _load_tags(self):
-        self.current_tags_list.clear()
-        current_tags = self.db.get_paper_tags(self.paper_id)
-        for tag in current_tags:
-            item = QListWidgetItem(tag['name'])
-            item.setData(Qt.UserRole, tag['id'])
-            self.current_tags_list.addItem(item)
-        
-        self.all_tags_list.clear()
-        all_tags = self.db.get_all_tags()
-        current_tag_ids = {t['id'] for t in current_tags}
-        for tag in all_tags:
-            if tag['id'] not in current_tag_ids:
-                item = QListWidgetItem(tag['name'])
-                item.setData(Qt.UserRole, tag['id'])
-                self.all_tags_list.addItem(item)
-    
-    def _add_tag(self):
-        tag_name = self.new_tag_input.text().strip()
-        if tag_name:
-            tag_id = self.db.get_or_create_tag(tag_name)
-            self.db.add_tag_to_paper(self.paper_id, tag_id)
-            self.new_tag_input.clear()
-            self._load_tags()
-    
-    def _add_existing_tag(self, item):
-        tag_id = item.data(Qt.UserRole)
-        self.db.add_tag_to_paper(self.paper_id, tag_id)
-        self._load_tags()
-    
-    def _remove_tags(self):
-        for item in self.current_tags_list.selectedItems():
-            tag_id = item.data(Qt.UserRole)
-            self.db.remove_tag_from_paper(self.paper_id, tag_id)
-        self._load_tags()
 
 
 class PaperDetailViewDialog(QDialog):

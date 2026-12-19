@@ -97,6 +97,29 @@ class PaperFilesUITests(unittest.TestCase):
             dlg.folder_button.click()
             self.assertTrue(opened.call_args.kwargs["containing_folder"])
 
+    def test_file_manager_reuses_search_terms_and_prioritizes_explicit_path(self):
+        w = self.window
+        self.db.set_paper_tags(self.pid, ["汇报"])
+        w.refresh_table()
+        w.search_edit.setText('汇报 ＰＤＦ “Cafe\u0301–补充”')
+        self.assertEqual(w.paper_model.rowCount(), 1)
+        chosen = []
+
+        def inspect(dialog):
+            chosen.append(dialog._selected().path)
+            dialog._load(keyword=w.search_edit.text(), selected_path=self.main.name)
+            chosen.append(dialog._selected().path)
+            return dialog.result()
+
+        with patch.object(PaperFilesDialog, "exec", inspect):
+            w._manage_paper_files(self.pid)
+        self.assertEqual(chosen, [self.extra.name, self.main.name])
+
+    def test_tied_keyword_prefers_available_file_but_specific_missing_match_can_be_relocated(self):
+        self.main.unlink()
+        self.assertEqual(self.dialog(keyword="pdf")._selected().path, self.extra.name)
+        self.assertEqual(self.dialog(keyword="正文 pdf")._selected().path, self.main.name)
+
     def test_add_while_editing_preserves_form_and_disallows_duplicate(self):
         panel = self.window.detail_panel
         panel.title_edit.setText("尚未保存的论文名")
