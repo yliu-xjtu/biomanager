@@ -4,35 +4,55 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
+from core.paddle_jobs import JOB_MODELS, JOB_URL, JobError, is_job_url, run_job
 from core.settings import read_preferences
 
 logger = logging.getLogger(__name__)
 
 _URL = "请填写有效的 HTTPS 服务地址（API_URL）。"
-_PAGE = "这是网页地址。请从所选模型的“API 调用示例”复制同步接口 API_URL 和配套 TOKEN。"
-_ASYNC = "当前仅支持同步接口。请复制以 /ocr 或 /layout-parsing 结尾的 API_URL。"
+_PAGE = "这是网页地址。请改用百度异步接口，或从同步调用示例复制 API_URL 和配套 TOKEN。"
+_ASYNC = "请选用百度异步任务的默认地址，或填写以 /ocr 或 /layout-parsing 结尾的同步接口地址。"
+_MODEL = "请选择可用的百度 OCR 模型。"
 _TOKEN = "请填写与 API_URL 配套的 TOKEN，无需添加 token 前缀。"
 _FAILURE = "请检查在线 OCR 的服务地址、TOKEN 和网络连接。"
 _NETWORK = "网络请求失败，请检查连接和代理设置。"
 _TIMEOUT = "请求超时，请稍后重试。"
-_FORMAT = "服务响应格式不符，请核对同步 OCR 接口地址。"
+_FORMAT = "服务响应格式不符，请核对 OCR 接口地址和模型。"
 _EMPTY = "未识别到文本，请检查识别模型和图像是否清晰。"
+_IMAGE_ONLY = "服务只返回了标注图，没有可解析的文字。请切换版面解析模型或本地 OCR。"
 _STATUS = {
+    "400": "400 服务未接受请求，请检查模型和接口配置。",
     "401": "401 认证失败，请检查 TOKEN。",
-    "403": "403 认证失败，请从同一模型的调用示例复制配套的 API_URL 和 TOKEN。",
+    "403": "403 访问被拒绝，请检查 TOKEN、接口权限和可用额度。",
     "404": "404 未找到服务，请核对完整的 API_URL。",
     "413": "413 图片过大，请降低图像分辨率或使用本地 OCR。",
-    "422": "422 请求参数不符，请检查是否使用 PaddleOCR 同步接口。",
+    "422": "422 请求参数不符，请检查 PaddleOCR 接口和模型。",
     "429": "429 请求受限，请检查当日额度或稍后重试。",
     "500": "500 服务异常，请稍后重试。",
     "503": "503 服务繁忙，请稍后重试。",
     "504": "504 网关超时，请稍后重试。",
+    "10001": "10001 发送的图片为空，请检查附件。",
+    "10003": "10003 图片过大，请尝试本地 OCR。",
+    "10004": "10004 服务不支持此图片格式。",
+    "10005": "10005 图片内容无法解析，请检查原件。",
+    "10007": "10007 服务不支持所选模型，请换用其他模型再试。",
+    "10008": "10008 模型参数有误，请检查模型配置。",
+    "10010": "10010 任务队列已满，请稍后重试。",
+    "11001": "11001 未找到识别任务，请重新发起。",
+    "11002": "11002 任务已过期，请重新发起。",
+    "11003": "11003 百度任务解析失败，请尝试其他模型或本地 OCR。",
+    "12001": "12001 今日识别额度已用完，请检查配额或切换到本地 OCR。",
+    "12002": "12002 查询过于频繁，请稍后重试。",
+    "result_url": "未收到有效的百度对象存储链接，已停止下载。",
+    "download": "下载识别结果失败，请检查网络或稍后重试。",
+    "oversize": "识别结果超过大小限制，请尝试本地 OCR。",
+    "format": _FORMAT,
 }
 _SAFE_FAILURES = {
     "[OCR Error] " + message: message
-    for message in (_URL, _PAGE, _ASYNC, _TOKEN, _NETWORK, _TIMEOUT, _FORMAT, _FAILURE, *_STATUS.values())
+    for message in (_URL, _PAGE, _ASYNC, _MODEL, _TOKEN, _NETWORK, _TIMEOUT, _FORMAT, _FAILURE, *_STATUS.values())
 }
-_SAFE_FAILURES["[OCR Warning] " + _EMPTY] = _EMPTY
+_SAFE_FAILURES.update({"[OCR Warning] " + message: message for message in (_EMPTY, _IMAGE_ONLY)})
 
 
 def safe_test_failure(result) -> str:
@@ -40,7 +60,7 @@ def safe_test_failure(result) -> str:
     return _SAFE_FAILURES.get(result, _FAILURE) if isinstance(result, str) else _FAILURE
 
 
-def cloud_config_error(url, key) -> str:
+def cloud_config_error(url, key, model=None) -> str:
     """测试和实际上传共用。自建同步服务可以有自定义路径。"""
     if not isinstance(url, str) or not url.isprintable() or any(c.isspace() for c in url):
         return _URL
@@ -57,7 +77,11 @@ def cloud_config_error(url, key) -> str:
         return _PAGE
     if target.fragment:
         return _URL
-    if ("jobs" in path.split("/")
+    if is_job_url(url):
+        if model is not None and model not in JOB_MODELS:
+            return _MODEL
+    elif ("jobs" in path.split("/") or model is not None
+            or (host == "paddleocr.aistudio-app.com" and path.startswith("/api/v2/"))
             or (host.endswith(".aistudio-app.com") and not path.endswith(("/ocr", "/layout-parsing")))):
         return _ASYNC
     if not isinstance(key, str) or not key or not key.isascii() or not key.isprintable() or " " in key:
@@ -65,23 +89,32 @@ def cloud_config_error(url, key) -> str:
     return ""
 
 
-def get_ocr_config():
-    """从preferences.json获取OCR配置，如果没有则回退到config.py"""
+def get_cloud_config():
+    """地址、令牌与模型必须来自同一次读取；不把旧同步服务的令牌发送到新接口。"""
+    model = None
+    url = key = ""
     try:
         current = read_preferences().get('ocr_engines', {}).get('current', {})
         url = current.get('url', '').strip()
         key = current.get('key', '').strip()
-        if url and key:
-            return url, key
+        model = current.get("model")
     except AttributeError:
         logger.warning("OCR 配置格式不正确")
 
-    # 回退到config.py
-    try:
-        import config
-        return config.OCR_API_URL, config.OCR_API_KEY
-    except (ImportError, AttributeError):
-        return '', ''
+    if not url and not key:
+        try:
+            import config
+            url, key = config.OCR_API_URL, config.OCR_API_KEY
+        except (ImportError, AttributeError):
+            return "", ""
+    if is_job_url(url):
+        return JOB_URL, key, JOB_MODELS[0] if model is None else model
+    return url, key
+
+
+def get_ocr_config():
+    """兼容只读取服务地址和令牌的调用方。"""
+    return get_cloud_config()[:2]
 
 
 def ocr_mode():
@@ -97,8 +130,9 @@ def ocr_pdf_page(pdf_path: str, page_num: int = 0, *, cloud_config=None) -> str:
     if cloud_config is None:
         from core.local_ocr import local_ocr_page
         return local_ocr_page(pdf_path, page_num)
-    url, key = cloud_config
-    problem = cloud_config_error(url, key)
+    if not isinstance(cloud_config, (tuple, list)) or len(cloud_config) not in (2, 3):
+        return "[OCR Error] " + _FAILURE
+    problem = cloud_config_error(*cloud_config)
     if problem:
         return "[OCR Error] " + problem
     import fitz
@@ -114,7 +148,7 @@ def ocr_pdf_page(pdf_path: str, page_num: int = 0, *, cloud_config=None) -> str:
     except (OSError, ValueError, RuntimeError, TypeError, IndexError, fitz.mupdf.FzErrorBase) as exc:
         logger.error("OCR 页面读取失败：%s", type(exc).__name__)
         return "[OCR Error] 无法读取所选文件"
-    return cloud_ocr(image, url, key)
+    return cloud_ocr(image, *cloud_config)
 
 
 def _page_text(page):
@@ -154,16 +188,33 @@ def _response_text(body):
             pages = result.get(field)
             if isinstance(pages, list):
                 text = "\n\n".join(filter(None, map(_page_text, pages)))
+                if not text and any(isinstance(p, dict) and p.get("ocrImage") and not p.get("prunedResult")
+                                    for p in pages):
+                    return "[OCR Warning] " + _IMAGE_ONLY
                 return text or "[OCR Warning] " + _EMPTY
     return "[OCR Error] " + _FORMAT
 
 
-def cloud_ocr(img_bytes, url, key):
-    problem = cloud_config_error(url, key)
+def cloud_ocr(img_bytes, url, key, model=None):
+    problem = cloud_config_error(url, key, model)
     if problem:
         return "[OCR Error] " + problem
     try:
         from core.proxy import get_proxies
+
+        if is_job_url(url):
+            records = run_job(img_bytes, key, model or JOB_MODELS[0], get_proxies())
+            pages = []
+            warning = "[OCR Warning] " + _EMPTY
+            for record in records:
+                content = _response_text(record)
+                if content.startswith("[OCR Error]"):
+                    return content
+                if content.startswith("[OCR Warning]"):
+                    warning = content
+                else:
+                    pages.append(content)
+            return "\n\n".join(pages) or warning
 
         response = requests.post(
             url,
@@ -183,6 +234,8 @@ def cloud_ocr(img_bytes, url, key):
         except ValueError:
             return "[OCR Error] " + _FORMAT
         return _response_text(body)
+    except JobError as exc:
+        return "[OCR Error] " + _STATUS.get(str(exc), _FAILURE)
     except requests.Timeout:
         return "[OCR Error] " + _TIMEOUT
     except requests.RequestException:

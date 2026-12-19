@@ -1,7 +1,9 @@
 """从中国专利证书的具名字段读取信息，避免吸收法律说明和申请日历史资料。"""
 import logging
 import re
+from collections import Counter
 from datetime import date
+from html import unescape
 from unicodedata import normalize
 
 logger = logging.getLogger(__name__)
@@ -19,9 +21,12 @@ _FIELDS = {
     "专利申请日": "application_date", "申请日": "application_date",
     "授权公告日": "grant_date", "授权日": "grant_date",
     "地址": None, "专利权人地址": None, "申请日时申请人": None, "申请日时发明人": None,
-    "申请日时设计人": None, "申请人": None, "证书号": None,
+    "申请日时设计人": None, "申请时发明人": None, "申请时设计人": None, "申请人": None, "证书号": None,
 }
 _LABELS = "|".join(sorted(_FIELDS, key=len, reverse=True))
+_SPACED_LABEL = re.compile(
+    r"(?m)^[ \t]*(" + "|".join(r"\s*".join(k) for k in _LABELS.split("|")) + r")(?=\s|[:,;])"
+)
 _MARK = re.compile(rf"({_LABELS})(?:[:,;]+|(?=(?:ZL|CN)?[0-9]{{4}}))", re.IGNORECASE)
 _LEGAL = re.compile(r"国家知识产权局(?:依照|根据)|专利权自授权|专利证书记载|专利权有效性|专利权的转移|申请日时本专利")
 _NUMBER = re.compile(r"ZL((?:19|20)\d{2}[1-9]\d{7})[.。]?([X0-9])(?![0-9])", re.IGNORECASE)
@@ -30,18 +35,33 @@ _DATE = re.compile(r"(\d{4})[年/.-](\d{1,2})[月/.-](\d{1,2})(?!\d)日?")
 _TYPE = re.compile(r"(实用新型|外观设计|发明)(?:专利证书|名称)")
 
 
-def _front(text):
-    text = normalize("NFKC", text or "").replace("\u200b", "")
-    # 证书表格在换行处可能省略分号。要求姓名两端和上下文中已有明确的列表分隔。
-    def byline(match):
-        return re.sub(r"(?<=[;、])([\u3400-\u9fff]{2,4})[ \t]*\r?\n[ \t]*"
-                      r"([\u3400-\u9fff]{2,4})(?=[;、])", r"\1;\2", match[0])
+def _layout_text(text):
+    """保留表格单元格和换行边界，忽略 OCR 排版标记及图片链接。"""
+    text = normalize("NFKC", unescape(text or "")).replace("\u200b", "")
+    text = re.sub(r"!\[[^\]\n]*\]\([^\n)]*\)", "", text)
+    text = re.sub(r"(?i)</?(?:td|th|tr|br|p|div|li|h[1-6])\b[^<>]*>", "\n", text)
+    text = re.sub(r"</?[a-zA-Z][^<>]*>", "", text)
+    text = re.sub(r"(?m)^[ \t]*#+[ \t]+|\*\*|__", "", text)
+    text = re.sub(r"(?m)^[ \t|:]*---[ \t|:-]*$", "", text)
+    # 只拆 Markdown 表格行，普通 OCR 的竖线可能是专利号中的数字 1。
+    return "\n".join(line.replace("|", "\n") if line.strip().startswith("|") else line
+                     for line in text.splitlines())
 
-    text = re.sub(r"(?:发\s*明\s*人|设\s*计\s*人)\s*:[^:]{1,900}", byline, text)
+
+def _front(text):
+    text = _layout_text(text)
+    text = re.sub(r"发\s*[“”\"'·]+\s*明\s*人", "发明人", text)
+    text = _SPACED_LABEL.sub(lambda m: "".join(m[1].split()), text)
     # 单独一行的标签有时没有冒号。只在明确的行首补分隔符，避免切断题名中的词语。
     text = re.sub(rf"(?m)^[ \t]*({_LABELS})(?:[ \t]*\r?\n|[ \t]+(?=[^: \t]))", r"\1:", text)
+    # 只在明确的姓名区间补列或行分隔，避免把后一个字段的标签拼进名单。
+    def byline(match):
+        return match[1] + re.sub(
+            r"(?<![\u3400-\u9fff])([\u3400-\u9fff]{2,4})(?:[ \t]*\n\s*|[ \t]{2,}|\t)"
+            r"(?=[\u3400-\u9fff]{2,4}(?:\s|[;,、]|$))", r"\1;", match[2].strip())
+
+    text = re.sub(rf"((?:发明人|设计人)\s*:+)([^:]{{1,900}}?)(?=(?:{_LABELS})\s*[:,;]|$)", byline, text)
     text = _LEGAL.split(re.sub(r"\s+", "", text), maxsplit=1)[0]
-    text = re.sub(r"发[“”\"'·]+明人", "发明人", text)
     text = re.sub(r"专[一-龥A-Za-z]{1,3}号[:;,]*(?=ZL\d{4})", "专利号:", text)
     return text
 
@@ -79,12 +99,15 @@ def checked_number(value):
     return None
 
 
-def _ocr_numbers(text):
+def _ocr_tokens(front):
     # 保留点号与末位。数字之后可能紧接申请日标签或表格中的下一列。
-    front = _front(text).upper()
     candidates = re.findall(r"ZL[0-9OI|L]{12}[.。·,]?[\dXOI|L](?!\d)", front)
     replacements = str.maketrans("OI|L。·,", "0111...")
-    return {checked_number("ZL" + raw[2:].translate(replacements)) for raw in candidates}
+    return ("ZL" + raw[2:].translate(replacements) for raw in candidates)
+
+
+def _ocr_numbers(text):
+    return {checked_number(token) for token in _ocr_tokens(_front(text).upper())}
 
 
 def ocr_number(text):
@@ -119,21 +142,67 @@ def _value(key, value):
     return None
 
 
+def _labelled_values(front):
+    marks = list(_MARK.finditer(front))
+    for i, mark in enumerate(marks):
+        key = _FIELDS[mark[1]]
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(front)
+        value = _value(key, front[mark.end():end])
+        if value:
+            yield key, value
+
+
+def _number_conflicts(readings):
+    """同一组候选不能混入另一张证书。检查全文，包括法律说明之后的第二张证书。"""
+    patents, grants = set(), set()
+    for text in readings:
+        full = re.sub(r"(?<!\s)\s+(?=(?:CN|ZL)\s*\d)", ";", _layout_text(text).upper())
+        full = "".join(full.split())
+        patents.update(number_key(token) for token in _ocr_tokens(full))
+        grants.update(_GRANT.findall(full))
+    return {key for key, values in (("patent_number", patents), ("grant_number", grants)) if len(values) > 1}
+
+
+def has_conflicting_numbers(text):
+    return bool(_number_conflicts((text,)))
+
+
+def inventor_candidates(text, *other_reads):
+    """仅供看图核对。对各次实读的完整名单去重排序，不拼接人名或投票改字。"""
+    reads = (text, *other_reads)
+    if _number_conflicts(reads):
+        return ()
+    counts = Counter()
+    labelled = set()
+    for reading in reads:
+        front = _front(reading)
+        names = dict.fromkeys(v for key, v in _labelled_values(front) if key == "inventors")
+        labelled.update(names)
+        # 中英文混合识别偶尔把“发明”读成英文字母。只保留题名与专利号之间、
+        # 且有明确分隔的多人名单作人工候选，绝不据此自动填表。
+        if not names:
+            match = re.search(r"发明名称:[^:]{2,500}[a-zA-Z]{1,6}人:"
+                              r"((?:[\u3400-\u9fff]{2,4}[;,、]){1,59}[\u3400-\u9fff]{2,4})专利号:", front)
+            if match:
+                names[_value("inventors", match[1])] = None
+        counts.update(names.keys())
+
+    def rank(names):
+        return names in labelled, not uncertain_names(names), counts[names], names.count(";")
+
+    return tuple(sorted(counts, key=rank, reverse=True))
+
+
 def parse(text):
     front = _front(text)
-    marks = list(_MARK.finditer(front))
     result = {k: None for k in _FIELDS.values() if k}
     result["patent_type"] = _one(_TYPE.findall(front)) or "发明"
     # 两种编号分别保留前缀和校验位，避免把证书编号、条码或公告日期当成专利号。
     result["patent_number"] = _one(f"ZL{a}.{b.upper()}" for a, b in _NUMBER.findall(front))
     result["grant_number"] = _one(f"CN{a}{b.upper()}" for a, b in _GRANT.findall(front))
     values = {}
-    for i, mark in enumerate(marks):
-        key = _FIELDS[mark[1]]
-        end = marks[i + 1].start() if i + 1 < len(marks) else len(front)
-        value = _value(key, front[mark.end():end])
-        if value:
-            values.setdefault(key, []).append(value)
+    for key, value in _labelled_values(front):
+        values.setdefault(key, []).append(value)
     result.update({key: _one(items) for key, items in values.items()})
     return result
 
@@ -176,10 +245,12 @@ def read_number(path):
     return ocr_number(_read_region(path, (.248, .365, .60, .435), 320, "eng"))
 
 
-def verified_scan(fields, first, second, warnings, path):
+def verified_scan(fields, first, second, warnings, path, *, trusted_names=False):
     """校验证书的 OCR 读数。保留两次读数冲突，不用第三次的结果强行覆盖。"""
     result = fields.copy()
-    conflicts = set(warnings)
+    conflicts = set(warnings) | _number_conflicts((first, second))
+    if "grant_number" in conflicts:
+        result["grant_number"] = None
     numbers = (_ocr_numbers(first) | _ocr_numbers(second)) - {None}
     current = result.get("patent_number")
     if len(numbers) > 1 or "patent_number" in conflicts:
@@ -192,14 +263,19 @@ def verified_scan(fields, first, second, warnings, path):
         if current and not result["patent_number"]:
             conflicts.add("patent_number")
 
-    # 姓名只在表格中读到一次时，换分辨率核对。即使字数相同，汉字也可能识别错。
-    if result.get("inventors") and second and not parse(first).get("inventors"):
+    # 仅在读数不一致或只读到一次时换分辨率复读，复读的名单也留给用户对照原图。
+    check = ""
+    single_read = result.get("inventors") and second and not all(parse(t).get("inventors") for t in (first, second))
+    if (not trusted_names and not conflicts.intersection(("patent_number", "grant_number"))
+            and ("inventors" in conflicts or single_read)):
         check = _read_region(path, (.12, .278, .87, .49), 300, "chi_sim")
-        names = parse(check).get("inventors")
-        if names and names != result["inventors"]:
-            result["inventors"] = None
-            conflicts.add("inventors")
-    return result, tuple(sorted(conflicts))
+        if _number_conflicts((first, second, check)):
+            check = ""
+    candidates = inventor_candidates(first, second, check)
+    if not trusted_names and len(candidates) > 1:
+        result["inventors"] = None
+        conflicts.add("inventors")
+    return result, tuple(sorted(conflicts)), candidates
 
 
 def reconcile(first, second):

@@ -45,15 +45,17 @@ def _model_comparison(local, verified, used_ocr):
     return f"已对照{origin}。{summary}。"
 
 
-def suggest_pdf(db, batch, paper, *, model_settings=None):
+def read_front(db, batch, paper, *, allow_unattached=False):
+    """多种核对方式共用同一份已验证的附件。失败时返回可直接展示的原因。"""
     from core.extractor import extract_metadata_from_pdf
-    from core.resolver import titles_conflict
 
     pid = paper["id"]
     snapshot = list_paper_files(db, pid)
     if snapshot.library != batch.library or snapshot.record_state != tuple(paper.values()):
         return Suggestion(paper, {}, "论文或文献库已变更，请刷新列表。")
     if not snapshot.files:
+        if allow_unattached and not (batch.displayed or {}).get(pid, (None,))[0]:
+            return snapshot, {}
         return Suggestion(paper, {}, "未关联 PDF。请先添加附件。")
     source = snapshot.files[0]
     if not source.available:
@@ -70,7 +72,18 @@ def suggest_pdf(db, batch, paper, *, model_settings=None):
         return Suggestion(paper, {}, "读取期间 PDF 已变更，已跳过。")
     if meta.get("error"):
         return Suggestion(paper, {}, f"无法读取 PDF。{meta['error']}")
+    return snapshot, meta
 
+
+def suggest_pdf(db, batch, paper, *, model_settings=None):
+    from core.resolver import titles_conflict
+
+    loaded = read_front(db, batch, paper)
+    if isinstance(loaded, Suggestion):
+        return loaded
+    snapshot, meta = loaded
+    source = snapshot.files[0]
+    pid = paper["id"]
     notes = [f"本地附件    {source.path}"]
     values = clean_fields(meta, BATCH_FIELDS["pdf"])
     if model_settings is not None:
@@ -139,7 +152,8 @@ def check_files(batch, updates, reviewed):
         if (not source or source.snapshot.library != batch.library or source.snapshot.paper_id != pid
                 or not fields.items() <= source.values.items()):
             raise ValueError("选中的字段或附件不属于本次 PDF 预览。")
-        _verify_pdf(source.snapshot)
+        if source.snapshot.files:
+            _verify_pdf(source.snapshot)
         snapshots.append(source.snapshot)
     return snapshots
 
