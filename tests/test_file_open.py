@@ -1,11 +1,12 @@
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import tempfile
 import unittest
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
+import fitz
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
@@ -89,6 +90,43 @@ class FileOpenTests(unittest.TestCase):
         search.result_table.doubleClicked.emit(search.result_table.model().index(0, 3))
         self.assert_opened(self.path, self.path, self.path)
         self.warning.assert_not_called()
+
+    def test_legacy_windows_path_survives_multiple_attachments_and_opens_everywhere(self):
+        text = 'This abstract has enough text to verify opening the actual file.'
+        with fitz.open() as doc:
+            doc.new_page().insert_text((50, 50), f'Abstract\n{text}\nKeywords')
+            self.path.write_bytes(doc.tobytes())
+        window = self.window()
+        db = window.db
+        rel = self.path.relative_to(self.root)
+        legacy = str(PureWindowsPath(rel))
+        db.update_pdf_path(str(rel), legacy)
+        paper_id = db.get_all_papers()[0]['id']
+        other = db.upsert_pdf_file('missing.pdf', 'missing', 0, 0)
+        db.link_paper_pdf(paper_id, other)
+        window.refresh_table()
+        paper, = db.get_all_papers()
+        self.assertEqual(paper['file_path'], legacy)
+        window.paper_table_view.selectRow(0)
+        window._open_selected_file()
+        detail = PaperDetailViewDialog(db, [paper], window.root_dir)
+        detail.paper_list.itemDoubleClicked.emit(detail.paper_list.item(0))
+        detail.extract_abstract_btn.click()
+        self.assertEqual(detail.abstract_edit.toPlainText(), text)
+        search = FulltextSearchDialog(db, window.root_dir)
+        search.search_input.setText('关键字')
+        search.search_btn.click()
+        search.result_table.doubleClicked.emit(search.result_table.model().index(0, 3))
+        self.assert_opened(self.path, self.path, self.path)
+        self.warning.assert_not_called()
+        self.assertIsNotNone(db.get_pdf_by_path(legacy))
+
+    @unittest.skipIf(os.name == 'nt', 'Windows 文件名不能含反斜杠')
+    def test_existing_native_filename_with_backslash_takes_precedence(self):
+        literal = self.root / str(PureWindowsPath(self.path.relative_to(self.root)))
+        literal.touch()
+        window = self.window()
+        self.assertEqual(Path(window._get_abs_path(literal.name)), literal)
 
     def test_context_menu_uses_clicked_row_instead_of_previous_selection(self):
         class Menu(QMenu):

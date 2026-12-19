@@ -157,6 +157,30 @@ class LibraryWindowTests(unittest.TestCase):
             self.assertIn("已停止", w.statusBar().currentMessage())
             self.assertEqual({row["title"] for row in self.db.get_all_papers()}, {"A", "one.pdf"})
 
+    def test_binding_and_renaming_paper_cannot_take_a_certificate_path(self):
+        w = self.window
+        folder = self.root / "sub"
+        folder.mkdir()
+        old = folder / "old.pdf"
+        cert = folder / "other.pdf"
+        old.write_bytes(b"paper")
+        cert.write_bytes(b"certificate")
+        self.db.upsert_patent(title="已有专利", file_path=r"sub\other.pdf")
+        self.db.link_paper_pdf(1, self.db.upsert_pdf_file(r"sub\old.pdf", "old", 1, 1))
+        w.refresh_table()
+        w.paper_table_view.selectRow(0)
+        self.question.return_value = QMessageBox.Yes
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(cert), "")):
+            w._context_bind_pdf(w.paper_table_view, w.paper_model)
+        self.assertIn("证书", self.warning.call_args.args[2])
+        cert.unlink()
+        with patch.object(QInputDialog, "getText", return_value=("other", True)):
+            w._context_rename_pdf(w.paper_table_view, w.paper_model)
+        self.assertIn("已登记", self.warning.call_args.args[2])
+        self.assertEqual(old.read_bytes(), b"paper")
+        self.assertFalse(cert.exists())
+        self.assertEqual(self.db.get_all_papers()[0]["file_path"], r"sub\old.pdf")
+
     def test_file_rename_rolled_back_when_path_update_fails(self):
         path = self.root / "old.pdf"
         path.write_bytes(b"keep")
