@@ -33,6 +33,55 @@ def _move_key(direction):
 
 logger = logging.getLogger(__name__)
 
+
+class _CertificateImports:
+    """扫描和拖放共用同一套专利去重与缺号提示。"""
+
+    def __init__(self, db):
+        self.db = db
+        self.missing = set()
+        self.duplicates = []
+
+    def linked(self, path):
+        row = self.db.get_certificate_by_path(path)
+        if row and row["kind"] == "patent" and not (row["patent_number"] or "").strip():
+            self.missing.add(path)
+        return row is not None
+
+    @staticmethod
+    def read_patent(path):
+        from core.extractor import extract_certificate_info
+
+        result = extract_certificate_info(path)
+        return result["data"] if result.get("type") == "patent" else {}
+
+    def add_patent(self, path, data):
+        fields = {key: data.get(key) or "" for key in (
+            "patent_number", "grant_number", "inventors", "patentee", "application_date", "grant_date"
+        )}
+        new_id, duplicate = self.db.import_patent(
+            title=data.get("title") or os.path.basename(path),
+            patent_type=data.get("patent_type") or "发明", file_path=path, **fields
+        )
+        if duplicate:
+            self.duplicates.append(duplicate)
+        elif not fields["patent_number"].strip():
+            self.missing.add(path)
+        return new_id
+
+    def notice(self):
+        lines = []
+        if self.duplicates:
+            examples = "、".join(self.duplicates[:3])
+            lines.append(f"已跳过 {len(self.duplicates)} 份编号重复的证书，请核对库中已有记录（{examples}）。"
+                         "原记录和附件均已保留。")
+        if self.missing:
+            names = "、".join(os.path.basename(p).replace("<", "＜") for p in sorted(self.missing)[:3])
+            lines.append(f"{len(self.missing)} 项专利缺少专利号（{names}）。"
+                         "请选择对应记录，点击“专利详情 → 补识专利号”，核对后保存。")
+        return "\n" + "\n".join(lines) if lines else ""
+
+
 class ScanThread(QThread):
     finished = Signal(list)
     progress = Signal(int)
@@ -44,6 +93,7 @@ class ScanThread(QThread):
         self.root_dir = root_dir
         self.library_dir = os.path.dirname(os.path.abspath(db.db_path))
         self.errors = []
+        self.certificates = _CertificateImports(db)
         self.cancelled = False
 
     def run(self):
@@ -64,7 +114,7 @@ class ScanThread(QThread):
                 try:
                     rel_path = library_path(path, self.library_dir, registered)
                     # 已绑定的文件按库内类别处理，文件名仅用于判断新文件。
-                    if self.db.has_certificate(rel_path):
+                    if self.certificates.linked(rel_path):
                         continue
                     is_pdf = filename.lower().endswith(".pdf")
                     certificate_name = any(kw in filename.lower() for kw in
@@ -94,19 +144,9 @@ class ScanThread(QThread):
             result = extract_certificate_info(path)
             
             if result.get('type') == 'patent':
-                data = result['data']
-                patent_id = self.db.upsert_patent(
-                    title=data.get('title') or os.path.basename(path),
-                    patent_number=data.get('patent_number') or '',
-                    grant_number=data.get('grant_number') or '',
-                    inventors=data.get('inventors') or '',
-                    patentee=data.get('patentee') or '',
-                    application_date=data.get('application_date') or '',
-                    grant_date=data.get('grant_date') or '',
-                    patent_type=data.get('patent_type') or '发明',
-                    file_path=rel_path
-                )
-                updated.append({'path': rel_path, 'type': 'patent', 'id': patent_id})
+                patent_id = self.certificates.add_patent(rel_path, result["data"])
+                if patent_id is not None:
+                    updated.append({'path': rel_path, 'type': 'patent', 'id': patent_id})
                 
             elif result.get('type') == 'software':
                 data = result['data']
@@ -659,17 +699,31 @@ class MainWindow(QMainWindow):
 
         current_tab = self.tab_widget.currentIndex()
         added_count = skipped_count = 0
+        certificates = _CertificateImports(self.db)
         errors = []
         registered = None
+
+        def check_patent(path):
+            nonlocal patent_data
+            patent_data = certificates.read_patent(path)
+            duplicate = self.db.existing_patent_number(patent_data)
+            if duplicate:
+                certificates.duplicates.append(duplicate)
+            return not duplicate
+
         for pdf_path in pdf_files:
             try:
+                patent_data = None
                 if registered is None:
                     registered = registered_paths(self.db)
                 dest_path = copy_dropped_pdf(pdf_path, self.root_dir, self.db,
-                                             reuse_paper=current_tab == 0, registered=registered)
+                                             reuse_paper=current_tab == 0, registered=registered,
+                                             before_copy=check_patent if current_tab == 1 else None)
+                if dest_path is None:
+                    continue
                 rel_path = library_path(dest_path, self.root_dir, registered)
                 registered.add(rel_path)
-                if self.db.has_certificate(rel_path):
+                if certificates.linked(rel_path):
                     skipped_count += 1
                     continue
                 if current_tab == 0:
@@ -680,7 +734,8 @@ class MainWindow(QMainWindow):
                     skipped_count += 1
                     continue
                 elif current_tab == 1:
-                    self._add_patent_from_pdf(dest_path, rel_path)
+                    if self._add_patent_from_pdf(dest_path, rel_path, certificates, patent_data) is None:
+                        continue
                 else:
                     self._add_software_from_pdf(dest_path, rel_path)
                 added_count += 1
@@ -697,42 +752,17 @@ class MainWindow(QMainWindow):
             msg += f"，跳过已关联文件 {skipped_count} 个"
         if errors:
             msg += f"，处理失败 {len(errors)} 个\n" + "\n".join(errors[:5])
+        msg += certificates.notice()
+        if errors or certificates.duplicates:
             QMessageBox.warning(self, "导入结果", msg)
         else:
             QMessageBox.information(self, "完成", msg)
 
-    def _add_patent_from_pdf(self, pdf_path, rel_path):
-        """从PDF添加专利"""
-        from core.extractor import extract_certificate_info
-        
-        result = extract_certificate_info(pdf_path)
-        
-        if result.get('type') == 'patent':
-            data = result['data']
-            self.db.upsert_patent(
-                title=data.get('title') or os.path.basename(pdf_path),
-                patent_number=data.get('patent_number') or '',
-                grant_number=data.get('grant_number') or '',
-                inventors=data.get('inventors') or '',
-                patentee=data.get('patentee') or '',
-                application_date=data.get('application_date') or '',
-                grant_date=data.get('grant_date') or '',
-                patent_type=data.get('patent_type') or '发明',
-                file_path=rel_path
-            )
-        else:
-            # 无法识别为专利，添加空记录
-            self.db.upsert_patent(
-                title=os.path.basename(pdf_path),
-                patent_number='',
-                grant_number='',
-                inventors='',
-                patentee='',
-                application_date='',
-                grant_date='',
-                patent_type='发明',
-                file_path=rel_path
-            )
+    def _add_patent_from_pdf(self, pdf_path, rel_path, certificates, data):
+        """外部文件已在复制前识别，库内未登记的文件才需在这里读取。"""
+        if data is None:
+            data = certificates.read_patent(pdf_path)
+        return certificates.add_patent(rel_path, data)
     
     def _add_software_from_pdf(self, pdf_path, rel_path):
         """从PDF添加软著"""
@@ -1104,9 +1134,12 @@ class MainWindow(QMainWindow):
         state = "扫描已停止" if worker.cancelled else "扫描完成"
         msg = f"{state}，新增或更新 {counts[0]} 个论文附件、{counts[1]} 项专利、{counts[2]} 项软著"
         if worker.errors:
-            msg += f"，失败 {len(worker.errors)} 项"
-            QMessageBox.warning(self, "扫描结果", msg + "\n" + "\n".join(worker.errors[:5]))
-        elif updated and not worker.cancelled:
+            msg += f"，失败 {len(worker.errors)} 项\n" + "\n".join(worker.errors[:5])
+        notice = worker.certificates.notice()
+        msg += notice
+        if worker.errors or worker.certificates.duplicates:
+            QMessageBox.warning(self, "扫描结果", msg)
+        elif (updated or notice) and not worker.cancelled:
             QMessageBox.information(self, "完成", msg)
         self.statusBar().showMessage(msg)
 
@@ -1810,12 +1843,11 @@ class MainWindow(QMainWindow):
 
 
 class PreferencesDialog(QDialog):
-    ocr_tested = Signal(bool)
+    ocr_tested = Signal(bool, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("扫描设置")
-        self.setMinimumWidth(480)
         self.ocr_tested.connect(self._ocr_test_result, Qt.QueuedConnection)
         self._setup_ui()
         self._load_settings()
@@ -1830,10 +1862,14 @@ class PreferencesDialog(QDialog):
         layout.setSpacing(8)
         layout.setContentsMargins(0, 0, 0, 0)
         scroll.setWidget(content)
+        # setWidget 会强制用系统窗口色填充，覆盖应用自己选择的深浅主题。
+        content.setAutoFillBackground(False)
         outer.addWidget(scroll)
 
         self.ocr_group = QGroupBox("OCR 文字识别")
         ocr_layout = self.ocr_layout = QFormLayout(self.ocr_group)
+        # macOS 表单默认只给输入框建议宽度，长地址在宽窗口下也会被截断。
+        ocr_layout.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         ocr_layout.setSpacing(6)
         self.ocr_mode_combo = QComboBox()
         self.ocr_mode_combo.addItem("本地 OCR（无需密钥）", "local")
@@ -1855,18 +1891,24 @@ class PreferencesDialog(QDialog):
         ocr_layout.addRow("语言包目录", self.data_dir_row)
 
         self.ocr_url_edit = QLineEdit()
-        self.ocr_url_edit.setPlaceholderText("https://xxx.aistudio-app.com/layout-parsing")
-        ocr_layout.addRow("服务地址", self.ocr_url_edit)
+        self.ocr_url_edit.setPlaceholderText("复制完整 API_URL，结尾为 /ocr 或 /layout-parsing")
+        ocr_layout.addRow("API_URL", self.ocr_url_edit)
         
         self.ocr_key_edit = QLineEdit()
-        self.ocr_key_edit.setPlaceholderText("API Key")
+        self.ocr_key_edit.setPlaceholderText("与该地址配套的 TOKEN，无需输入 token 前缀")
         self.ocr_key_edit.setEchoMode(QLineEdit.Password)
-        ocr_layout.addRow("API Key", self.ocr_key_edit)
+        ocr_layout.addRow("TOKEN", self.ocr_key_edit)
 
         self.ocr_mode_combo.currentIndexChanged.connect(self._show_ocr_mode)
         self.ocr_test_btn = QPushButton("测试 OCR")
         self.ocr_test_btn.clicked.connect(self._test_ocr)
-        ocr_layout.addRow("", self.ocr_test_btn)
+        self.ocr_examples_btn = QPushButton("获取百度接口示例 ↗")
+        self.ocr_examples_btn.clicked.connect(self._open_paddle_examples)
+        ocr_actions = QHBoxLayout()
+        ocr_actions.addWidget(self.ocr_test_btn)
+        ocr_actions.addWidget(self.ocr_examples_btn)
+        ocr_actions.addStretch()
+        ocr_layout.addRow("", ocr_actions)
         layout.addWidget(self.ocr_group)
         
         llm_group = QGroupBox("大模型解析")
@@ -1884,7 +1926,12 @@ class PreferencesDialog(QDialog):
         
         self.llm_settings = QWidget()
         llm_form = QFormLayout()
+        llm_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         llm_form.setSpacing(6)
+        model_hint = QLabel("配置后，在“工具”中核对论文题录，或在专利详情中核对 OCR 文字。"
+                            "需单独确认发送，自动扫描不会调用大模型。")
+        model_hint.setWordWrap(True)
+        llm_form.addRow(model_hint)
         
         self.api_url_edit = QLineEdit()
         from core.model_review import DEFAULT_MODEL, DEFAULT_URL
@@ -1952,7 +1999,8 @@ class PreferencesDialog(QDialog):
         
         outer.addLayout(btn_layout)
         area = self.screen().availableGeometry()
-        self.resize(min(540, area.width() - 32), min(570, area.height() - 64))
+        self.setMinimumWidth(min(480, area.width() - 32))
+        self.resize(min(640, area.width() - 32), min(680, area.height() - 64))
         self._on_method_changed(0)
 
     def _select_ocr_directory(self):
@@ -1960,13 +2008,21 @@ class PreferencesDialog(QDialog):
         if path:
             self.data_dir.setText(path)
 
+    def _open_paddle_examples(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl("https://aistudio.baidu.com/paddleocr/task"))
+
     def _show_ocr_mode(self):
         cloud = self.ocr_mode_combo.currentData() == "cloud"
         self.ocr_layout.setRowVisible(self.data_dir_row, not cloud)
         self.ocr_layout.setRowVisible(self.ocr_url_edit, cloud)
         self.ocr_layout.setRowVisible(self.ocr_key_edit, cloud)
+        self.ocr_examples_btn.setVisible(cloud)
         self.ocr_hint.setText(
-            "手动识别经确认后发送首页图像，测试仅发送示例图片。自动导入时 OCR 仍在本机运行。"
+            "证书文字可选 PP-OCRv6，复杂版面可选 PaddleOCR-VL 或 PP-StructureV3。"
+            "从同一模型的“API 调用示例”复制同步接口地址和令牌。\n"
+            "测试仅发送示例图，手动识别需确认发送首页。自动扫描只在本机识别。"
             if cloud else "在本机识别中文和英文，OCR 不上传页面。自动导入扫描件也会使用本地 OCR。"
         )
     
@@ -2081,15 +2137,18 @@ class PreferencesDialog(QDialog):
 
     def _test_ocr(self):
         from PySide6.QtCore import QThreadPool
+        from core.ocr import cloud_config_error, safe_test_failure
 
         cloud = self.ocr_mode_combo.currentData() == "cloud"
         url, key = self._cloud_settings() if cloud else ("", "")
         preferred = self.data_dir.text().strip()
-        if cloud and not (url.lower().startswith("https://") and key):
-            QMessageBox.warning(self, "无法测试", "请填写在线 OCR 的 HTTPS 服务地址和 API Key。")
+        error = cloud_config_error(url, key) if cloud else ""
+        if error:
+            QMessageBox.warning(self, "无法测试", error)
             return
 
         def test():
+            message = ""
             try:
                 if cloud:
                     import fitz
@@ -2102,6 +2161,8 @@ class PreferencesDialog(QDialog):
                         image = page.get_pixmap(dpi=144).tobytes("png")
                     text = cloud_ocr(image, url, key).strip()
                     ok = bool(text) and not text.startswith("[OCR ")
+                    if not ok:
+                        message = safe_test_failure(text)
                 else:
                     from core.local_ocr import find_tessdata, test_engine
 
@@ -2110,7 +2171,7 @@ class PreferencesDialog(QDialog):
             except Exception:
                 ok = False
             try:
-                self.ocr_tested.emit(ok)
+                self.ocr_tested.emit(ok, message)
             except RuntimeError:
                 pass  # 关闭主窗口后 Qt 可能已经销毁了对话框。
 
@@ -2118,8 +2179,8 @@ class PreferencesDialog(QDialog):
         self.ocr_test_btn.setText("测试中…")
         QThreadPool.globalInstance().start(test)
 
-    @Slot(bool)
-    def _ocr_test_result(self, ok):
+    @Slot(bool, str)
+    def _ocr_test_result(self, ok, reason):
         self.ocr_group.setEnabled(True)
         self.ocr_test_btn.setText("测试 OCR")
         if not self.isVisible():
@@ -2129,7 +2190,7 @@ class PreferencesDialog(QDialog):
             message = "在线 OCR 已识别示例图片。" if cloud else "本地 OCR 测试通过，可离线识别中英文。"
             QMessageBox.information(self, "测试通过", message)
         elif cloud:
-            QMessageBox.warning(self, "在线测试失败", "请检查服务地址、API Key 和网络连接。")
+            QMessageBox.warning(self, "在线测试失败", reason or "请检查服务地址、TOKEN 和网络连接。")
         else:
             QMessageBox.warning(self, "本地测试失败", "请检查语言包目录，或清空目录后使用内置语言包。")
 
@@ -2150,9 +2211,11 @@ class PreferencesDialog(QDialog):
             previous = engines.get(name)
             engines[name] = {**(previous if isinstance(previous, dict) else {}), **fields}
         if engines["mode"] == "cloud":
+            from core.ocr import cloud_config_error
             url, key = self._cloud_settings()
-            if not (url.lower().startswith("https://") and key):
-                QMessageBox.warning(self, "设置未保存", "请填写 HTTPS 服务地址和 API Key，或选择本地 OCR。")
+            error = cloud_config_error(url, key)
+            if error:
+                QMessageBox.warning(self, "设置未保存", error)
                 return
         settings = {
             'ocr_engines': engines,

@@ -29,7 +29,7 @@ class OCRThread(QThread):
 
 
 def start_ocr(panel, record):
-    from core.ocr import get_ocr_config, is_ocr_configured, ocr_mode
+    from core.ocr import cloud_config_error, get_ocr_config, is_ocr_configured, ocr_mode
 
     worker = OCRThread(panel, record)
     if not worker.pdf_path:
@@ -45,14 +45,11 @@ def start_ocr(panel, record):
     if cloud:
         # 固定用户确认的服务，防止在确认窗口打开或任务排队时切换配置。
         url, key = get_ocr_config()
-        try:
-            endpoint = urlsplit(url)
-            host = endpoint.hostname
-            if endpoint.scheme != "https" or not host or endpoint.username is not None or not key:
-                raise ValueError
-        except ValueError:
-            QMessageBox.warning(panel, "OCR 暂不可用", "请在扫描设置中检查 HTTPS 服务地址和 API Key。")
+        error = cloud_config_error(url, key)
+        if error:
+            QMessageBox.warning(panel, "OCR 暂不可用", error)
             return
+        host = urlsplit(url).hostname
         if QMessageBox.question(
             panel, "使用在线 OCR",
             f"将把当前附件的首页图像发送到 {host} 识别。是否继续？",

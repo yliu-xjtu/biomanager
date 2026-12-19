@@ -20,13 +20,13 @@ class PatentValidationIndicator(QFrame):
     
     def set_valid(self, is_valid: bool, message: str = ""):
         self.validation_state = is_valid
-        self.toolTip = message if message else ("专利号格式正确" if is_valid else "专利号格式错误")
+        self.setToolTip(message or ("专利号校验通过" if is_valid else "专利号格式错误"))
         self._update_visual()
         self.update()
     
     def clear(self):
         self.validation_state = None
-        self.toolTip = ""
+        self.setToolTip("")
         self._update_visual()
         self.update()
     
@@ -115,6 +115,10 @@ class PatentDetailPanel(QWidget):
         
         self.patent_validation = PatentValidationIndicator()
         patent_number_layout.addWidget(self.patent_validation)
+        self.number_btn = QPushButton("补识专利号")
+        self.number_btn.setToolTip("在本机重新读取证书，校验后只填入缺失的专利号")
+        self.number_btn.clicked.connect(lambda: self._review_certificate(number_only=True))
+        patent_number_layout.addWidget(self.number_btn)
         
         form_layout.addRow("专利号:", patent_number_layout)
         
@@ -183,6 +187,10 @@ class PatentDetailPanel(QWidget):
         self.review_btn.clicked.connect(self._review_certificate)
         ocr_btn_layout.addWidget(self.review_btn)
         ocr_layout.addLayout(ocr_btn_layout)
+        self.model_btn = QPushButton("用大模型核对文字…")
+        self.model_btn.setToolTip("先触发 OCR 或粘贴文字，再核对发明名称、发明人分隔和权利人")
+        self.model_btn.clicked.connect(self._review_text)
+        ocr_layout.addWidget(self.model_btn)
         ocr_group.setLayout(ocr_layout)
         layout.addWidget(ocr_group)
         
@@ -243,16 +251,28 @@ class PatentDetailPanel(QWidget):
     def _on_patent_number_changed(self, text: str):
         """专利号输入变化时实时验证"""
         from core.extractor import validate_patent_number
+        from core.patent_fields import checked_number
+        self._sync_review_buttons()
         if not text or not text.strip():
             self.patent_validation.clear()
             return
         
         is_valid, message = validate_patent_number(text)
+        if is_valid and not checked_number(text):
+            is_valid, message = False, "专利号校验位不符，请对照证书。"
         self.patent_validation.set_valid(is_valid, message)
+
+    def _sync_review_buttons(self):
+        attached = bool(self.current_patent and self.current_patent.get("file_path"))
+        self.review_btn.setEnabled(attached and not self.ocr_in_progress)
+        self.number_btn.setVisible(attached and not (self.current_patent.get("patent_number") or "").strip()
+                                   and not self.patent_number_edit.text().strip())
+        self.number_btn.setEnabled(not self.ocr_in_progress)
+        self.model_btn.setEnabled(bool(self.current_patent) and not self.ocr_in_progress)
     
     def load_patent(self, patent: Optional[Dict[str, Any]]):
         self.current_patent = patent
-        self.review_btn.setEnabled(bool(patent and patent.get("file_path")) and not self.ocr_in_progress)
+        self._sync_review_buttons()
         self.ocr_result.clear()
         self.parsed_data = None
         self.status_label.setText("点击'触发OCR'识别证书内容")
@@ -287,6 +307,9 @@ class PatentDetailPanel(QWidget):
             self.status_label.setStyleSheet("color: red;")
             return
         self._fill_fields(patent, [t["name"] for t in tags])
+        if not self.patent_number_edit.text().strip() and patent.get("file_path"):
+            self.status_label.setText("专利号为空。点击“补识专利号”在本机核对，确认后保存。")
+            self.status_label.setStyleSheet("")
 
     def _fill_fields(self, patent, tag_names):
         self._original = dict(patent)
@@ -321,7 +344,41 @@ class PatentDetailPanel(QWidget):
         self.tag_edit.setText("; ".join(tag_names))
         self._baseline = self._form()
 
-    def _review_certificate(self):
+    def _review_text(self):
+        from core.llm_parser import load_settings
+        from core.model_review import LIMIT, configuration
+
+        if self.ocr_in_progress or not self.current_patent:
+            return
+        raw = self.ocr_result.toPlainText()
+        text = raw[:LIMIT].strip()
+        if not text or text.startswith("[OCR "):
+            self.status_label.setText("请先触发 OCR 或在文字框中粘贴证书内容。")
+            return
+        settings = configuration(load_settings())
+        if not settings:
+            self.status_label.setText("请在“设置 → 扫描设置 → 大模型解析”开启并配置服务。")
+            return
+        worker = CertificateLookup(self, model_settings=settings, text=raw)
+        try:
+            check_numbers(self.db, self.current_patent, worker.form, self._extract_from_ocr(text))
+        except Exception as exc:
+            self.status_label.setText(str(exc) if isinstance(exc, ValueError) else "无法核对记录，未发送文字。")
+            worker.deleteLater()
+            return
+        answer = QMessageBox.question(
+            self, "用大模型核对专利文字",
+            f"将文字框前 {len(text)} 个字符发送到 {settings['host']}，可能包含姓名、地址和编号，并消耗额度。"
+            "可取消后先删去敏感内容。仅核对名称、发明人和权利人。是否继续？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if (answer != QMessageBox.Yes or self.current_patent is not worker.record or self.db is not worker.db
+                or self.ocr_result.toPlainText() != raw or self._form() != worker.form or self.ocr_in_progress):
+            worker.deleteLater()
+            return
+        self._start_review(worker)
+
+    def _review_certificate(self, *, number_only=False):
         if self.ocr_in_progress or not self.current_patent:
             return
         source = self.current_patent.get("file_path")
@@ -329,11 +386,14 @@ class PatentDetailPanel(QWidget):
         if not path:
             self.status_label.setText("请先在文献库检查中重新定位证书。")
             return
-        self.ocr_thread = CertificateLookup(self, path)
+        self._start_review(CertificateLookup(self, path, number_only=number_only))
+
+    def _start_review(self, worker):
+        self.ocr_thread = worker
         self.ocr_in_progress = True
-        self.review_btn.setEnabled(False)
+        self._sync_review_buttons()
         self.ocr_btn.setEnabled(False)
-        self.status_label.setText("正在本机读取证书…")
+        self.status_label.setText("正在核对文字…" if worker.model else "正在本机读取证书…")
         self.status_label.setStyleSheet("color: gray;")
         self.ocr_thread.finished.connect(self._on_review_finished, Qt.QueuedConnection)
         self.ocr_thread.start()
@@ -345,7 +405,7 @@ class PatentDetailPanel(QWidget):
         self.ocr_thread = None
         self.ocr_in_progress = False
         self.ocr_btn.setEnabled(True)
-        self.review_btn.setEnabled(bool(self.current_patent and self.current_patent.get("file_path")))
+        self._sync_review_buttons()
         worker.deleteLater()
         if self.db is not worker.db or self.current_patent is not worker.record:
             return
@@ -353,6 +413,16 @@ class PatentDetailPanel(QWidget):
             if worker.error:
                 raise ValueError(worker.error)
             worker.check(self)
+            if worker.number_only:
+                from core.patent_fields import checked_number
+                number = checked_number(worker.values.get("patent_number"))
+                if not number:
+                    raise ValueError("缺少可校验的专利号或不同读数有冲突。请对照原件，或用在线 OCR 复核。")
+                if not worker.form["patent_number"].strip():
+                    self.patent_number_edit.setText(number)
+                    self.status_label.setText("专利号校验通过，已填入表单。请对照原件并点击“保存”。")
+                    self.status_label.setStyleSheet("")
+                return
             changes = {k: v for k, v in worker.values.items() if v != worker.form[k].strip()}
             if not changes:
                 message = "没有可更新的字段。" if worker.values else "未能提取有效的专利信息。"
@@ -401,13 +471,12 @@ class PatentDetailPanel(QWidget):
             return
         
         start_ocr(self, self.current_patent)
-        if self.ocr_in_progress:
-            self.review_btn.setEnabled(False)
+        self._sync_review_buttons()
 
     @Slot()
     def _on_ocr_finished(self):
         result = finish_ocr(self, self.current_patent)
-        self.review_btn.setEnabled(bool(self.current_patent and self.current_patent.get("file_path")))
+        self._sync_review_buttons()
         if result is None:
             return
         self.ocr_result.setPlainText(result)
@@ -457,7 +526,10 @@ class PatentDetailPanel(QWidget):
         # 移除行首的#号（Markdown标题）
         cleaned_text = re.sub(r'^#+\s*', '', cleaned_text, flags=re.MULTILINE)
         
-        return extract_patent_info_from_text(cleaned_text)
+        from core.patent_fields import ocr_number
+        fields = extract_patent_info_from_text(cleaned_text)
+        fields["patent_number"] = ocr_number(cleaned_text)
+        return fields
 
     def _apply_ocr_result(self):
         """将OCR解析结果应用到表单"""

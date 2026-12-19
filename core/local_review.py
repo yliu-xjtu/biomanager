@@ -29,6 +29,22 @@ def _verify_pdf(snapshot):
     return path
 
 
+def _model_comparison(local, verified, used_ocr):
+    """比较本机提取值与核实过的建议，界面上只显示字段名。"""
+    groups = {}
+    for key, value in verified.items():
+        if key not in local:
+            label = "仅模型提取"
+        elif local[key] == value:
+            label = "与本地一致"
+        else:
+            label = "与本地不同"
+        groups.setdefault(label, []).append(LABELS[key])
+    origin = "首页 OCR 文字" if used_ocr else "首页文字"
+    summary = "，".join(f"{label}（{'、'.join(keys)}）" for label, keys in groups.items())
+    return f"已对照{origin}。{summary}。"
+
+
 def suggest_pdf(db, batch, paper, *, model_settings=None):
     from core.extractor import extract_metadata_from_pdf
     from core.resolver import titles_conflict
@@ -63,12 +79,11 @@ def suggest_pdf(db, batch, paper, *, model_settings=None):
         pdf_doi, old_doi = valid_doi(meta.get("doi")), valid_doi(paper.get("doi"))
         if pdf_doi and old_doi and pdf_doi.casefold() != old_doi.casefold():
             return Suggestion(paper, {}, "附件 DOI 与原记录不符，未发送文本。")
-        if not (meta.get("text") or "").strip():
-            return Suggestion(paper, {}, "未提取到首页文字，未发送文本。")
-        values = model_fields(meta["text"], model_settings)
-        if not values:
-            return Suggestion(paper, {}, "模型没有返回能在首页核对的字段，请检查配置或查看原文。")
-        notes.append("大模型建议仅供核对，已滤除无法在原文找到的值。")
+        verified = model_fields(meta.get("text"), model_settings, notes=notes)
+        if not verified:
+            return Suggestion(paper, {}, "\n".join(notes))
+        notes.append(_model_comparison(values, verified, meta.get("local_ocr")))
+        values = verified
     if meta.get("doi_uncertain"):
         values.pop("doi", None)
         notes.append("DOI 存在歧义，未采用。")
@@ -88,11 +103,13 @@ def suggest_pdf(db, batch, paper, *, model_settings=None):
     if titles_conflict(paper.get("title"), values.get("title")):
         manual.update(values)
         notes.append("PDF 题名与当前记录明显不符，请先核实附件，再逐项勾选。")
-    for key, origin in (("filename_hints", "文件名"), ("ocr_fields", "本地 OCR")):
-        keys = [k for k in values if k in (meta.get(key) or ())]
-        if keys:
-            manual.update(keys)
-            notes.append(f"{'、'.join(LABELS[k] for k in keys)}取自{origin}，请手动核对。")
+    # 模型核对只以发送的首页文字为依据，不沿用本机提取的文件名提示。
+    if model_settings is None:
+        for key, origin in (("filename_hints", "文件名"), ("ocr_fields", "本地 OCR")):
+            keys = [k for k in values if k in (meta.get(key) or ())]
+            if keys:
+                manual.update(keys)
+                notes.append(f"{'、'.join(LABELS[k] for k in keys)}取自{origin}，请手动核对。")
     if len(snapshot.files) > 1:
         manual.update(values)
         notes.append("存在多份附件，仅提取列表显示的首份 PDF，请逐项勾选。")

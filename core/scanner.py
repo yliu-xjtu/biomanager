@@ -162,7 +162,8 @@ def library_path(path: str, root_dir: str, registered: set[str] | None = None) -
     return relative
 
 
-def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True, registered=None) -> str:
+def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True, registered=None,
+                     before_copy=None) -> Optional[str]:
     """库内文件直接使用。外部同名文件复用相同内容的副本，避免覆盖其他文件。"""
     import shutil
     from itertools import count
@@ -184,6 +185,7 @@ def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True, reg
             if saved and saved.resolve().is_relative_to(real_root) and saved.is_file() and compute_sha256(saved) == digest:
                 return str(saved)
 
+    checked_digest = None
     for counter in count():
         target = root / (source.name if counter == 0 else f"{source.stem}_{counter}{source.suffix}")
         if db is not None and not target.exists():
@@ -196,6 +198,13 @@ def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True, reg
             reserved = db.get_pdf_by_path(name)
             if reserved and (not reuse_paper or reserved["sha256"] != digest) and db.get_paper_by_pdf_path(name):
                 continue
+        # 外部专利仅在需要新副本时预读。目标已存在时仍走原有的路径复用逻辑。
+        if before_copy and checked_digest is None and not target.exists():
+            checked_digest = digest = compute_sha256(source)
+            if not before_copy(str(source)):
+                return None
+            if compute_sha256(source) != checked_digest:
+                raise ValueError("证书在识别期间已变更，请重新导入。")
         try:
             output = target.open("xb")
         except FileExistsError:
@@ -210,6 +219,8 @@ def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True, reg
         except OSError:
             target.unlink(missing_ok=True)
             raise
+        if checked_digest and compute_sha256(target) != checked_digest:
+            raise ValueError("副本与识别的证书不一致，未写入数据库，请检查文件。")
         return str(target)
 
 
