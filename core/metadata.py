@@ -24,6 +24,8 @@ BATCH_FIELDS = {
     "doi": CITATION, "format": ("authors", "venue"),
     "impact": ("impact_factor",), "bibkey": ("bibtex_key",),
     "pdf": ("title", "authors", "year", "venue", "volume", "issue", "pages", "doi"),
+    "online": ("doi", *CITATION),
+    "model": ("title", "authors", "year", "venue"),
 }
 
 
@@ -167,9 +169,18 @@ def apply_batch(db, batch: Batch, mode: str, updates: dict[int, dict], *, review
     if not allowed or not updates:
         raise ValueError("未选择有效的更新。")
     originals = {p["id"]: p for p in batch.papers}
-    if mode == "pdf":
+    if mode in ("pdf", "model", "online"):
         from core.local_review import check_files, check_links
-        snapshots = check_files(batch, updates, reviewed)
+        if mode == "online":
+            snapshots = []
+            by_id = {r.paper["id"]: r for r in reviewed}
+            for pid, fields in updates.items():
+                source = by_id.get(pid)
+                if (not source or source.paper != originals.get(pid)
+                        or not fields.items() <= source.values.items()):
+                    raise ValueError("所选字段不在本次联网核对结果中。")
+        else:
+            snapshots = check_files(batch, updates, reviewed)
     with maintenance_transaction(db) as conn:
         if library_file(db) != batch.library:
             raise ValueError("文献库已切换，请重新核对。")
@@ -179,10 +190,10 @@ def apply_batch(db, batch: Batch, mode: str, updates: dict[int, dict], *, review
             row = conn.execute("SELECT * FROM papers WHERE id = ?", (pid,)).fetchone()
             if not row or dict(row) != originals[pid]:
                 raise ValueError(f"论文 #{pid} 在预览后已变更，请重新核对。")
-        if mode == "pdf":
+        if mode in ("pdf", "model", "online"):
             check_links(conn, db, snapshots, updates)
         backup = safety_backup(db, "metadata")
-        if mode == "pdf":
+        if mode in ("pdf", "model"):
             # 备份期间用户可能移动文件，提交前再检查状态。
             check_links(conn, db, snapshots, updates)
         for pid, fields in updates.items():

@@ -7,7 +7,6 @@ from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QSizePolicy
 from typing import Dict
-from urllib.parse import urlsplit
 
 from ui.file_opener import open_local_path
 from ui.table_model import format_confidence
@@ -440,7 +439,7 @@ class DetailPanel(QWidget):
         self.entry_type_combo.setCurrentText(paper.get('entry_type', 'article'))
         
         self.bibtex_key_edit.setText(paper.get('bibtex_key', '') or '')
-        self.confidence_edit.setText(format_confidence(paper.get('confidence')))
+        self.confidence_edit.setText(format_confidence(paper.get('confidence'), paper.get('source')))
         
         impact_factor = paper.get('impact_factor')
         self.impact_factor_edit.setText(str(impact_factor) if impact_factor is not None else "")
@@ -556,21 +555,11 @@ class DetailPanel(QWidget):
     def _confirm_llm(self):
         from core.llm_parser import load_settings
 
-        settings = load_settings()
-        if not settings.get("use_llm"):
+        from core.model_review import configuration
+        confirmed = configuration(load_settings())
+        if not confirmed:
             return None
-        url, key = settings.get("api_url"), settings.get("api_key")
-        if not isinstance(url, str) or not isinstance(key, str) or not key.strip():
-            return None
-        try:
-            endpoint = urlsplit(url.strip())
-            host = endpoint.hostname
-            if not host or endpoint.scheme != "https" or endpoint.username is not None:
-                return None
-        except ValueError:
-            return None
-        # 用户确认期间配置可能改变，始终使用提示对应的服务。
-        confirmed = {"use_llm": True, "api_url": url.strip(), "api_key": key.strip()}
+        host = confirmed["host"]
         if QMessageBox.question(
             self, "使用大模型解析",
             f"是否将文本框中的前 3000 个字符发送到 {host} 解析？选择“否”将仅在本机解析。",
@@ -810,11 +799,35 @@ class DetailPanel(QWidget):
             return
         dirty = current["id"] if current and self._form() != self._baseline else None
         try:
-            batch = prepare_batch(self.db, (p["id"] for p in papers), pdf_rows=papers if mode == "pdf" else None)
+            batch = prepare_batch(self.db, (p["id"] for p in papers),
+                                  pdf_rows=papers if mode in ("pdf", "model") else None)
         except Exception as exc:
             QMessageBox.warning(self, "无法读取论文", str(exc))
             return
-        dialog = MetadataDialog(mode, self, db=self.db, batch=batch, dirty=dirty)
+        options = {}
+        if mode in ("online", "model"):
+            count = sum(p["id"] != dirty for p in batch.papers)
+            if not count:
+                self.status_label.setText("请先保存当前修改，再核对题录。")
+                return
+            if mode == "model":
+                from core.llm_parser import load_settings
+                from core.model_review import LIMIT, configuration
+                config = configuration(load_settings())
+                if not config:
+                    QMessageBox.information(self, "大模型未配置",
+                        "请到“设置 → 扫描设置”启用大模型解析，并填写 HTTPS 服务地址、模型名称和密钥。")
+                    return
+                prompt = (f"将最多 {count} 篇论文首份 PDF 首页的前 {LIMIT} 个字符发送到 {config['host']}。"
+                          "文字可能包含姓名、邮箱和摘要，服务可能计费。不会发送原文件。是否继续？")
+                options["model_settings"] = config
+            else:
+                prompt = (f"将向 Crossref 和 OpenAlex 查询至多 {count} 篇论文的 DOI 或题名。"
+                          "不会上传附件或笔记。是否继续？")
+            if QMessageBox.question(self, "确认联网核对", prompt, QMessageBox.Yes | QMessageBox.No,
+                                    QMessageBox.No) != QMessageBox.Yes:
+                return
+        dialog = MetadataDialog(mode, self, db=self.db, batch=batch, dirty=dirty, **options)
         try:
             if dialog.exec() != QDialog.Accepted:
                 return

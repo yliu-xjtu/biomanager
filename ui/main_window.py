@@ -91,7 +91,6 @@ class ScanThread(QThread):
         from core.extractor import extract_certificate_info
 
         try:
-            logger.info(f"[DEBUG] Extracting certificate info from {os.path.basename(path)}")
             result = extract_certificate_info(path)
             
             if result.get('type') == 'patent':
@@ -104,11 +103,10 @@ class ScanThread(QThread):
                     patentee=data.get('patentee') or '',
                     application_date=data.get('application_date') or '',
                     grant_date=data.get('grant_date') or '',
-                    patent_type='发明',
+                    patent_type=data.get('patent_type') or '发明',
                     file_path=rel_path
                 )
                 updated.append({'path': rel_path, 'type': 'patent', 'id': patent_id})
-                logger.info(f"[DEBUG] Added patent: {rel_path}")
                 
             elif result.get('type') == 'software':
                 data = result['data']
@@ -122,7 +120,6 @@ class ScanThread(QThread):
                     file_path=rel_path
                 )
                 updated.append({'path': rel_path, 'type': 'software', 'id': software_id})
-                logger.info(f"[DEBUG] Added software: {rel_path}")
             
             else:
                 logger.info(f"[DEBUG] No certificate detected: {os.path.basename(path)}")
@@ -436,6 +433,10 @@ class MainWindow(QMainWindow):
         extract_action = QAction("从 PDF 重新提取题录…", self)
         extract_action.triggered.connect(self._review_pdf_metadata)
         tools_menu.addAction(extract_action)
+        for title, mode in (("联网核对论文题录…", "online"), ("用大模型核对论文题录…", "model")):
+            action = QAction(title, self)
+            action.triggered.connect(lambda checked=False, key=mode: self._review_pdf_metadata(key))
+            tools_menu.addAction(action)
         format_action = QAction("规范作者和出版物…", self)
         format_action.triggered.connect(self._review_paper_names)
         tools_menu.addAction(format_action)
@@ -716,7 +717,7 @@ class MainWindow(QMainWindow):
                 patentee=data.get('patentee') or '',
                 application_date=data.get('application_date') or '',
                 grant_date=data.get('grant_date') or '',
-                patent_type='发明',
+                patent_type=data.get('patent_type') or '发明',
                 file_path=rel_path
             )
         else:
@@ -1182,13 +1183,13 @@ class MainWindow(QMainWindow):
         self.detail_panel._review_selected("format")
 
     @Slot()
-    def _review_pdf_metadata(self):
+    def _review_pdf_metadata(self, mode="pdf"):
         if not self.db or self._library_busy():
             return
         if self.tab_widget.currentIndex() != 0 or not self.detail_panel.selected_papers:
             self.statusBar().showMessage("请在论文列表中选择一篇或多篇论文，再重新提取题录。")
             return
-        self.detail_panel._review_selected("pdf")
+        self.detail_panel._review_selected(mode or "pdf")
 
     @Slot()
     def _show_library_maintenance(self, *, missing_path=None):
@@ -1886,7 +1887,11 @@ class PreferencesDialog(QDialog):
         llm_form.setSpacing(6)
         
         self.api_url_edit = QLineEdit()
-        self.api_url_edit.setPlaceholderText("https://api.deepseek.com/chat/completions")
+        from core.model_review import DEFAULT_MODEL, DEFAULT_URL
+        self.api_url_edit.setPlaceholderText(DEFAULT_URL)
+        self.model_name = QLineEdit()
+        self.model_name.setPlaceholderText(DEFAULT_MODEL)
+        llm_form.addRow("模型名称", self.model_name)
         llm_form.addRow("API URL:", self.api_url_edit)
         
         self.api_key_edit = QLineEdit()
@@ -2013,7 +2018,9 @@ class PreferencesDialog(QDialog):
         self._show_ocr_mode()
         
         self.parse_method_combo.setCurrentIndex(1 if settings.get('use_llm', False) else 0)
-        self.api_url_edit.setText(settings.get('api_url', ''))
+        from core.model_review import DEFAULT_MODEL, DEFAULT_URL
+        self.api_url_edit.setText(settings.get('api_url') or DEFAULT_URL)
+        self.model_name.setText(settings.get('llm_model') or DEFAULT_MODEL)
         self.api_key_edit.setText(settings.get('api_key', ''))
         
         # 加载排除文件夹列表
@@ -2030,8 +2037,11 @@ class PreferencesDialog(QDialog):
         api_url = self.api_url_edit.text().strip()
         api_key = self.api_key_edit.text().strip()
         
-        if not api_url or not api_key:
-            QMessageBox.warning(self, "警告", "请填写 API URL 和 Key")
+        from core.model_review import configuration
+        config = configuration(dict(use_llm=True, api_url=api_url, api_key=api_key,
+                                    llm_model=self.model_name.text().strip()))
+        if not config or not api_url:
+            QMessageBox.warning(self, "警告", "请填写有效的 HTTPS 服务地址和 Key")
             return
         
         test_prompt = "Hello"
@@ -2041,7 +2051,7 @@ class PreferencesDialog(QDialog):
             "Authorization": f"Bearer {api_key}"
         }
         data = {
-            "model": "deepseek-chat",
+            "model": config["llm_model"],
             "messages": [{"role": "user", "content": test_prompt}],
             "max_tokens": 10
         }
@@ -2147,6 +2157,7 @@ class PreferencesDialog(QDialog):
         settings = {
             'ocr_engines': engines,
             'use_llm': self.parse_method_combo.currentIndex() == 1,
+            'llm_model': self.model_name.text().strip(),
             'api_url': self.api_url_edit.text().strip(),
             'api_key': self.api_key_edit.text().strip(),
             'excluded_folders': excluded_folders

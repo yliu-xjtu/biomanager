@@ -51,7 +51,7 @@ def compute_sha256(file_path: str | Path) -> str:
         logger.error(f"Failed to compute hash for {file_path}: {e}")
         raise
 
-def scan_directory(root_dir: str, extensions: tuple = ('.pdf', '.PDF', '.png', '.jpg', '.jpeg', '.bmp', '.tiff'), excluded_folders: List[str] = None) -> List[str]:
+def scan_directory(root_dir: str, extensions: tuple = ('.pdf', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'), excluded_folders: List[str] = None) -> List[str]:
     """
     扫描目录中的文件
     
