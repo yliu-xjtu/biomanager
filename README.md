@@ -1,6 +1,6 @@
 # BioManager - 本地文献管理工具
 
-BioManager 是一款本地文献管理工具，帮助科研人员管理论文、专利和软著等学术成果。无需云端同步，所有数据存储在本地SQLite数据库中。
+BioManager 是一款本地文献管理工具，帮助科研人员管理论文、专利和软著等学术成果。文献库保存在本地 SQLite 数据库中，PDF 和证书由文件系统保存。
 
 ## 功能特性
 
@@ -38,81 +38,64 @@ BioManager 是一款本地文献管理工具，帮助科研人员管理论文、
 
 ## 安装与使用
 
-### 方式一：直接运行（Windows）
+### 下载桌面应用
 
-1. 下载 `dist/BioManager.exe`
-2. 双击运行即可
+在 [GitHub Actions 的 Desktop builds](https://github.com/yliu-xjtu/biomanager/actions/workflows/desktop.yml) 中选择 `main` 分支最近一次成功的构建。登录 GitHub 后在 **Artifacts** 里下载对应的压缩包，解压后可以看到程序和 SHA-256 校验文件。使用这些构建产物无需安装 Python。
 
-### 方式二：从源码运行
+| 设备 | 构建产物 | 安装方式 |
+| --- | --- | --- |
+| Mac，Apple 芯片（M 系列），macOS 14 或更高 | `BioManager-macOS-Apple-Silicon` | 打开 `BioManager-macOS-arm64.dmg`，将 BioManager 拖进 Applications |
+| Mac，Intel，macOS 14 或更高 | `BioManager-macOS-Intel` | 打开 `BioManager-macOS-x86_64.dmg`，将 BioManager 拖进 Applications |
+| Windows 10/11 x64 | `BioManager-Windows-x64` | 将 `BioManager.exe` 放在希望保留的位置，双击运行 |
 
-#### 环境要求
-- Python 3.10 或更高版本
-- Windows 10/11（主要测试环境）
-- macOS / Linux（理论支持，需自行测试）
+Mac 用户可在 **苹果菜单 → 关于本机** 查看芯片或处理器。Mac 测试包使用本地签名，未经过 Apple Developer ID 签名和公证。系统可能限制首次启动。请核对下载来源，遇到限制时可以选择从源码运行。Windows 构建也未附带发行商证书。
 
-#### 安装依赖
+### 从源码运行
 
-```bash
-pip install PySide6 PyMuPDF requests matplotlib
-```
+推荐使用 Python 3.12。在仓库根目录创建虚拟环境。
 
-| 依赖包 | 用途 |
-|--------|------|
-| PySide6 | GUI框架 |
-| PyMuPDF (fitz) | PDF解析与文本提取 |
-| requests | HTTP请求（DOI解析、OCR） |
-| matplotlib | 统计图表绘制 |
-
-#### 运行程序
+**macOS / Linux**
 
 ```bash
-python app/app.py
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python app/app.py
 ```
 
-### 方式三：macOS / Linux 部署
+**Windows PowerShell**
 
-由于项目主要在Windows上开发测试，macOS/Linux用户需要：
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe app\app.py
+```
 
-1. **安装Python 3.10+**
-   ```bash
-   # macOS (使用Homebrew)
-   brew install python@3.10
-   
-   # Ubuntu/Debian
-   sudo apt install python3.10 python3.10-venv
-   ```
+### 自行打包
 
-2. **创建虚拟环境（推荐）**
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate  # Linux/macOS
-   ```
-
-3. **安装依赖**
-   ```bash
-   pip install PySide6 PyMuPDF requests matplotlib
-   ```
-
-4. **运行程序**
-   ```bash
-   python app/app.py
-   ```
-
-5. **注意事项**
-   - macOS可能需要安装额外的Qt依赖
-   - 文件路径使用正斜杠 `/`
-   - 双击附件会调用系统默认程序，请先设置 PDF 阅读器和图片查看器
-
-### 打包为可执行文件
+在目标系统创建并激活 Python 3.12 虚拟环境后运行以下命令。Windows 也可双击 `build.bat` 自动准备独立构建环境。
 
 ```bash
-pip install pyinstaller
-pyinstaller build.spec
+python -m pip install -r requirements-build.txt
+python tools/build_desktop.py
 ```
 
-Windows用户可以选择双击`build.bat`自行打包。
+构建脚本会从独立目录启动打包程序，在临时文献库中测试 PDF 读写、图标、用户设置及详情显示。Mac 上生成 `dist/BioManager.app` 和对应架构的 DMG，Windows 上生成 `dist/BioManager.exe`。分发前请使用干净的源码副本，勿将个人密钥写入源码。自动构建只上传安装文件和校验文件，保留 30 天。
 
-打包后的文件位于 `dist/BioManager.exe`（Windows）。
+### 在 Mac 和 Windows 之间迁移文献库
+
+1. 在原电脑选择 **文件 → 备份数据库**，将 SQLite 快照放到单独的备份目录。关闭程序后复制整个文献库文件夹，包括数据库、PDF 和证书。保持相对目录结构。
+2. 在另一台电脑选择 **打开已有的数据库文件**，打开随文件夹复制的数据库。无需重建或重新导入。程序兼容两种路径分隔符，并检查同名文件的 Unicode 拼写差异。
+3. 在 **工具 → 文献库检查** 中确认附件可用。旧电脑上的绝对路径需要通过 **重新定位** 指向新位置。请勿同时编辑两台电脑上正在同步的同一份数据库。
+
+### 偏好设置与日志目录
+
+| 系统 | 偏好设置及上次打开的库 | 日志 |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/BioManager` | `~/Library/Logs/BioManager/app.log` |
+| Windows | `%APPDATA%\BioManager` | `%LOCALAPPDATA%\BioManager\Logs\app.log` |
+| Linux | `~/.config/BioManager` | `~/.local/state/BioManager/app.log` |
+
+首次启动会尝试从旧源码根目录或可执行文件所在目录迁移 `preferences.json` 和 `app_config.json`，保留旧文件。Linux 支持 XDG 自定义目录。偏好文件可能包含服务密钥，迁移文献库时无需复制该文件。
 
 ## OCR配置
 
@@ -126,27 +109,13 @@ Windows用户可以选择双击`build.bat`自行打包。
 
 ### 配置方法
 
-**方法一：通过界面配置（推荐）**
+**通过界面配置**
 1. 打开程序，点击菜单 `设置 → 扫描设置`
 2. 在OCR设置区域填入API URL和API Key
 3. 点击"测试OCR服务"验证配置
 4. 点击"保存"
 
-**方法二：编辑配置文件**
-
-编辑 `config.py`：
-```python
-OCR_API_KEY = "your-api-key"
-OCR_API_URL = "https://xxx.aistudio-app.com/layout-parsing"
-```
-
-### 备选方案：Tesseract OCR
-
-如果不想使用在线OCR服务，可以安装本地Tesseract：
-
-1. 下载安装 [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki)
-2. 在设置中填入Tesseract路径
-3. 程序会在在线OCR不可用时自动回退到Tesseract
+扫描版文档可按需启用在线 OCR。调用在线服务会向已配置的服务商发送待识别内容。
 
 ## 使用说明
 
@@ -257,6 +226,8 @@ OCR 自动回填仅补充空白字段。修改作者、标题或年份时会保�
 
 ### 快捷键
 
+下表的 `Ctrl` 在 macOS 上对应 `⌘`。Mac 可用 `⌘R` 刷新、`⌘,` 打开扫描设置、`⌘⌫` 删除列表选中项、`⌘⌥↑` 或 `⌘⌥↓` 调整手动顺序。可在 **帮助 → 快捷键列表** 中查看当前系统的按键。
+
 | 快捷键 | 功能 |
 |--------|------|
 | Ctrl+O | 打开数据库 |
@@ -336,8 +307,8 @@ biomanager/
 - **数据库**: SQLite3
 - **PDF解析**: PyMuPDF (fitz)
 - **在线API**: Crossref, OpenAlex
-- **OCR**: 百度PaddleOCR / Tesseract
-- **图表**: Matplotlib
+- **OCR**: 百度PaddleOCR
+- **图表**: Qt QPainter
 
 ## 运行回归测试
 
