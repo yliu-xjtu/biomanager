@@ -145,7 +145,8 @@ class AttachmentLabel(QLabel):
 
 class DetailPanel(QWidget):
     data_changed = Signal(dict)
-    manage_files = Signal(int)
+    # SQLite 主键可达 64 位，不能由 Qt 的 32 位 int 截断。
+    manage_files = Signal(object)
     
     def __init__(self, parent=None):
         super().__init__(parent)

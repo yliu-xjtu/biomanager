@@ -64,6 +64,23 @@ class PaperFilesUITests(unittest.TestCase):
         self.addCleanup(dlg.deleteLater)
         return dlg
 
+    def test_manager_receives_full_legacy_sqlite_id(self):
+        big_id = 2**40 + self.pid
+        with self.db.connection() as conn:
+            conn.execute("INSERT INTO papers(id, title) VALUES (?, ?)", (big_id, "旧库条目"))
+        w = self.window
+        w.refresh_table()
+        w.paper_table_view.selectRow(next(i for i, row in enumerate(w.paper_model._data) if row["id"] == big_id))
+        received = []
+
+        def inspect(dialog):
+            received.append(dialog.snapshot.paper_id)
+            return dialog.result()
+
+        with patch.object(PaperFilesDialog, "exec", inspect):
+            w.detail_panel.files_button.click()
+        self.assertEqual(received, [big_id])
+
     def test_search_secondary_attachment_and_open_file_or_directory(self):
         w = self.window
         w.search_edit.setText("Cafe\u0301-补充")

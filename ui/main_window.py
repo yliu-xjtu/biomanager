@@ -1584,7 +1584,7 @@ class MainWindow(QMainWindow):
         citation = format_gbt7714(data)
         QApplication.clipboard().setText(citation)
     
-    @Slot(int)
+    @Slot(object)
     def _manage_paper_files(self, paper_id):
         if not self.db or self._library_busy():
             return
