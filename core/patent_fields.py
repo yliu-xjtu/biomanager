@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 def number_key(value):
     """消除全半角、空格及校验点写法的差异，保留编号前缀和校验位。"""
-    return "".join(normalize("NFKC", str(value or "")).upper().split()).replace(".", "")
+    return "".join(normalize("NFKC", str(value or "")).upper().split()).replace(".", "").replace("。", "")
 
 
 _FIELDS = {
@@ -67,6 +67,31 @@ def _one(values):
     return unique.pop() if len(unique) == 1 else None
 
 
+def checked_number(value):
+    """核验现代中国专利号的 12 位申请号及原文校验位，不生成缺失的数字。"""
+    match = _NUMBER.fullmatch("".join(normalize("NFKC", str(value or "")).upper().split()))
+    if not match or not match[1].isascii():
+        return None
+    digits, check = match.groups()
+    remainder = sum(int(digit) * (2 + i % 8) for i, digit in enumerate(digits)) % 11
+    if check == "0123456789X"[remainder]:
+        return f"ZL{digits}.{check}"
+    return None
+
+
+def _ocr_numbers(text):
+    # 保留点号与末位。数字之后可能紧接申请日标签或表格中的下一列。
+    front = _front(text).upper()
+    candidates = re.findall(r"ZL[0-9OI|L]{12}[.。·,]?[\dXOI|L](?!\d)", front)
+    replacements = str.maketrans("OI|L。·,", "0111...")
+    return {checked_number("ZL" + raw[2:].translate(replacements)) for raw in candidates}
+
+
+def ocr_number(text):
+    """只在 ZL 开头的号码中容忍形近字符，校验失败或有歧义时拒绝填入。"""
+    return _one(_ocr_numbers(text))
+
+
 def _date(value):
     match = _DATE.match(value)
     if match:
@@ -113,8 +138,8 @@ def parse(text):
     return result
 
 
-def read_form(path):
-    """用中文模型复读竖版旧证书的中央表格，排除页眉、印章及下方法律说明。"""
+def _read_region(path, bounds, dpi, language):
+    """按纸面比例复读竖版证书，避免文件标称 DPI、页眉、印章干扰。"""
     import fitz
 
     from core.local_ocr import find_tessdata
@@ -129,17 +154,52 @@ def read_form(path):
             w, h = rect.width, rect.height
             if not 1.25 * w < h < 1.65 * w:
                 return ""
-            area = fitz.Rect(rect.x0 + .11 * w, rect.y0 + .275 * h, rect.x0 + .89 * w, rect.y0 + .58 * h)
-            # 根据纸面宽度而非文件标称 DPI 取样，使大幅扫描件和 A4 文档使用相近分辨率。
-            scale = (210 / 25.4 * 240) / w
+            left, top, right, bottom = bounds
+            area = fitz.Rect(rect.x0 + left * w, rect.y0 + top * h, rect.x0 + right * w, rect.y0 + bottom * h)
+            scale = (210 / 25.4 * dpi) / w
             pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=area, annots=False, alpha=False)
-            pix.set_dpi(240, 240)
-            data = pix.pdfocr_tobytes(language="chi_sim", tessdata=str(directory))
+            pix.set_dpi(dpi, dpi)
+            data = pix.pdfocr_tobytes(language=language, tessdata=str(directory))
         with fitz.open("pdf", data) as ocr:
             return ocr[0].get_text()
     except (OSError, RuntimeError, ValueError, IndexError, fitz.mupdf.FzErrorBase) as exc:
         logger.warning("证书表格复读失败：%s", type(exc).__name__)
         return ""
+
+
+def read_form(path):
+    return _read_region(path, (.11, .275, .89, .58), 240, "chi_sim")
+
+
+def read_number(path):
+    """用英文模型独立识别旧证书编号栏，只保留通过校验的 ZL 号。"""
+    return ocr_number(_read_region(path, (.248, .365, .60, .435), 320, "eng"))
+
+
+def verified_scan(fields, first, second, warnings, path):
+    """校验证书的 OCR 读数。保留两次读数冲突，不用第三次的结果强行覆盖。"""
+    result = fields.copy()
+    conflicts = set(warnings)
+    numbers = (_ocr_numbers(first) | _ocr_numbers(second)) - {None}
+    current = result.get("patent_number")
+    if len(numbers) > 1 or "patent_number" in conflicts:
+        result["patent_number"] = None
+        conflicts.add("patent_number")
+    elif "grant_number" in conflicts:
+        result["patent_number"] = checked_number(current)
+    else:
+        result["patent_number"] = numbers.pop() if numbers else read_number(path)
+        if current and not result["patent_number"]:
+            conflicts.add("patent_number")
+
+    # 姓名只在表格中读到一次时，换分辨率核对。即使字数相同，汉字也可能识别错。
+    if result.get("inventors") and second and not parse(first).get("inventors"):
+        check = _read_region(path, (.12, .278, .87, .49), 300, "chi_sim")
+        names = parse(check).get("inventors")
+        if names and names != result["inventors"]:
+            result["inventors"] = None
+            conflicts.add("inventors")
+    return result, tuple(sorted(conflicts))
 
 
 def reconcile(first, second):

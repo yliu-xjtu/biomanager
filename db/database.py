@@ -1,6 +1,7 @@
 import sqlite3
 import os
 import logging
+import re
 from contextlib import closing, contextmanager
 from itertools import groupby
 from operator import itemgetter
@@ -198,12 +199,17 @@ class Database:
             """, (value,)).fetchone()
             return dict(row) if row else None
 
-    def has_certificate(self, path: str) -> bool:
+    def get_certificate_by_path(self, path: str) -> Optional[Dict[str, Any]]:
         with self.connection() as conn:
-            return conn.execute("""
-                SELECT 1 FROM patents WHERE file_path = ?
-                UNION ALL SELECT 1 FROM softwares WHERE file_path = ? LIMIT 1
-            """, (path, path)).fetchone() is not None
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("""
+                SELECT 'patent' AS kind, patent_number FROM patents WHERE file_path = ?
+                UNION ALL SELECT 'software', NULL FROM softwares WHERE file_path = ? LIMIT 1
+            """, (path, path)).fetchone()
+            return dict(row) if row else None
+
+    def has_certificate(self, path: str) -> bool:
+        return self.get_certificate_by_path(path) is not None
 
     def get_paper_by_id(self, paper_id: int) -> Optional[Dict[str, Any]]:
         with self.connection() as conn:
@@ -715,14 +721,41 @@ class Database:
             row = cursor.fetchone()
             return dict(row) if row else None
     
+    def existing_patent_number(self, fields, *, connection=None) -> Optional[str]:
+        """只比较同类且结构完整的编号。题名相同或两个空值不构成重复。"""
+        from core.patent_fields import number_key
+
+        zl = number_key(fields.get("patent_number"))
+        cn = number_key(fields.get("grant_number"))
+        check_zl = re.fullmatch(r"ZL(?:19|20)[0-9]{2}[1-9][0-9]{7}[0-9X]", zl)
+        check_cn = re.fullmatch(r"CN[0-9]{7,9}[BUSYCD]", cn)
+        if not (check_zl or check_cn):
+            return None
+        with self.connection(connection) as conn:
+            for old_zl, old_cn in conn.execute("SELECT patent_number, grant_number FROM patents"):
+                if check_zl and zl == number_key(old_zl):
+                    return f"{zl[:-1]}.{zl[-1]}"
+                if check_cn and cn == number_key(old_cn):
+                    return cn
+        return None
+
+    def import_patent(self, **fields) -> tuple[Optional[int], Optional[str]]:
+        """复制前的预检不能排除并发导入，插入前在同一事务内复查。"""
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            duplicate = self.existing_patent_number(fields, connection=conn)
+            if duplicate:
+                return None, duplicate
+            return self.upsert_patent(**fields, connection=conn), None
+
     def upsert_patent(self, title: str = None, patent_type: str = '发明',
                       patent_number: str = None, grant_number: str = None,
                       inventors: str = None, patentee: str = None,
                       application_date: str = None, grant_date: str = None,
                       abstract: str = None, url: str = None, file_path: str = None,
-                      tags: str = None, confidence: float = 100) -> int:
-        """插入或更新专利"""
-        with self.connection() as conn:
+                      tags: str = None, confidence: float = 100, *, connection=None) -> int:
+        """新增专利，保留手动录入行为。"""
+        with self.connection(connection) as conn:
             cursor = conn.execute("""
                 INSERT INTO patents (title, patent_type, patent_number, grant_number, inventors, patentee,
                     application_date, grant_date, abstract, url, file_path, tags, confidence, updated_at)

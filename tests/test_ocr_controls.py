@@ -124,6 +124,24 @@ class OCRControlsTests(unittest.TestCase):
         self.assertEqual(self.warning.call_count, 3)
         self.assertFalse(read_preferences())
 
+    def test_web_address_blocked_and_token_mismatch_explained(self):
+        dialog = self.show_settings()
+        dialog.ocr_mode_combo.setCurrentIndex(1)
+        dialog.ocr_key_edit.setText(self.cloud["key"])
+        dialog.ocr_url_edit.setText("https://aistudio.baidu.com/paddleocr")
+        dialog.ocr_test_btn.click()
+        dialog.save_btn.click()
+        self.assertIn("API_URL", self.warning.call_args.args[2])
+        self.assertIn("网页", self.warning.call_args.args[2])
+        self.assertFalse(read_preferences())
+        dialog.ocr_url_edit.setText("https://example.aistudio-app.com/ocr")
+        with patch("requests.post") as post:
+            post.return_value.status_code = 403
+            self.run_ocr_test(dialog)
+        self.assertIn("403", self.warning.call_args.args[2])
+        self.assertIn("TOKEN", self.warning.call_args.args[2])
+        self.assertNotIn(self.cloud["key"], str(self.warning.call_args))
+
     def test_missing_local_model_does_not_fall_back_to_saved_cloud(self):
         write_preferences({"ocr_engines": {"mode": "local", "current": self.cloud}})
         panel = DetailPanel()

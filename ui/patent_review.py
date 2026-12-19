@@ -34,11 +34,15 @@ def check_numbers(db, record, form, values):
 class CertificateLookup(QThread):
     """保存发起时的目标和表单。工作线程中只读本地证书。"""
 
-    def __init__(self, panel, path):
+    def __init__(self, panel, path=None, *, number_only=False, model_settings=None, text=""):
         super().__init__(panel)
-        self.path = Path(path)
+        self.path = Path(path) if path else None
         self.db, self.record = panel.db, panel.current_patent
-        self.file_path = self.record["file_path"]
+        self.file_path = self.record.get("file_path")
+        self.number_only = number_only
+        self.model = model_settings is not None
+        self.settings = model_settings
+        self.text = text
         self.form = panel._form()
         self.values = {}
         self.error = ""
@@ -49,6 +53,12 @@ class CertificateLookup(QThread):
         from core.extractor import extract_certificate_info
 
         try:
+            if self.model:
+                from core.patent_model import patent_model_fields
+                self.values = patent_model_fields(self.text, self.settings)
+                if not self.values:
+                    self.error = "没有能与证书文字逐字核对的建议。请检查字段标签、识别文字及模型配置。"
+                return
             if not self.path.is_file() or self.path.suffix.lower() not in _IMAGE_TYPES | {".pdf"}:
                 self.error = "请先在文献库检查中重新定位证书。"
                 return
@@ -66,11 +76,14 @@ class CertificateLookup(QThread):
             self.values = {k: data[k].strip() for k in LABELS if k not in uncertain
                            and isinstance(data.get(k), str) and data[k].strip()}
         except Exception:
-            self.error = "无法读取证书，请检查文件和本地 OCR 设置。"
+            self.error = "模型核对失败，请检查配置。" if self.model else "无法读取证书，请检查文件和本地 OCR 设置。"
+        finally:
+            self.settings = None
 
     def check(self, panel):
         if (panel._form() != self.form or self.record.get("file_path") != self.file_path
-                or self.state != _file_state(self.path)):
+                or (self.model and self.text != panel.ocr_result.toPlainText())
+                or (not self.model and self.state != _file_state(self.path))):
             raise ValueError("表单或证书已变更，请重新核对。")
         if self.db:
             row = self.db.get_patent_by_id(self.record["id"])
@@ -83,12 +96,14 @@ class CertificateLookup(QThread):
 class PatentReviewDialog(QDialog):
     def __init__(self, parent, worker, changes):
         super().__init__(parent)
-        self.setWindowTitle("从证书核对专利信息")
+        self.setWindowTitle("用大模型核对专利文字" if worker.model else "从证书核对专利信息")
         self.changes = changes
         area = self.screen().availableGeometry()
         self.resize(min(800, area.width() - 32), min(520, area.height() - 64))
         layout = QVBoxLayout(self)
         source = "含本地 OCR 识别结果，请逐项勾选。" if worker.ocr else "来自 PDF 文字层，默认只勾选空缺字段。"
+        if worker.model:
+            source = "建议已与输入文字比对。请查看证书原件，特别核实人名和分隔位置。"
         hint = QLabel(source + "应用到表单后，点击“保存”才会写入数据库。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -112,7 +127,7 @@ class PatentReviewDialog(QDialog):
         for row, (key, new) in enumerate(changes.items()):
             old = worker.form[key]
             check = QTableWidgetItem(LABELS[key])
-            default = not worker.ocr and not old.strip() and old == parent._baseline[key]
+            default = not (worker.ocr or worker.model) and not old.strip() and old == parent._baseline[key]
             check.setCheckState(Qt.Checked if default else Qt.Unchecked)
             table.setItem(row, 0, check)
             table.setItem(row, 1, QTableWidgetItem(old or "（空）"))

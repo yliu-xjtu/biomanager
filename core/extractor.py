@@ -644,7 +644,6 @@ def validate_patent_number(patent_number: str) -> tuple[bool, str]:
 
 def is_software_certificate(text: str) -> bool:
     software_keywords = ['软件名称', '登记号', '著作权人', '开发完成日期', 'SR', '软著']
-    text_lower = text.lower()
     matches = sum(1 for kw in software_keywords if kw in text)
     return matches >= 3
 
@@ -662,7 +661,7 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
     """
     # 自动扫描证书仅在本机识别；上传页面须由用户从详情面板明确触发。
     from core.local_ocr import local_ocr_page as ocr_pdf_page
-    from core.patent_fields import read_form, reconcile, uncertain_names
+    from core.patent_fields import read_form, reconcile, uncertain_names, verified_scan
     certificate_path = str(certificate_path)
     result = {
         'type': None,
@@ -704,13 +703,22 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
                 text = f.read()
             result['extraction_method'] = 'text_file'
 
+        scanned = result["extraction_method"] == "ocr"
+        # 全页 OCR 偶尔把证书上的中文标签读成英文。此时表格复读也能确定证书类型。
+        form = ""
+        if scanned and not text.startswith("[OCR ") and (is_patent_certificate(text)
+                or re.search(r"专利|ZL\s*2|授权公告", text, re.I)):
+            form = read_form(certificate_path)
+            if not is_patent_certificate(text) and is_patent_certificate(form):
+                text, form = form, ""
+
         if is_patent_certificate(text):
             result['type'] = 'patent'
             fields = extract_patent_info_from_text(text)
+            has_text_number = bool(fields.get("patent_number"))
             alternate = ""
-            if result["extraction_method"] == "ocr":
-                # 老证书的淡色底纹容易使权利人、姓名和日期的个别汉字误识别。
-                alternate = read_form(certificate_path)
+            if scanned:
+                alternate = form
             elif result["extraction_method"] == "pdf_text" and not all(fields.values()):
                 alternate = ocr_pdf_page(certificate_path, 0)
             if alternate and is_patent_certificate(alternate):
@@ -723,6 +731,10 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
                     if any(not fields[key] and merged[key] for key in fields):
                         fields = {key: value or merged[key] for key, value in fields.items()}
                         result["extraction_method"] = "pdf+ocr"
+            if scanned or (result["extraction_method"] == "pdf+ocr" and not has_text_number):
+                fields, result["review_fields"] = verified_scan(
+                    fields, text, alternate, result["review_fields"], certificate_path
+                )
             if uncertain_names(fields.get("inventors")):
                 result["review_fields"] += ("inventors",)
                 fields["inventors"] = None
