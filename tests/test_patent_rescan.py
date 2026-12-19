@@ -44,6 +44,12 @@ class PatentRescanTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
+    def drop(self, window, files):
+        window._process_dropped_files(files)
+        self.assertTrue(window.scan_thread.wait(5000))
+        QApplication.processEvents()
+        self.assertIsNone(window.scan_thread)
+
     def refresh(self):
         self.window._refresh_database()
         self.assertTrue(self.window.scan_thread.wait(5000))
@@ -56,7 +62,7 @@ class PatentRescanTests(unittest.TestCase):
         self.db.upsert_patent(title="保留", file_path=path.name, patent_number=" ", grant_number=CN)
         original = self.db.get_all_patents()
         self.refresh()
-        self.window._process_dropped_files([str(path)])
+        self.drop(self.window, [str(path)])
         self.assertEqual(self.info.call_count, 2)
         for call in self.info.call_args_list:
             self.assertIn("专利详情 → 补识专利号", call.args[2])
@@ -92,7 +98,7 @@ class PatentRescanTests(unittest.TestCase):
         self.db.upsert_patent(title="旧记录", grant_number="cn 100000001 Ｂ")
         incoming = self.root.parent / "new.pdf"
         incoming.write_bytes(b"new")
-        self.window._process_dropped_files([str(incoming)])
+        self.drop(self.window, [str(incoming)])
         self.assertIn(CN, self.warning.call_args.args[2])
         self.assertFalse((self.root / incoming.name).exists())
         self.assertEqual(incoming.read_bytes(), b"new")
@@ -108,13 +114,13 @@ class PatentRescanTests(unittest.TestCase):
             return self.read.return_value
 
         self.read.side_effect = replace
-        self.window._process_dropped_files([str(incoming)])
+        self.drop(self.window, [str(incoming)])
         self.assertIn("变更", self.warning.call_args.args[2])
         self.assertFalse((self.root / incoming.name).exists())
         self.assertFalse(self.db.get_all_patents())
         self.read.side_effect = None
         self.read.reset_mock()
-        self.window._process_dropped_files([str(incoming), str(incoming)])
+        self.drop(self.window, [str(incoming), str(incoming)])
         self.read.assert_called_once()
         self.assertEqual((self.root / incoming.name).read_bytes(), b"replacement")
         self.assertEqual([r["patent_number"] for r in self.db.get_all_patents()], [ZL])

@@ -126,7 +126,7 @@ def ocr_mode():
 
 
 def ocr_pdf_page(pdf_path: str, page_num: int = 0, *, cloud_config=None) -> str:
-    """仅手动触发可以使用设置中指定的云端引擎。"""
+    """默认本机识别。手动确认或导入已授权时，调用方显式传入云端配置。"""
     if cloud_config is None:
         from core.local_ocr import local_ocr_page
         return local_ocr_page(pdf_path, page_num)

@@ -301,7 +301,7 @@ class Database:
                 AND NOT EXISTS (SELECT 1 FROM papers WHERE id = 0)
             """, (pdf_file_id,))
 
-    def save_import(self, pdf, *, paper_id=None, fields=None, replace_path=None) -> int:
+    def save_import(self, pdf, *, paper_id=None, fields=None, replace_path=None, created=None) -> int:
         """一并保存文献和附件。网络解析及文件读取在进入事务前完成。"""
         with self.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -325,8 +325,14 @@ class Database:
                 if existing and titles_conflict(fields.get("title"), existing["title"]):
                     fields = dict(fields, doi=None, source="review", confidence=0)
                     pdf = dict(pdf, parse_status="needs_review")
+                elif existing:
+                    paper_id = existing["id"]
             if paper_id is None:
                 paper_id = self.upsert_paper(**fields, preserve_existing=True, connection=conn)
+                # 只返回本事务新增的记录快照，不把并发导入的已有记录交给后续自动核对。
+                if created is not None:
+                    conn.row_factory = sqlite3.Row
+                    created.update(dict(conn.execute("SELECT * FROM papers WHERE id=?", (paper_id,)).fetchone()))
             if pdf is not None:
                 pdf_id = self.upsert_pdf_file(**pdf, connection=conn)
                 if replace_path and replace_path != pdf["path"]:
@@ -739,14 +745,18 @@ class Database:
                     return cn
         return None
 
-    def import_patent(self, **fields) -> tuple[Optional[int], Optional[str]]:
+    def import_patent(self, *, created=None, **fields) -> tuple[Optional[int], Optional[str]]:
         """复制前的预检不能排除并发导入，插入前在同一事务内复查。"""
         with self.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             duplicate = self.existing_patent_number(fields, connection=conn)
             if duplicate:
                 return None, duplicate
-            return self.upsert_patent(**fields, connection=conn), None
+            pid = self.upsert_patent(**fields, connection=conn)
+            if created is not None:
+                conn.row_factory = sqlite3.Row
+                created.update(dict(conn.execute("SELECT * FROM patents WHERE id=?", (pid,)).fetchone()))
+            return pid, None
 
     def upsert_patent(self, title: str = None, patent_type: str = '发明',
                       patent_number: str = None, grant_number: str = None,

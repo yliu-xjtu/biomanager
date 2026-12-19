@@ -134,7 +134,7 @@ class LibraryWindowTests(unittest.TestCase):
         entered, release = Event(), Event()
         w = self.window
 
-        def process(db, path, rel_path):
+        def process(db, path, rel_path, *, session=None):
             entered.set()
             release.wait(5)
             return db.upsert_paper(title=rel_path)

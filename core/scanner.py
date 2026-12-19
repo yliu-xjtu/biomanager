@@ -241,7 +241,7 @@ def _candidate_conflicts(local: Dict, doi: str | None, candidate: Dict, lookup) 
                                for title in (local["title"], candidate.get("title"))))
 
 
-def _paper_metadata(meta: Dict, filename: str, lookup=None) -> Tuple[Dict, str]:
+def _paper_metadata(meta: Dict, filename: str, lookup=None, *, services=None) -> Tuple[Dict, str]:
     """只自动采纳能和本地题录、已有论文相互印证的结果。"""
     from config import DOI_MATCH_THRESHOLD
     from core.doi import valid_doi
@@ -255,6 +255,8 @@ def _paper_metadata(meta: Dict, filename: str, lookup=None) -> Tuple[Dict, str]:
     local_doi = fields["doi"] = valid_doi(fields["doi"])
     existing = lookup(local_doi) if local_doi and lookup else None
     uncertain = meta.get("doi_uncertain") or (meta.get("doi") and not local_doi)
+    resolved = None
+    conflict = False
     if meta.get("local_ocr"):
         # 扫描件中数字、字母容易混淆。OCR 的 DOI 仅作手动核对候选，不作自动归并键。
         fields.update(doi=None, source="review")
@@ -272,6 +274,7 @@ def _paper_metadata(meta: Dict, filename: str, lookup=None) -> Tuple[Dict, str]:
     elif existing:
         status = "success"
     else:
+        resolved = {}
         try:
             doi, confidence, source, candidate = resolve_doi(fields.copy())
         except Exception as exc:
@@ -284,7 +287,17 @@ def _paper_metadata(meta: Dict, filename: str, lookup=None) -> Tuple[Dict, str]:
         if (doi and not conflict and confidence >= DOI_MATCH_THRESHOLD
                 and source in ("auto", "doi_lookup")):
             fields["doi"] = doi
+            resolved = candidate
             for key in ("title", "authors", "year", "venue", "url", "volume", "issue", "pages"):
+                if services and key == "authors" and fields[key] and candidate.get(key):
+                    # 旧流程的索引结果也要保留本地署名的顺序，不以缩写或其他人覆盖。
+                    from core.smart_review import _names
+                    before, after = _names(fields[key]), _names(candidate[key])
+                    if before and after[:len(before)] != before:
+                        if before[:len(after)] != after:
+                            services.problem("公开题录与原件的作者顺序或姓名不一致")
+                            services.offer(key, candidate[key])
+                        continue
                 if candidate.get(key):
                     fields[key] = candidate[key]
             status = "success"
@@ -300,6 +313,27 @@ def _paper_metadata(meta: Dict, filename: str, lookup=None) -> Tuple[Dict, str]:
         fields["source"] = source
         fields["confidence"] = confidence
 
+    if services and not existing and not (lookup and fields["doi"] and lookup(fields["doi"])):
+        from core.import_paper import improve_paper
+        from core.smart_review import issues
+
+        if uncertain or conflict:
+            services.problem("题名或 DOI 有冲突，未自动关联")
+        else:
+            services.set_index(meta, resolved)
+            services.changes = improve_paper(meta, fields.copy(), services)
+            fields.update(services.changes)
+        services.issues = issues(fields)
+        if services.solo_verified:
+            services.issues.pop("authors", None)
+        if services.reasons or services.issues:
+            if status != "needs_ocr":
+                status = "needs_review"
+        elif services.changes or services.solo_verified:
+            status = "success"
+    elif services and existing and not fields["doi"]:
+        services.problem("同一 DOI 对应不同题名，请核对 PDF 关联")
+
     fields["title"] = fields["title"] or filename
     fields["authors"] = normalize_authors(fields["authors"] or "") or None
     fields["venue"] = normalize_venue(fields["venue"] or "") or None
@@ -313,10 +347,11 @@ def _paper_metadata(meta: Dict, filename: str, lookup=None) -> Tuple[Dict, str]:
     return fields, status
 
 
-def import_paper(db, path: str, rel_path: str) -> Optional[int]:
+def import_paper(db, path: str, rel_path: str, *, session=None) -> Optional[int]:
     """扫描和拖入共用。返回新增/更新的论文 ID，内容未变化则返回 None。"""
     from core.doi import valid_doi
     from core.extractor import extract_metadata_from_pdf, needs_ocr
+    from core.import_services import ChangedFile, DetectedCertificate, Services, check_paper_page
     from core.resolver import titles_conflict
 
     info = get_file_info(path)
@@ -362,9 +397,22 @@ def import_paper(db, path: str, rel_path: str) -> Optional[int]:
             info["parse_status"] = status
             return db.save_import(info, paper_id=linked["id"])
 
-        fields, info["parse_status"] = _paper_metadata(meta, info["filename"], db.get_paper_by_doi)
-        return db.save_import(info, fields=fields)
+        services = Services(session, "paper", path, info["sha256"]) if session and session.options.enabled else None
+        if session:
+            # 即使名为 scan.pdf，也不得把证书全文发给论文检索服务或大模型。
+            check_paper_page(meta.get("text"), info["sha256"])
+        fields, info["parse_status"] = _paper_metadata(meta, info["filename"], db.get_paper_by_doi,
+                                                       services=services)
+        if services:
+            services.check(db)
+        created = {} if services else None
+        pid = db.save_import(info, fields=fields, created=created)
+    except (ChangedFile, DetectedCertificate):
+        raise
     except Exception as exc:
         info.update(parse_status="failed", parse_error=str(exc)[:500])
         db.upsert_pdf_file(**info)
         raise
+    if services and created:
+        services.finish(created, rel_path, services.changes, services.issues)
+    return pid
