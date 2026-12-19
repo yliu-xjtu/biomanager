@@ -25,6 +25,7 @@ venv/
 ENV/
 env/
 .venv/
+.venv-build/
 
 # IDE
 .idea/
@@ -56,6 +57,7 @@ dist/*.db
 # PyInstaller
 *.manifest
 *.spec
+!build.spec
 
 # OS files
 .DS_Store

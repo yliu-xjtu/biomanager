@@ -226,6 +226,29 @@ class AttachmentTests(unittest.TestCase):
         with self.db.connection() as conn:
             self.assertEqual(conn.execute("SELECT * FROM annotations").fetchall(), [("missing.pdf", "外部标注")])
 
+    def test_invalid_windows_names_are_ignored_but_inaccessible_bindings_block_relink(self):
+        self.link()
+        item = find_missing(self.db)[0]
+        self.db.upsert_patent(title="另一条记录", file_path="legacy.pdf")
+        original_stat = Path.stat
+
+        def stat(path, *args, **kwargs):
+            if path.name == "legacy.pdf":
+                raise error
+            return original_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", stat):
+            for code in (123, 206):
+                with self.subTest(winerror=code):
+                    error = OSError("Invalid legacy filename")
+                    error.winerror = code
+                    plan = prepare_relink(self.db, item, self.target)
+                    self.assertTrue(plan.match)
+            error = PermissionError("Access denied")
+            with self.assertRaises(PermissionError):
+                apply_relink(self.db, plan)
+        self.assertIsNotNone(self.db.get_pdf_by_path("old.pdf"))
+
     def test_invalid_legacy_paths_do_not_block_other_relinks_or_their_own_repair(self):
         self.link("missing.pdf")
         self.db.upsert_patent(title="超长文件名", file_path="x" * 300 + ".pdf")

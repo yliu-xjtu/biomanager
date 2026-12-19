@@ -1,0 +1,64 @@
+name: Desktop builds
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS-Apple-Silicon
+            runner: macos-15
+            arch: arm64
+            package: BioManager-macOS-arm64.dmg
+          - name: macOS-Intel
+            runner: macos-15-intel
+            arch: x64
+            package: BioManager-macOS-x86_64.dmg
+          - name: Windows-x64
+            runner: windows-2025
+            arch: x64
+            package: BioManager.exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Test library and user interface
+        env:
+          BIOMANAGER_DATA_DIR: ${{ runner.temp }}/BioManager-tests
+        run: python -m unittest discover -s tests -v
+      - name: Build and launch the packaged application
+        run: python tools/build_desktop.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: BioManager-${{ matrix.name }}
+          path: |
+            dist/${{ matrix.package }}
+            dist/${{ matrix.package }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

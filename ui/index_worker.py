@@ -106,6 +106,8 @@ class IndexWorker(QThread):
 
     def _read_pdf(self, pdf, index, name):
         path = attachment_path(self.root_dir, pdf["path"])
+        if path is None:
+            raise ValueError("其他系统的绝对路径，请重新定位附件")
         before = path.stat()
         # 复制或还原文件可能保留原有的时间戳和大小。仅为待建索引的附件复核内容。
         if len(pdf["sha256"]) == 64 and compute_sha256(path) != pdf["sha256"].lower():

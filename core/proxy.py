@@ -2,9 +2,9 @@
 代理配置模块
 支持 SOCKS5, SOCKS4, HTTP 代理
 """
-import os
-import json
 import logging
+
+from core.settings import read_preferences
 
 logger = logging.getLogger(__name__)
 
@@ -19,22 +19,7 @@ _proxy_config = {
 
 def load_proxy_settings():
     """从配置文件加载代理设置"""
-    global _proxy_config
-    config_path = 'preferences.json'
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                settings = json.load(f)
-                _proxy_config = {
-                    'enabled': settings.get('proxy_enabled', False),
-                    'host': settings.get('proxy_host', '127.0.0.1'),
-                    'port': settings.get('proxy_port', '1080'),
-                    'type': settings.get('proxy_type', 'SOCKS5')
-                }
-                if _proxy_config['enabled']:
-                    logger.info(f"Proxy loaded: {_proxy_config['type']}://{_proxy_config['host']}:{_proxy_config['port']}")
-        except Exception as e:
-            logger.error(f"Failed to load proxy settings: {e}")
+    apply_proxy_settings(read_preferences())
 
 
 def apply_proxy_settings(settings: dict):
@@ -47,7 +32,7 @@ def apply_proxy_settings(settings: dict):
         'type': settings.get('proxy_type', 'SOCKS5')
     }
     if _proxy_config['enabled']:
-        logger.info(f"Proxy applied: {_proxy_config['type']}://{_proxy_config['host']}:{_proxy_config['port']}")
+        logger.info("Proxy enabled")
     else:
         logger.info("Proxy disabled")
 

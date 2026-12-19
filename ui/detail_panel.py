@@ -4,6 +4,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QFormLayout, QLineEdit,
                                 QListWidgetItem, QDialog, QInputDialog, QDialogButtonBox,
                                 QStyle)
 from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import QSizePolicy
 from typing import Dict
 import logging
 
@@ -122,6 +124,25 @@ class AuthorsDialog(QDialog):
         return '; '.join(self.authors)
 
 
+class AttachmentLabel(QLabel):
+    """在有限的单行内保留文件名和目录开头，悬停可以查看完整路径。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(text)
+
+    def paintEvent(self, event):
+        text = self.fontMetrics().elidedText(self.text(), Qt.ElideMiddle, self.width())
+        with QPainter(self) as painter:
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(self.rect(), Qt.AlignLeft | Qt.AlignVCenter, text)
+
+
 class DetailPanel(QWidget):
     data_changed = Signal(dict)
     
@@ -149,10 +170,8 @@ class DetailPanel(QWidget):
         self.open_btn.clicked.connect(self._open_pdf)
         file_info.addWidget(self.open_btn)
         
-        self.filepath_label = QLabel("")
-        self.filepath_label.setStyleSheet("font-size: 12px; color: #333;")
-        self.filepath_label.setWordWrap(True)
-        self.filepath_label.setMaximumWidth(600)
+        self.filepath_label = AttachmentLabel()
+        self.filepath_label.setStyleSheet("font-size: 12px;")
         file_info.addWidget(self.filepath_label, 1)
         
         layout.addLayout(file_info)
@@ -448,7 +467,7 @@ class DetailPanel(QWidget):
             self.parsed_data = None
 
     def _clear_fields(self):
-        self.filepath_label.clear()
+        self.filepath_label.setText("")
         for edit in [self.title_edit, self.authors_edit, self.year_edit, 
                      self.venue_edit, self.doi_edit, self.url_edit,
                      self.volume_edit, self.issue_edit, self.pages_edit,

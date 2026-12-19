@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QMessageBox
 
 def open_local_path(parent, path, *, containing_folder=False):
     if not path:
-        QMessageBox.warning(parent, "无法打开", "此条目尚未关联文件。")
+        QMessageBox.warning(parent, "无法打开", "此条目尚未关联本机可用的文件。跨系统迁移后，请到“工具 → 文献库检查”重新定位附件。")
         return
 
     target = os.path.abspath(path)

@@ -1,29 +1,24 @@
-import logging
 import base64
-import requests
 import json
-import os
+import logging
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+import requests
+
+from core.settings import read_preferences
+
 logger = logging.getLogger(__name__)
 
 def get_ocr_config():
     """从preferences.json获取OCR配置，如果没有则回退到config.py"""
-    # 优先从preferences.json读取
-    config_path = 'preferences.json'
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                settings = json.load(f)
-            ocr_engines = settings.get('ocr_engines', {})
-            current = ocr_engines.get('current', {})
-            url = current.get('url', '').strip()
-            key = current.get('key', '').strip()
-            if url and key:
-                return url, key
-        except Exception as e:
-            logger.warning(f"Failed to read preferences.json: {e}")
-    
+    try:
+        current = read_preferences().get('ocr_engines', {}).get('current', {})
+        url = current.get('url', '').strip()
+        key = current.get('key', '').strip()
+        if url and key:
+            return url, key
+    except AttributeError:
+        logger.warning("OCR 配置格式不正确")
+
     # 回退到config.py
     try:
         import config
@@ -40,15 +35,12 @@ def ocr_pdf_page(pdf_path: str, page_num: int = 0) -> str:
 
     try:
         import fitz
-        doc = fitz.open(pdf_path)
-        if page_num >= len(doc):
-            doc.close()
-            return f"[OCR Error] 页码超出范围 (共 {len(doc)} 页)"
-
-        page = doc[page_num]
-        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
-        img_bytes = pix.tobytes()
-        doc.close()
+        with fitz.open(pdf_path) as doc:
+            if not 0 <= page_num < len(doc):
+                return f"[OCR Error] 页码超出范围 (共 {len(doc)} 页)"
+            page = doc[page_num]
+            pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
+            img_bytes = pix.tobytes()
 
         img_base64 = base64.b64encode(img_bytes).decode('ascii')
 
@@ -62,7 +54,6 @@ def ocr_pdf_page(pdf_path: str, page_num: int = 0) -> str:
             "fileType": 1
         }
 
-        logger.info(f"调用OCR API: {ocr_url}")
         from core.proxy import get_proxies
         proxies = get_proxies()
         response = requests.post(
@@ -76,10 +67,9 @@ def ocr_pdf_page(pdf_path: str, page_num: int = 0) -> str:
         logger.info(f"OCR响应状态码: {response.status_code}")
 
         if response.status_code != 200:
-            return f"[OCR Error] HTTP {response.status_code}: {response.text[:200]}"
+            return f"[OCR Error] HTTP {response.status_code}，请检查服务配置或稍后重试"
 
         result = response.json()
-        logger.info(f"OCR响应内容: {json.dumps(result, ensure_ascii=False)[:500]}")
 
         if "result" in result:
             texts = []
@@ -90,23 +80,23 @@ def ocr_pdf_page(pdf_path: str, page_num: int = 0) -> str:
             if texts:
                 return "\n\n".join(texts)
             return "[OCR Warning] 未识别到文本"
-        elif "error" in result:
-            return f"[OCR Error] {result['error']}"
-        else:
-            return f"[OCR Result] {json.dumps(result, ensure_ascii=False)[:300]}"
+        if "error" in result:
+            return "[OCR Error] OCR 服务返回错误，请检查服务配置"
+        return "[OCR Warning] OCR 响应格式不受支持"
 
     except requests.exceptions.Timeout:
         logger.error("OCR请求超时")
         return "[OCR Error] 请求超时 (60秒)"
-    except requests.exceptions.RequestException as e:
-        logger.error(f"OCR网络请求失败: {e}")
-        return f"[OCR Error] 网络请求失败: {str(e)}"
-    except json.JSONDecodeError as e:
-        logger.error(f"OCR响应解析失败: {e}")
-        return f"[OCR Error] 响应解析失败: {str(e)}"
-    except Exception as e:
-        logger.error(f"OCR处理失败: {e}")
-        return f"[OCR Error] {str(e)}"
+    except json.JSONDecodeError:
+        logger.error("OCR响应解析失败")
+        return "[OCR Error] 服务未返回有效的 JSON"
+    except requests.exceptions.RequestException as exc:
+        # 网络异常中可能包含认证参数、代理地址或完整的服务 URL。
+        logger.error("OCR网络请求失败：%s", type(exc).__name__)
+        return "[OCR Error] 网络请求失败，请检查连接和代理设置"
+    except Exception as exc:
+        logger.error("OCR处理失败：%s", type(exc).__name__)
+        return "[OCR Error] 无法识别文件，请检查文件及服务配置"
 
 def extract_text_via_ocr(pdf_path: str, page_num: int = 0) -> str:
     return ocr_pdf_page(pdf_path, page_num)

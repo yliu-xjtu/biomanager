@@ -1,9 +1,9 @@
-import json
-import os
-import requests
 import logging
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+import requests
+
+from core.settings import read_preferences
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_PROMPT = """这是一篇论文的文本内容，请你从中提取以下信息：
@@ -21,14 +21,7 @@ DEFAULT_PROMPT = """这是一篇论文的文本内容，请你从中提取以下
 如果某项信息无法识别，请在该行写"未知"。"""
 
 def load_settings():
-    config_path = 'preferences.json'
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            pass
-    return {'use_llm': False, 'api_url': '', 'api_key': ''}
+    return read_preferences() or {'use_llm': False, 'api_url': '', 'api_key': ''}
 
 def parse_with_llm(text: str) -> dict:
     settings = load_settings()
@@ -64,10 +57,10 @@ def parse_with_llm(text: str) -> dict:
             content = result.get('choices', [{}])[0].get('message', {}).get('content', '')
             return _parse_llm_response(content)
         else:
-            logger.error(f"LLM API error: {response.status_code} {response.text}")
+            logger.error("LLM API error: HTTP %s", response.status_code)
             return None
     except Exception as e:
-        logger.error(f"LLM request failed: {e}")
+        logger.error("LLM request failed: %s", type(e).__name__)
         return None
 
 def _parse_llm_response(content: str) -> dict:

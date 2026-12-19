@@ -108,8 +108,8 @@ class Database:
                 previous = papers.get(row[id_col])
                 if previous is not None:
                     # 仅多附件时检查文件是否存在，避免改名后仍指向已失效路径。
-                    path = previous["file_path"]
-                    if path and os.path.isfile(attachment_path(root, path)):
+                    path = attachment_path(root, previous["file_path"]) if previous["file_path"] else None
+                    if path and path.is_file():
                         continue
                 record = dict(zip(fields, row))
                 if not record["file_name"] and record["file_path"]:

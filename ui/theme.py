@@ -3,12 +3,12 @@
 """
 
 LIGHT_THEME = """
-QMainWindow, QDialog {
+QMainWindow, QDialog, QScrollArea {
     background-color: #f5f5f5;
     color: #333333;
 }
 QWidget {
-    font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+    font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", "Noto Sans CJK SC", sans-serif;
     color: #333333;
 }
 QTableView {
@@ -158,13 +158,13 @@ QProgressBar::chunk {
 """
 
 DARK_THEME = """
-QMainWindow, QDialog {
+QMainWindow, QDialog, QScrollArea {
     background-color: #1e1e1e;
     color: #e0e0e0;
 }
 QWidget {
     color: #e0e0e0;
-    font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+    font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", "Noto Sans CJK SC", sans-serif;
 }
 QTableView {
     background-color: #252526;

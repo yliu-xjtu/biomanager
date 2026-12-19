@@ -53,6 +53,8 @@ _IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 def _missing_reason(root, path):
     try:
         target = attachment_path(root, path)
+        if target is None:
+            return '其他系统的绝对路径，请重新定位附件'
         if target.is_file():
             return None
         return "路径不是文件" if target.exists() else "文件不存在"
@@ -145,10 +147,16 @@ def _registered_pdf(conn, root, target):
         if not path or "\x00" in path:
             continue
         try:
-            candidate = attachment_path(root, path).stat()
+            saved = attachment_path(root, path)
+            if saved is None:
+                continue
+            candidate = saved.stat()
         except OSError as exc:
             # 旧库中的无效路径不可能与目标文件相同。权限等其他错误仍需停止操作。
-            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG) or getattr(exc, "winerror", None) == 206:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                continue
+            # Windows 对过长的文件名可能返回 ERROR_INVALID_NAME 或 ERROR_FILENAME_EXCED_RANGE。
+            if getattr(exc, "winerror", None) in (123, 206):
                 continue
             raise
         if os.path.samestat(candidate, target_stat):
@@ -180,7 +188,10 @@ def _prepare(conn, db, item, new_path):
     records, ids = _records(conn, item)
     if not _missing_reason(root, item.path):
         raise ValueError("原附件已恢复，无需重新定位。")
-    target = attachment_path(root, new_path).absolute()
+    target = attachment_path(root, new_path)
+    if target is None:
+        raise ValueError('请选择本机上的文件。')
+    target = target.absolute()
     if not target.is_file():
         raise ValueError("所选文件不存在或不是普通文件。")
     state = _file_state(target)
