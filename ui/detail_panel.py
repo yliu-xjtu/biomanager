@@ -348,6 +348,7 @@ class DetailPanel(QWidget):
         ocr_layout.setSpacing(6)
         
         self.ocr_result = QTextEdit()
+        self.ocr_result.setAcceptRichText(False)
         self.ocr_result.setPlaceholderText("点击“触发OCR”自动识别，或粘贴文本后点击“解析并应用”")
         self.ocr_result.setMaximumHeight(100)
         ocr_layout.addWidget(self.ocr_result)
@@ -362,11 +363,21 @@ class DetailPanel(QWidget):
         self.parse_btn = QPushButton("解析并应用")
         self.parse_btn.setMinimumHeight(24)
         self.parse_btn.clicked.connect(self._parse_manual_text)
-        self.parse_btn.setToolTip("解析文本并自动应用到表单字段")
+        self.parse_btn.setToolTip("只自动补充空白字段，已有内容可在“核对识别结果”中选择替换")
         ocr_btn_layout.addWidget(self.parse_btn)
-        
+        self.ocr_review_btn = QPushButton("核对识别结果…")
+        self.ocr_review_btn.setToolTip("比较当前值和识别结果，逐项勾选要采用的字段。不会再次联网。")
+        self.ocr_review_btn.setEnabled(False)
+        self.ocr_review_btn.clicked.connect(self._review_ocr_result)
+        ocr_btn_layout.addWidget(self.ocr_review_btn)
         ocr_btn_layout.addStretch(1)
         ocr_layout.addLayout(ocr_btn_layout)
+        self.ocr_hint = QLabel()
+        self.ocr_hint.setTextFormat(Qt.PlainText)
+        self.ocr_hint.setWordWrap(True)
+        self.ocr_hint.hide()
+        ocr_layout.addWidget(self.ocr_hint)
+        self.ocr_result.textChanged.connect(self._ocr_text_changed)
         ocr_group.setLayout(ocr_layout)
         layout.addWidget(ocr_group)
         
@@ -406,6 +417,8 @@ class DetailPanel(QWidget):
         layout.addLayout(action_layout)
         
         self.status_label = QLabel("")
+        self.status_label.setTextFormat(Qt.PlainText)
+        self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("font-size: 12px;")
         layout.addWidget(self.status_label)
     
@@ -528,11 +541,27 @@ class DetailPanel(QWidget):
             return
         
         start_ocr(self, self.current_paper)
+        if self.ocr_in_progress:
+            self._ocr_revision = self.ocr_result.document().revision()
+
+    def _ocr_text_changed(self):
+        # 任何编辑都会使已解析的作者等候选失效。核对时只在本机重读新文本。
+        self.parsed_data = None
+        self.ocr_hint.hide()
+        text = self.ocr_result.toPlainText().strip()
+        self.ocr_review_btn.setEnabled(bool(
+            self.current_paper and not self.ocr_in_progress and text and not text.startswith("[OCR ")
+        ))
 
     @Slot()
     def _on_ocr_finished(self):
         result = finish_ocr(self, self.current_paper)
         if result is None:
+            self._ocr_text_changed()
+            return
+        if self.ocr_result.document().revision() != self._ocr_revision:
+            self._ocr_text_changed()
+            self.status_label.setText("识别期间文本已编辑，保留当前输入。")
             return
         self.ocr_result.setPlainText(result)
         
@@ -569,14 +598,28 @@ class DetailPanel(QWidget):
         return None
 
     def _parse_ocr_text(self, *, manual=False):
+        if self.ocr_in_progress or not self.current_paper:
+            return
         text = self.ocr_result.toPlainText().strip()
-        if not text:
+        if not text or text.startswith("[OCR "):
             self.status_label.setText("请先在文本框中输入或粘贴内容")
             self.status_label.setStyleSheet("color: orange;")
             return
         
+        target, db = self.current_paper, self.db
+        revision = self.ocr_result.document().revision()
+
+        def unchanged():
+            return (target is self.current_paper and db is self.db
+                    and revision == self.ocr_result.document().revision())
+
         settings = self._confirm_llm() if manual else None
-        self.parsed_data = self._extract_from_ocr(text, llm_settings=settings)
+        if not unchanged():
+            return
+        parsed = self._extract_from_ocr(text, llm_settings=settings)
+        if not unchanged():
+            return
+        self.parsed_data = parsed
         
         if self.current_paper and self.parsed_data and any(self.parsed_data.values()):
             # 自动应用解析结果
@@ -599,71 +642,133 @@ class DetailPanel(QWidget):
         self.status_label.setText(f"BibTeX Key 已更新: {new_key}")
         self.status_label.setStyleSheet("color: green;")
     
-    def _apply_ocr_result(self):
-        """OCR 自动回填仅限空白字段，不替换人工输入或已录入 DOI。"""
+    def _ocr_changes(self, form):
+        """自动补空和手动核对走相同的身份检查，当前表单优先于已保存的显示值。"""
         from core.doi import valid_doi
         from core.metadata import clean_fields
         from core.resolver import titles_conflict
 
-        values = clean_fields(self.parsed_data or {}, ("title", "authors", "year", "venue", "doi", "url"))
+        values = clean_fields(self.parsed_data or {}, ("authors", "title", "year", "venue", "doi", "url"))
+        doi = values.get("doi")
+        if doi:
+            for origin in (form, self._baseline):
+                if origin["doi"].strip() and (valid_doi(origin["doi"]) or "").casefold() != doi.casefold():
+                    raise ValueError("识别的 DOI 与当前论文不符，请检查原文。")
+            if self.db:
+                other = self.db.get_paper_by_doi(doi)
+                if other and other["id"] != self.current_paper["id"]:
+                    raise ValueError(f"识别的 DOI 已属于论文 #{other['id']}，请先核实附件。")
+            if form["doi"].strip():
+                values.pop("doi")
+        if titles_conflict(form["title"], values.get("title")):
+            raise ValueError("识别的标题与当前论文不符，请检查原文。")
+        return {key: str(value) for key, value in values.items() if form[key].strip() != str(value)}
+
+    def _apply_ocr_result(self):
+        """OCR 自动回填仅限空白字段，不替换人工输入或已录入 DOI。"""
         form = self._form()
-        if (titles_conflict(form["title"], values.get("title")) or
-                (form["doi"].strip() and values.get("doi") and
-                 (valid_doi(form["doi"]) or "").lower() != values["doi"].lower())):
-            self.status_label.setText("识别的标题或 DOI 与当前论文不符，未自动填入")
+        self.ocr_hint.hide()
+        try:
+            values = self._ocr_changes(form)
+        except Exception as exc:
+            self.status_label.setText(str(exc) if isinstance(exc, ValueError) else "无法核对论文，未自动填入。")
             self.status_label.setStyleSheet("color: orange;")
             return
         applied = 0
+        pending = {}
         for key, value in values.items():
             if not form[key].strip() and form[key] == self._baseline[key]:
-                getattr(self, f"{key}_edit").setText(str(value))
+                getattr(self, f"{key}_edit").setText(value)
                 applied += 1
-        self.status_label.setText(f"已补充 {applied} 项，请核对后保存" if applied else "没有可自动补充的空缺字段")
-        self.status_label.setStyleSheet("color: green;" if applied else "color: orange;")
+            else:
+                pending[key] = value
+        if pending:
+            message = f"另有 {len(pending)} 项与表单不同。" if applied else f"有 {len(pending)} 项与表单不同。"
+            if "authors" in pending:
+                from core.names import normalize_authors
+                old = normalize_authors(form["authors"])
+                old_count = old.count(";") + 1 if old else 0
+                count = pending["authors"].count(";") + 1
+                message = (f"识别到 {count} 位作者，表单中有 {old_count} 位。"
+                           if count != old_count else "识别的作者与表单不同。")
+            self.ocr_hint.setText(message + "点击“核对识别结果…”选择要替换的字段。")
+            self.ocr_hint.show()
+        status = "已有值和手动清空的字段已保留。" if pending else "没有可更新的识别字段。"
+        self.status_label.setText(f"已补充 {applied} 项，请核对后保存" if applied else status)
+        self.status_label.setStyleSheet("color: green;" if applied else "")
+
+    def _review_ocr_result(self):
+        """仅比较当前文字与表单。重用已有结果，编辑过的文字仅在本机重算。"""
+        from core.metadata import Suggestion
+        from ui.metadata_dialog import MetadataDialog
+
+        if not self.current_paper or not self._can_review():
+            return
+        target, db, form = self.current_paper, self.db, self._form()
+        revision = self.ocr_result.document().revision()
+        text = self.ocr_result.toPlainText().strip()
+        if not text or text.startswith("[OCR "):
+            return
+        try:
+            if self.parsed_data is None:
+                self.parsed_data = self._extract_from_ocr(text)
+            changes = self._ocr_changes(form)
+            if not changes:
+                self.ocr_hint.hide()
+                self.status_label.setText("没有可更新的识别字段，请检查原文。")
+                return
+            paper = {"id": target["id"], **form}
+            note = "勾选作者将替换整个作者列表，请核对姓名、人数和顺序。" if "authors" in changes else ""
+            dialog = MetadataDialog("ocr", self, form=paper, suggestion=Suggestion(paper, changes, note))
+            try:
+                if dialog.exec() != QDialog.Accepted:
+                    return
+                selected = dialog.updates.get(target["id"], {})
+            finally:
+                dialog.deleteLater()
+            if (self.current_paper is not target or self.db is not db or form != self._form()
+                    or revision != self.ocr_result.document().revision()
+                    or not selected.items() <= self._ocr_changes(form).items()):
+                raise ValueError("论文、表单或识别文字已变更，请重新核对。")
+            for key, value in selected.items():
+                getattr(self, f"{key}_edit").setText(value)
+            self.ocr_hint.hide()
+            self.status_label.setText(f"已应用 {len(selected)} 项到表单，请核对后保存。")
+            self.status_label.setStyleSheet("")
+        except Exception as exc:
+            self.status_label.setText(str(exc) if isinstance(exc, ValueError) else "无法核对识别结果，请重试。")
+            self.status_label.setStyleSheet("color: orange;")
 
     def _extract_from_ocr(self, text: str, *, llm_settings=None) -> Dict:
         from core.extractor import (
             extract_doi_from_text, extract_year_from_text, 
             extract_title_from_ocr, extract_authors_from_ocr,
-            extract_emails_from_ocr, correct_ocr_text
+            extract_emails_from_ocr, extract_venue_from_text, correct_ocr_text
         )
         
         text = correct_ocr_text(text)
         # 文本中的 DOI 是身份校验依据，不能因模型只返回题名和作者就绕过核对。
         doi = extract_doi_from_text(text)
-        result = {'title': None, 'authors': None, 'year': None, 'doi': doi,
-                  'url': f"https://doi.org/{doi}" if doi else None}
-        
+        result = {
+            "doi": doi, "url": f"https://doi.org/{doi}" if doi else None,
+            "title": extract_title_from_ocr(text), "authors": extract_authors_from_ocr(text),
+            "year": extract_year_from_text(text), "venue": extract_venue_from_text(text),
+            "emails": extract_emails_from_ocr(text),
+        }
         if llm_settings:
             from core.llm_parser import parse_with_llm
-            llm_result = parse_with_llm(text, settings=llm_settings)
-            if llm_result:
-                if llm_result.get('title'):
-                    result['title'] = llm_result['title']
-                if llm_result.get('authors'):
-                    result['authors'] = llm_result['authors']
-                if llm_result.get('year'):
-                    result['year'] = llm_result['year']
-                if llm_result.get('venue'):
-                    result['venue'] = llm_result['venue']
-                return result
-        
-        title = extract_title_from_ocr(text)
-        if title:
-            result['title'] = title
-        
-        authors = extract_authors_from_ocr(text)
-        if authors:
-            result['authors'] = authors
-        
-        emails = extract_emails_from_ocr(text)
-        if emails:
-            result['emails'] = emails
-        
-        year = extract_year_from_text(text)
-        if year:
-            result['year'] = year
-        
+            from core.metadata import clean_fields
+            from core.names import author_key
+
+            # 模型只返回部分字段时保留本机结果，不用一个首作者覆盖完整署名。
+            extra = clean_fields(parse_with_llm(text, settings=llm_settings) or {},
+                                 ("title", "authors", "year", "venue"))
+            if result["authors"] and "authors" in extra:
+                local = [author_key(n) for n in result["authors"].split(";")]
+                model = [author_key(n) for n in extra["authors"].split(";")]
+                if len(local) > len(model) and local[:len(model)] == model:
+                    extra.pop("authors")
+            result.update(extra)
         return result
     
     def _infer_publication_type(self, entry_type: str) -> str:
@@ -786,25 +891,32 @@ class DetailPanel(QWidget):
         finally:
             dialog.deleteLater()
 
-    def _review_selected(self, mode):
+    def _review_selected(self, mode, *, papers=None, smart_options=None):
         if not self.db or not self._can_review():
             return
         from core.metadata import prepare_batch
         from ui.metadata_dialog import MetadataDialog
 
         current = self.current_paper
-        papers = self.selected_papers or ([current] if current else [])
+        if papers is None:
+            papers = self.selected_papers or ([current] if current else [])
         if not papers:
             self.status_label.setText("请先选择论文")
             return
         dirty = current["id"] if current and self._form() != self._baseline else None
         try:
             batch = prepare_batch(self.db, (p["id"] for p in papers),
-                                  pdf_rows=papers if mode in ("pdf", "model") else None)
+                                  pdf_rows=papers if mode in ("pdf", "model", "smart") else None)
         except Exception as exc:
             QMessageBox.warning(self, "无法读取论文", str(exc))
             return
         options = {}
+        if mode == "smart":
+            if any(old.get(key) != new.get(key) for old, new in zip(papers, batch.papers)
+                   for key in ("id", "title", "authors", "year", "venue", "doi")):
+                QMessageBox.warning(self, "题录已变化", "请刷新后重新选择核对范围。未联网。")
+                return
+            options["smart_options"] = smart_options
         if mode in ("online", "model"):
             count = sum(p["id"] != dirty for p in batch.papers)
             if not count:
@@ -843,7 +955,11 @@ class DetailPanel(QWidget):
                     self.load_paper(None)
             self.data_changed.emit({"action": "refresh"})
             self.status_label.setText(f"已更新 {len(dialog.updates)} 篇论文")
-            QMessageBox.information(self, "题录已更新", f"操作前的数据库备份已保存到\n{dialog.backup}")
+            if mode == "smart" and hasattr(self.window(), "statusBar"):
+                self.window().statusBar().showMessage(
+                    f"已更新 {len(dialog.updates)} 篇论文。操作前的备份位于 {dialog.backup}")
+            else:
+                QMessageBox.information(self, "题录已更新", f"操作前的数据库备份已保存到\n{dialog.backup}")
         finally:
             dialog.deleteLater()
 

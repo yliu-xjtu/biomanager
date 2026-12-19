@@ -3,6 +3,9 @@ import logging
 from typing import Dict, Tuple, Optional, List
 import fitz
 
+from core.byline import find_byline, plain_header, split_byline
+from core.names import author_key, normalize_authors
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -153,7 +156,17 @@ def extract_metadata_from_pdf(pdf_path: str) -> Dict[str, any]:
             parse_authors = extract_authors_from_ocr if recognized else extract_authors_from_text
             result["title"] = fields.get("title") or title or parse_title(text)
             byline = _author_value(fields.get("authors"), result["title"]) or author
-            result["authors"] = byline or (parse_authors(text) if not layout else None)
+            # 出版社 PDF 的 Author 属性常只存首位。仅在原署名顺序逐字对应时扩展。
+            saved = normalize_authors(byline).split("; ") if byline else []
+            byline_from_page = not saved and not layout
+            if byline_from_page or len(saved) == 1:
+                candidate = parse_authors(text)
+                names = normalize_authors(candidate).split("; ")
+                if byline_from_page or (len(names) > 1 and author_key(names[0])
+                                        and author_key(names[0]) == author_key(saved[0])):
+                    byline = candidate
+                    byline_from_page = True
+            result["authors"] = byline or None
             result["venue"] = fields.get("venue") or (extract_venue_from_text(text) if not layout else None)
             result["year"] = fields.get("year") or (extract_year_from_text(text) if not layout else None)
             for key in ("volume", "issue", "pages", "url"):
@@ -168,7 +181,7 @@ def extract_metadata_from_pdf(pdf_path: str) -> Dict[str, any]:
                 result["local_ocr"] = True
                 result["ocr_fields"] = tuple(k for k in ("title", "authors", "venue", "year", "doi")
                                              if result[k] and not ((k == "title" and title) or
-                                                                   (k == "authors" and author)))
+                                                                   (k == "authors" and author and not byline_from_page)))
             if layout == "zh":
                 result["filename_hints"] = _filename_hints(result, pdf_path, meta)
                 if not result["volume"] and fields.get("year") and fields.get("issue"):
@@ -279,13 +292,30 @@ def _title_and_end(lines: List[str]) -> Tuple[Optional[str], int]:
         if _VENUE.search(line):
             continue
         title = re.sub(r"^(?:title|题目|标题)\s*[:：]\s*", "", line, flags=re.I)
-        if index + 1 < len(lines) and re.search(
-                r"(?::|：|\b(?:of|for|in|to|and|using|on|with|the|by|from|a|an|via))$", title, re.I):
-            continuation = lines[index + 1]
-            if not re.search(r"@|©|^(?:authors?\b|作者)|\bdoi\b|https?://", continuation, re.I):
-                title += " " + continuation
-                index += 1
+        if len(lines) == index + 1 and re.search(r"[,，;；、]", title) and len(split_byline(title)) > 1:
+            # 有些识别片段只有一行完整署名，不能将其误作题名。
+            return None, index - 1
+        if sum(c.isalpha() for c in title) < 3:
+            continue
         minimum = 4 if is_chinese_text(title) else 12
+        if index + 1 < len(lines):
+            authors, position = find_byline(lines, index)
+            if authors and position == index + 1 and len(normalize_authors(authors).split("; ")) > 1:
+                minimum = min(minimum, 7)
+            if authors and index + 1 < position <= index + 4:
+                # 连续题名行有时不以介词结尾，以下一行独立署名作为边界。
+                tail = lines[index + 1:position]
+                if all(len(t) < 150 and not _VENUE.search(t)
+                       and not re.search(r"@|©|doi\b|https?://|[，;；]|^\d|大学|学院", t, re.I) for t in tail):
+                    for part in tail:
+                        title += ("" if is_chinese_text(title) or title.endswith("-") else " ") + part
+                    index = position - 1
+            elif not authors and re.search(
+                    r"(?::|：|\b(?:of|for|in|to|and|using|on|with|the|by|from|a|an|via))$", title, re.I):
+                continuation = lines[index + 1]
+                if not re.search(r"@|©|^(?:authors?\b|作者)|\bdoi\b|https?://", continuation, re.I):
+                    title += " " + continuation
+                    index += 1
         if sum(c.isalpha() for c in title) >= minimum and len(title) <= 350:
             return title, index
     return None, len(lines)
@@ -297,8 +327,11 @@ def extract_title_from_text(text: str) -> Optional[str]:
 
 def _ocr_front(text: str) -> str:
     """去掉扫描件上跨行的会议名、会期以及位于卷期之前的刊头。"""
-    lines = list(_article_lines(text))
+    lines = list(_article_lines(plain_header(correct_ocr_text(text))))
     for i, line in enumerate(lines[:12]):
+        if re.match(r"^journal homepage\s*:", line, re.I):
+            lines = lines[i + 1:]
+            break
         if re.search(r"第\s*\d+\s*卷\s*第\s*\d+\s*期", "".join(lines[max(0, i - 3):i + 1])):
             lines = lines[i + 1:]
             break
@@ -322,6 +355,8 @@ def _ocr_front(text: str) -> str:
         if sum(c.isalpha() for c in line) < 2 or re.search(
                 r"杂志社|^(?:SCIENTIA SINICA|SCIENCE CHINA PRESS|.{0,3}CrossMark)\b", line, re.I):
             continue
+        if re.fullmatch(r"Check for(?: updates)?|updates?|\([A-Za-z]{2,8}", line, re.I):
+            continue
         if clean and clean[-1].endswith(("和", "与", "及", "的", "基于")):
             if re.fullmatch(r"[a-z]{1,2}\.", line):
                 continue
@@ -338,39 +373,16 @@ def extract_title_from_ocr(text: str) -> Optional[str]:
 
 
 def extract_authors_from_text(text: str) -> Optional[str]:
-    lines = list(_front_lines(text))[:15]
-    _, title_end = _title_and_end(lines)
-    for index, line in enumerate(lines):
-        explicit = re.match(r"^(?:authors?|作者)\s*[:：]\s*(.+)", line, re.I)
-        if index <= title_end and not explicit:
-            continue
-        name = explicit.group(1) if explicit else line
-        if _VENUE.search(name) or re.search(
-                r"^contents lists available at|^journal homepage\b|"
-                r"@|https?://|\b(?:university|institute|department|laboratory|received|"
-                r"accepted|published|copyright|doi)\b|大学|学院|研究所|实验室|收稿日期", name, re.I):
-            continue
-        if len(name) > 150 or re.search(YEAR_REGEX, name) or not re.fullmatch(r"[\w\s.,，、;；'’&·*-]+", name):
-            continue
-        if explicit or (is_chinese_text(name) and len(name) <= 30) or 2 <= len(name.split()) <= 10:
-            return name
-    return None
+    lines = list(_front_lines(text))[:65]
+    title, title_end = _title_and_end(lines)
+    authors, _ = find_byline(lines, title_end)
+    if title and is_chinese_text(title) and authors and not is_chinese_text(authors):
+        return None
+    return authors
 
 
 def extract_authors_from_ocr(text: str) -> Optional[str]:
-    front = _ocr_front(text)
-    authors = extract_authors_from_text(front)
-    if authors and not re.search(r"^(?:作者|authors?)\s*[:：]", front, re.I | re.M):
-        # 无署名标记时，排除卷期、题名续行和中英文混杂的脚注碎片。
-        title = extract_title_from_text(front)
-        if re.search(r"\d", authors) or not title:
-            return None
-        if is_chinese_text(authors) and not re.fullmatch(
-                r"[\u3400-\u9fff]{2,4}(?:[、，,;；·\s]+[\u3400-\u9fff]{2,4})*", authors):
-            return None
-        if is_chinese_text(title) and not is_chinese_text(authors):
-            return None
-    return authors
+    return extract_authors_from_text(_ocr_front(text))
 
 
 def extract_emails_from_ocr(text: str) -> List[str]:
@@ -661,7 +673,7 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
     """
     # 自动扫描证书仅在本机识别；上传页面须由用户从详情面板明确触发。
     from core.local_ocr import local_ocr_page as ocr_pdf_page
-    from core.patent_fields import read_form, reconcile, uncertain_names, verified_scan
+    from core.patent_fields import inventor_candidates, read_form, reconcile, uncertain_names, verified_scan
     certificate_path = str(certificate_path)
     result = {
         'type': None,
@@ -710,12 +722,14 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
                 or re.search(r"专利|ZL\s*2|授权公告", text, re.I)):
             form = read_form(certificate_path)
             if not is_patent_certificate(text) and is_patent_certificate(form):
-                text, form = form, ""
+                # 即使全页字段不足以判定证书类型，也可能保留了可供核对的发明人。
+                text, form = form, text
 
         if is_patent_certificate(text):
             result['type'] = 'patent'
             fields = extract_patent_info_from_text(text)
             has_text_number = bool(fields.get("patent_number"))
+            trusted_names = not scanned and bool(fields.get("inventors"))
             alternate = ""
             if scanned:
                 alternate = form
@@ -732,11 +746,14 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
                         fields = {key: value or merged[key] for key, value in fields.items()}
                         result["extraction_method"] = "pdf+ocr"
             if scanned or (result["extraction_method"] == "pdf+ocr" and not has_text_number):
-                fields, result["review_fields"] = verified_scan(
-                    fields, text, alternate, result["review_fields"], certificate_path
+                fields, result["review_fields"], result["inventor_candidates"] = verified_scan(
+                    fields, text, alternate, result["review_fields"], certificate_path, trusted_names=trusted_names
                 )
-            if uncertain_names(fields.get("inventors")):
-                result["review_fields"] += ("inventors",)
+            else:
+                result["inventor_candidates"] = inventor_candidates(text, alternate)
+            names = fields.get("inventors")
+            if uncertain_names(names) or (result["inventor_candidates"] and not names):
+                result["review_fields"] = tuple(sorted(set(result["review_fields"]) | {"inventors"}))
                 fields["inventors"] = None
             result["data"] = fields
 

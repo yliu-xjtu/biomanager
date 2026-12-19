@@ -235,6 +235,9 @@ class MainWindow(QMainWindow):
         self.btn_stop_scan.clicked.connect(self._stop_scan)
         self.btn_stop_scan.hide()
         toolbar.addWidget(self.btn_stop_scan)
+        self.btn_smart = QPushButton("智能识别")
+        self.btn_smart.clicked.connect(self._smart_review)
+        toolbar.addWidget(self.btn_smart)
         
         toolbar.addSpacing(6)
         
@@ -467,6 +470,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction(delete_action)
         
         tools_menu = menubar.addMenu("工具")
+        self.smart_action = QAction("智能识别…", self)
+        self.smart_action.triggered.connect(self._smart_review)
+        tools_menu.addAction(self.smart_action)
         check_action = QAction("文献库检查…", self)
         check_action.triggered.connect(self._show_library_maintenance)
         tools_menu.addAction(check_action)
@@ -1065,6 +1071,14 @@ class MainWindow(QMainWindow):
                 panel.sync_attachment(visible)
         self._applied_filter = filters
         model.update_data(items)
+        self.btn_smart.setVisible(tab != 2)
+        self.smart_action.setEnabled(tab != 2)
+        if tab != 2:
+            reasons = self._list_filter.review_reasons()
+            count = sum(row["id"] in reasons for row in items)
+            self.btn_smart.setText(f"智能识别 ({count})")
+            self.btn_smart.setToolTip("核对作者、题名、年份或期刊存在疑点的论文"
+                                      if tab == 0 else "批量补齐证书中可核实的发明人和专利号")
         unit = ("篇", "项", "个")[tab]
         self.statusBar().showMessage(f"筛选结果: {len(items)} / {len(self._list_filter.items)} {unit}")
 
@@ -1214,6 +1228,63 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("请在论文列表中选择需要规范的条目")
             return
         self.detail_panel._review_selected("format")
+
+    @Slot()
+    def _smart_review(self):
+        tab = self.tab_widget.currentIndex()
+        if tab not in (0, 1) or not self.db or self._library_busy():
+            return
+        if not self._list_filter or not self._list_filter.is_current(self.db, tab):
+            self._refresh_list(tab)
+            self.statusBar().showMessage("文献库已变更，已刷新列表。请重新选择核对范围。")
+            return
+        reasons = self._list_filter.review_reasons()
+        rows = (self.paper_model if tab == 0 else self.patent_model)._data
+        if not any(row["id"] in reasons for row in rows):
+            QMessageBox.information(self, "智能识别", "当前筛选范围未发现明显疑点。仍可在详情中手动核对。")
+            return
+        if tab == 1:
+            self._smart_patent(rows, reasons)
+            return
+        from ui.smart_review import SmartReviewDialog
+
+        panel = self.detail_panel
+        selected = {row["id"] for row in panel.selected_papers}
+        dirty = panel.current_paper["id"] if panel.current_paper and panel._form() != panel._baseline else None
+        dialog = SmartReviewDialog(self, rows, reasons, selected, dirty)
+        try:
+            if dialog.exec() == QDialog.Accepted and dialog.papers:
+                panel._review_selected("smart", papers=dialog.papers, smart_options=dialog.options)
+        finally:
+            dialog.deleteLater()
+
+    def _smart_patent(self, rows, reasons):
+        panel = self.patent_detail_panel
+        from ui.patent_batch import PatentBatchDialog
+
+        current = panel.current_patent
+        dirty = current["id"] if current and panel._form() != panel._baseline else None
+        candidates = [row for row in rows if row["id"] in reasons and row["id"] != dirty]
+        if not candidates:
+            self.statusBar().showMessage("请先保存或撤销当前修改，再核对证书。")
+            return
+        dialog = PatentBatchDialog(self, self.db, candidates)
+        try:
+            dialog.exec()
+            if dialog.updated_ids:
+                if current and current["id"] in dialog.updated_ids and current is panel.current_patent:
+                    panel.load_patent(self.db.get_patent_by_id(current["id"]))
+                self.refresh_patents()
+                self.statusBar().showMessage(f"已备份并更新 {len(dialog.updated_ids)} 项专利。")
+            if dialog.review_id is not None:
+                for index, row in enumerate(self.patent_model._data):
+                    if row["id"] == dialog.review_id:
+                        self.patent_table_view.selectRow(index)
+                        if panel.current_patent and panel.current_patent["id"] == dialog.review_id:
+                            panel.review_inventors()
+                        break
+        finally:
+            dialog.deleteLater()
 
     @Slot()
     def _review_pdf_metadata(self, mode="pdf"):
@@ -1842,7 +1913,53 @@ class MainWindow(QMainWindow):
             self.index_dialog = None
 
 
-class PreferencesDialog(QDialog):
+class _ConfigurationDialog(QDialog):
+    """仅跟踪需要一起校验、一起保存的配置，立即生效的选项不参与比较。"""
+
+    def _add_config_actions(self, layout, notice, fields):
+        self._saved_config = self._configuration()
+        self.config_notice = QLabel(notice)
+        self.config_notice.setWordWrap(True)
+        self.save_btn = QPushButton("保存配置")
+        self.save_btn.clicked.connect(self._save_settings)
+        self.cancel_btn = QPushButton("关闭")
+        self.cancel_btn.setAutoDefault(False)
+        # 用户明确选择“放弃更改”时直接关闭，不再二次确认。
+        self.cancel_btn.clicked.connect(lambda: self.done(QDialog.Rejected))
+
+        actions = QHBoxLayout()
+        actions.addWidget(self.config_notice, 1)
+        actions.addStretch()
+        actions.addWidget(self.save_btn)
+        actions.addWidget(self.cancel_btn)
+        layout.addLayout(actions)
+        for field in fields:
+            signal = field.currentIndexChanged if isinstance(field, QComboBox) else field.textChanged
+            signal.connect(self._update_config_actions)
+        self._update_config_actions()
+
+    def _update_config_actions(self):
+        changed = self._configuration() != self._saved_config
+        self.config_notice.setVisible(changed)
+        self.save_btn.setVisible(changed)
+        self.cancel_btn.setText("放弃更改" if changed else "关闭")
+
+    def reject(self):
+        # Esc 和标题栏关闭都经过此处。关闭按钮则已明确显示执行的操作。
+        if self._configuration() != self._saved_config:
+            action = QMessageBox.question(
+                self, "保存配置", self.config_notice.text() + "关闭前要保存吗？",
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
+            )
+            if action == QMessageBox.Save:
+                self._save_settings()
+                return
+            if action != QMessageBox.Discard:
+                return
+        super().reject()
+
+
+class PreferencesDialog(_ConfigurationDialog):
     ocr_tested = Signal(bool, str)
 
     def __init__(self, parent=None):
@@ -1851,6 +1968,10 @@ class PreferencesDialog(QDialog):
         self.ocr_tested.connect(self._ocr_test_result, Qt.QueuedConnection)
         self._setup_ui()
         self._load_settings()
+        self._add_config_actions(self.layout(), "OCR 或大模型配置尚未保存。", (
+            self.ocr_mode_combo, self.data_dir, self.ocr_model_combo, self.ocr_url_edit, self.ocr_key_edit,
+            self.parse_method_combo, self.api_url_edit, self.model_name, self.api_key_edit,
+        ))
     
     def _setup_ui(self):
         outer = QVBoxLayout(self)
@@ -1890,23 +2011,36 @@ class PreferencesDialog(QDialog):
         self.data_dir_row.addWidget(browse)
         ocr_layout.addRow("语言包目录", self.data_dir_row)
 
+        from core.ocr import JOB_MODELS
+        self.ocr_model_combo = QComboBox()
+        for model in JOB_MODELS:
+            self.ocr_model_combo.addItem(model, model)
+        self.ocr_model_combo.setPlaceholderText("请选择 OCR 模型")
+        ocr_layout.addRow("OCR 模型", self.ocr_model_combo)
         self.ocr_url_edit = QLineEdit()
-        self.ocr_url_edit.setPlaceholderText("复制完整 API_URL，结尾为 /ocr 或 /layout-parsing")
         ocr_layout.addRow("API_URL", self.ocr_url_edit)
         
         self.ocr_key_edit = QLineEdit()
-        self.ocr_key_edit.setPlaceholderText("与该地址配套的 TOKEN，无需输入 token 前缀")
         self.ocr_key_edit.setEchoMode(QLineEdit.Password)
         ocr_layout.addRow("TOKEN", self.ocr_key_edit)
 
+        self.ocr_defaults = ()
+        self.ocr_drafts = {}
         self.ocr_mode_combo.currentIndexChanged.connect(self._show_ocr_mode)
+        self.ocr_url_edit.textChanged.connect(self._show_ocr_mode)
+        self.ocr_url_edit.editingFinished.connect(self._normalize_job_url)
+        # 手工改地址时不要将原服务的密钥发给新主机。
+        self.ocr_url_edit.textEdited.connect(self.ocr_key_edit.clear)
         self.ocr_test_btn = QPushButton("测试 OCR")
         self.ocr_test_btn.clicked.connect(self._test_ocr)
-        self.ocr_examples_btn = QPushButton("获取百度接口示例 ↗")
+        self.ocr_examples_btn = QPushButton("获取令牌 ↗")
         self.ocr_examples_btn.clicked.connect(self._open_paddle_examples)
+        self.ocr_switch_btn = QPushButton()
+        self.ocr_switch_btn.clicked.connect(self._switch_ocr_api)
         ocr_actions = QHBoxLayout()
         ocr_actions.addWidget(self.ocr_test_btn)
         ocr_actions.addWidget(self.ocr_examples_btn)
+        ocr_actions.addWidget(self.ocr_switch_btn)
         ocr_actions.addStretch()
         ocr_layout.addRow("", ocr_actions)
         layout.addWidget(self.ocr_group)
@@ -1961,6 +2095,9 @@ class PreferencesDialog(QDialog):
         exclude_group = QGroupBox("扫描排除文件夹")
         exclude_layout = QVBoxLayout()
         exclude_layout.setSpacing(4)
+        self.exclude_notice = QLabel("添加或移除后立即保存，下次扫描生效。")
+        self.exclude_notice.setWordWrap(True)
+        exclude_layout.addWidget(self.exclude_notice)
         
         self.exclude_list = QListWidget()
         self.exclude_list.setMaximumHeight(60)
@@ -1973,8 +2110,10 @@ class PreferencesDialog(QDialog):
         self.add_exclude_btn.clicked.connect(self._add_exclude_folder)
         exclude_btn_layout.addWidget(self.add_exclude_btn)
         
-        self.remove_exclude_btn = QPushButton("删除")
+        self.remove_exclude_btn = QPushButton("移除")
         self.remove_exclude_btn.setFixedWidth(60)
+        self.remove_exclude_btn.setEnabled(False)
+        self.exclude_list.currentRowChanged.connect(lambda row: self.remove_exclude_btn.setEnabled(row >= 0))
         self.remove_exclude_btn.clicked.connect(self._remove_exclude_folder)
         exclude_btn_layout.addWidget(self.remove_exclude_btn)
         
@@ -1985,19 +2124,6 @@ class PreferencesDialog(QDialog):
         layout.addWidget(exclude_group)
         layout.addStretch()
         
-        # 底部按钮
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-        
-        self.save_btn = QPushButton("保存")
-        self.save_btn.clicked.connect(self._save_settings)
-        btn_layout.addWidget(self.save_btn)
-        
-        self.cancel_btn = QPushButton("取消")
-        self.cancel_btn.clicked.connect(self.reject)
-        btn_layout.addWidget(self.cancel_btn)
-        
-        outer.addLayout(btn_layout)
         area = self.screen().availableGeometry()
         self.setMinimumWidth(min(480, area.width() - 32))
         self.resize(min(640, area.width() - 32), min(680, area.height() - 64))
@@ -2013,45 +2139,98 @@ class PreferencesDialog(QDialog):
         from PySide6.QtGui import QDesktopServices
         QDesktopServices.openUrl(QUrl("https://aistudio.baidu.com/paddleocr/task"))
 
+    def _normalize_job_url(self):
+        from core.ocr import JOB_URL, is_job_url
+
+        if is_job_url(self.ocr_url_edit.text().strip()):
+            self.ocr_url_edit.setText(JOB_URL)
+            self.ocr_url_edit.setCursorPosition(0)
+
+    def _switch_ocr_api(self):
+        from core.ocr import JOB_URL
+
+        # 两个服务的草稿彼此隔离。只保存用户最后选中的配置。
+        jobs = len(self._cloud_settings()) == 3
+        self.ocr_drafts[jobs] = (self.ocr_url_edit.text(), self.ocr_key_edit.text(), self.ocr_defaults)
+        url, key, self.ocr_defaults = self.ocr_drafts.get(not jobs, ("" if jobs else JOB_URL, "", ()))
+        self.ocr_key_edit.setText(key)
+        self.ocr_url_edit.setText(url)
+        self.ocr_url_edit.setCursorPosition(0)
+        self._show_ocr_mode()
+        self._update_config_actions()
+
     def _show_ocr_mode(self):
+        from core.ocr import JOB_URL
+
         cloud = self.ocr_mode_combo.currentData() == "cloud"
+        jobs = len(self._cloud_settings()) == 3
         self.ocr_layout.setRowVisible(self.data_dir_row, not cloud)
+        self.ocr_layout.setRowVisible(self.ocr_model_combo, cloud and jobs)
         self.ocr_layout.setRowVisible(self.ocr_url_edit, cloud)
+        self.ocr_layout.labelForField(self.ocr_url_edit).setText("JOB_URL" if jobs else "API_URL")
+        self.ocr_url_edit.setReadOnly(self.ocr_url_edit.text() == JOB_URL)
         self.ocr_layout.setRowVisible(self.ocr_key_edit, cloud)
+        if self.ocr_defaults and not self.ocr_url_edit.text():
+            self.ocr_url_edit.setPlaceholderText("留空沿用 config.py 中的地址和密钥")
+            self.ocr_key_edit.setPlaceholderText("已在 config.py 中配置")
+        else:
+            self.ocr_url_edit.setPlaceholderText("复制完整 API_URL，结尾为 /ocr 或 /layout-parsing")
+            self.ocr_key_edit.setPlaceholderText(
+                "AI Studio TOKEN，无需输入 bearer 前缀" if jobs else "与该地址配套的 TOKEN，无需输入 token 前缀"
+            )
         self.ocr_examples_btn.setVisible(cloud)
+        self.ocr_switch_btn.setVisible(cloud)
+        self.ocr_switch_btn.setText("改用同步接口" if jobs else "改用百度异步接口")
+        if not cloud:
+            self.ocr_hint.setText("在本机识别中文和英文，OCR 不上传页面。自动导入扫描件也会使用本地 OCR。")
+            return
+        hint = ("复杂版面可选 PaddleOCR-VL，证书文字可选 PP-OCRv6，分栏文档可选 PP-StructureV3。"
+                if jobs else "同步接口的模型由服务端指定。点击“改用百度异步接口”可选模型。")
         self.ocr_hint.setText(
-            "证书文字可选 PP-OCRv6，复杂版面可选 PaddleOCR-VL 或 PP-StructureV3。"
-            "从同一模型的“API 调用示例”复制同步接口地址和令牌。\n"
-            "测试仅发送示例图，手动识别需确认发送首页。自动扫描只在本机识别。"
-            if cloud else "在本机识别中文和英文，OCR 不上传页面。自动导入扫描件也会使用本地 OCR。"
+            hint + "\n测试只发送示例图。手动识别需确认发送首页，自动扫描只在本机识别。"
         )
     
     def _on_method_changed(self, index):
         self.llm_settings.setVisible(index == 1)
+
+    def _exclusions(self):
+        return [self.exclude_list.item(i).text() for i in range(self.exclude_list.count())]
+
+    def _save_exclusions(self, names):
+        # 写入失败时列表和当前选择都保持不变。独立保存，不带上正在输入的密钥。
+        if not _save_preferences(self, {"excluded_folders": names}):
+            self.exclude_notice.setText("保存失败，排除列表保持不变。")
+            return False
+        self._saved_exclusions = names
+        self.exclude_notice.setText("排除列表已保存，下次扫描生效。")
+        return True
     
     def _add_exclude_folder(self):
         """添加排除文件夹"""
-        folder, ok = QInputDialog.getText(self, "添加排除文件夹", 
-            "请输入要排除的文件夹名称（相对于根目录）:\n例如: archive 或 backup/old")
+        folder, ok = QInputDialog.getText(
+            self, "添加排除文件夹", "请输入相对于根目录的文件夹路径，例如 archive 或 backup/old。"
+        )
         if ok and folder.strip():
             folder = folder.strip().replace('\\', '/')
-            # 检查是否已存在
-            for i in range(self.exclude_list.count()):
-                if self.exclude_list.item(i).text() == folder:
-                    QMessageBox.warning(self, "警告", f"文件夹 '{folder}' 已在排除列表中")
-                    return
-            self.exclude_list.addItem(folder)
+            names = self._exclusions()
+            if folder in names:
+                self.exclude_list.setCurrentRow(names.index(folder))
+                return
+            if self._save_exclusions([*names, folder]):
+                self.exclude_list.addItem(folder)
+                self.exclude_list.setCurrentRow(len(names))
     
     def _remove_exclude_folder(self):
-        """删除选中的排除文件夹"""
+        """从扫描排除列表中移除选中项。"""
         current_row = self.exclude_list.currentRow()
         if current_row >= 0:
-            self.exclude_list.takeItem(current_row)
-        else:
-            QMessageBox.warning(self, "警告", "请先选择要删除的文件夹")
+            names = self._exclusions()
+            del names[current_row]
+            if self._save_exclusions(names):
+                self.exclude_list.takeItem(current_row)
     
     def _load_settings(self):
-        from core.ocr import ocr_mode
+        from core.ocr import JOB_URL, get_cloud_config, ocr_mode
 
         settings = read_preferences()
 
@@ -2066,10 +2245,16 @@ class PreferencesDialog(QDialog):
                 self.ocr_key_edit.setText(cloud["key"])
         if isinstance(local, dict) and isinstance(local.get("data_dir"), str):
             self.data_dir.setText(local["data_dir"])
-        if not (self.ocr_url_edit.text() or self.ocr_key_edit.text()) and all(self._cloud_settings()):
+        if not (self.ocr_url_edit.text() or self.ocr_key_edit.text()):
             # 旧版可能只在 config.py 中配置过。避免将其中的密钥复制到 preferences.json。
-            self.ocr_url_edit.setPlaceholderText("留空沿用 config.py 中的地址和密钥")
-            self.ocr_key_edit.setPlaceholderText("已在 config.py 中配置")
+            defaults = get_cloud_config()[:2]
+            if all(defaults):
+                self.ocr_defaults = defaults
+            else:
+                self.ocr_url_edit.setText(JOB_URL)
+        self._normalize_job_url()
+        if len(self._cloud_settings()) == 3 and isinstance(cloud, dict) and cloud.get("model") is not None:
+            self.ocr_model_combo.setCurrentIndex(self.ocr_model_combo.findData(cloud["model"]))
         self.ocr_mode_combo.setCurrentIndex(1 if ocr_mode() == "cloud" else 0)
         self._show_ocr_mode()
         
@@ -2082,8 +2267,9 @@ class PreferencesDialog(QDialog):
         # 加载排除文件夹列表
         self.exclude_list.clear()
         excluded_folders = settings.get('excluded_folders', [])
-        for folder in excluded_folders:
-            self.exclude_list.addItem(folder)
+        if isinstance(excluded_folders, list):
+            self.exclude_list.addItems([name for name in excluded_folders if isinstance(name, str)])
+        self._saved_exclusions = self._exclusions()
         
         self._on_method_changed(self.parse_method_combo.currentIndex())
     
@@ -2125,14 +2311,14 @@ class PreferencesDialog(QDialog):
             QMessageBox.critical(self, "错误", "无法连接大模型服务，请核对配置和网络。")
 
     def _cloud_settings(self):
+        from core.ocr import JOB_URL, is_job_url
+
         url = self.ocr_url_edit.text().strip()
         key = self.ocr_key_edit.text().strip()
-        if not url and not key:
-            try:
-                from config import OCR_API_KEY, OCR_API_URL
-            except ImportError:
-                return "", ""
-            return OCR_API_URL or "", OCR_API_KEY or ""
+        if not url and not key and self.ocr_defaults:
+            url, key = self.ocr_defaults
+        if is_job_url(url):
+            return JOB_URL, key, self.ocr_model_combo.currentData() or ""
         return url, key
 
     def _test_ocr(self):
@@ -2140,9 +2326,9 @@ class PreferencesDialog(QDialog):
         from core.ocr import cloud_config_error, safe_test_failure
 
         cloud = self.ocr_mode_combo.currentData() == "cloud"
-        url, key = self._cloud_settings() if cloud else ("", "")
+        config = self._cloud_settings() if cloud else ()
         preferred = self.data_dir.text().strip()
-        error = cloud_config_error(url, key) if cloud else ""
+        error = cloud_config_error(*config) if cloud else ""
         if error:
             QMessageBox.warning(self, "无法测试", error)
             return
@@ -2159,9 +2345,11 @@ class PreferencesDialog(QDialog):
                         page = doc.new_page(width=300, height=100)
                         page.insert_text((28, 60), "BioManager OCR", fontsize=24)
                         image = page.get_pixmap(dpi=144).tobytes("png")
-                    text = cloud_ocr(image, url, key).strip()
+                    text = cloud_ocr(image, *config).strip()
                     ok = bool(text) and not text.startswith("[OCR ")
-                    if not ok:
+                    if ok and len(config) == 3:
+                        message = f"{config[2]} 已完成异步任务并返回示例图文字。"
+                    elif not ok:
                         message = safe_test_failure(text)
                 else:
                     from core.local_ocr import find_tessdata, test_engine
@@ -2176,7 +2364,7 @@ class PreferencesDialog(QDialog):
                 pass  # 关闭主窗口后 Qt 可能已经销毁了对话框。
 
         self.ocr_group.setEnabled(False)
-        self.ocr_test_btn.setText("测试中…")
+        self.ocr_test_btn.setText("等待任务…" if len(config) == 3 else "测试中…")
         QThreadPool.globalInstance().start(test)
 
     @Slot(bool, str)
@@ -2188,20 +2376,13 @@ class PreferencesDialog(QDialog):
         cloud = self.ocr_mode_combo.currentData() == "cloud"
         if ok:
             message = "在线 OCR 已识别示例图片。" if cloud else "本地 OCR 测试通过，可离线识别中英文。"
-            QMessageBox.information(self, "测试通过", message)
+            QMessageBox.information(self, "测试通过", reason or message)
         elif cloud:
             QMessageBox.warning(self, "在线测试失败", reason or "请检查服务地址、TOKEN 和网络连接。")
         else:
             QMessageBox.warning(self, "本地测试失败", "请检查语言包目录，或清空目录后使用内置语言包。")
 
-    def _save_settings(self):
-        # 收集排除文件夹列表
-        excluded_folders = []
-        for i in range(self.exclude_list.count()):
-            folder = self.exclude_list.item(i).text().strip()
-            if folder:
-                excluded_folders.append(folder)
-        
+    def _configuration(self):
         engines = dict(self.engines)
         engines["mode"] = self.ocr_mode_combo.currentData()
         for name, fields in (
@@ -2210,26 +2391,33 @@ class PreferencesDialog(QDialog):
         ):
             previous = engines.get(name)
             engines[name] = {**(previous if isinstance(previous, dict) else {}), **fields}
-        if engines["mode"] == "cloud":
-            from core.ocr import cloud_config_error
-            url, key = self._cloud_settings()
-            error = cloud_config_error(url, key)
-            if error:
-                QMessageBox.warning(self, "设置未保存", error)
-                return
-        settings = {
+        config = self._cloud_settings()
+        if len(config) == 3 and config[2]:
+            engines["current"]["model"] = config[2]
+        return {
             'ocr_engines': engines,
             'use_llm': self.parse_method_combo.currentIndex() == 1,
             'llm_model': self.model_name.text().strip(),
             'api_url': self.api_url_edit.text().strip(),
             'api_key': self.api_key_edit.text().strip(),
-            'excluded_folders': excluded_folders
         }
+
+    def _save_settings(self):
+        self._normalize_job_url()
+        settings = self._configuration()
+        if settings["ocr_engines"]["mode"] == "cloud":
+            from core.ocr import cloud_config_error
+            error = cloud_config_error(*self._cloud_settings())
+            if error:
+                QMessageBox.warning(self, "设置未保存", error)
+                return
+        # 兼容直接填充列表的调用方。正常按钮已单独保存，不覆盖其他窗口的排除设置。
+        if self._exclusions() != self._saved_exclusions:
+            settings["excluded_folders"] = self._exclusions()
         if not _save_preferences(self, settings):
             return
-        
+        self._saved_config = self._configuration()
         self.accept()
-        QMessageBox.information(self, "完成", "设置已保存")
 
 
 class LiteratureSettingsDialog(QDialog):
@@ -2237,43 +2425,36 @@ class LiteratureSettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("文献设置")
-        self.setMinimumWidth(400)
+        self.setMinimumWidth(min(400, self.screen().availableGeometry().width() - 32))
         self._setup_ui()
         self._load_settings()
+        self.bibkey_mode_combo.currentIndexChanged.connect(self._save_settings)
     
     def _setup_ui(self):
         layout = QVBoxLayout()
         layout.setSpacing(15)
         
         # BibKey生成模式设置
-        bibkey_group = QGroupBox("BibKey生成设置")
+        bibkey_group = QGroupBox("BibKey 生成设置")
         bibkey_layout = QFormLayout()
         bibkey_layout.setSpacing(10)
         
         self.bibkey_mode_combo = QComboBox()
-        self.bibkey_mode_combo.addItem("简短 (author2024)", "short")
-        self.bibkey_mode_combo.addItem("中等 (author2024keyword)", "medium")
-        self.bibkey_mode_combo.addItem("完整 (author2024keywordtitle)", "long")
-        bibkey_layout.addRow("生成模式:", self.bibkey_mode_combo)
-        
-        bibkey_hint = QLabel("<small>简短: 仅作者+年份<br>中等: 作者+年份+首个关键词<br>完整: 作者+年份+前3个关键词</small>")
-        bibkey_hint.setStyleSheet("color: gray;")
-        bibkey_layout.addRow("", bibkey_hint)
+        self.bibkey_mode_combo.addItem("简短（作者、年份）", "short")
+        self.bibkey_mode_combo.addItem("中等（作者、年份、首个关键词）", "medium")
+        self.bibkey_mode_combo.addItem("完整（作者、年份、前三个关键词）", "long")
+        bibkey_layout.addRow("生成模式", self.bibkey_mode_combo)
         
         bibkey_group.setLayout(bibkey_layout)
         layout.addWidget(bibkey_group)
         
-        # 按钮
         btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-        
-        self.save_btn = QPushButton("保存")
-        self.save_btn.clicked.connect(self._save_settings)
-        btn_layout.addWidget(self.save_btn)
-        
-        self.cancel_btn = QPushButton("取消")
-        self.cancel_btn.clicked.connect(self.reject)
-        btn_layout.addWidget(self.cancel_btn)
+        self.bibkey_status = QLabel("更改后自动保存。")
+        self.bibkey_status.setWordWrap(True)
+        btn_layout.addWidget(self.bibkey_status, 1)
+        self.close_btn = QPushButton("关闭")
+        self.close_btn.clicked.connect(self.accept)
+        btn_layout.addWidget(self.close_btn)
         
         layout.addLayout(btn_layout)
         self.setLayout(layout)
@@ -2282,30 +2463,36 @@ class LiteratureSettingsDialog(QDialog):
         settings = read_preferences()
         bibkey_mode = settings.get('bibkey_mode', 'medium')
         idx = self.bibkey_mode_combo.findData(bibkey_mode)
-        if idx >= 0:
-            self.bibkey_mode_combo.setCurrentIndex(idx)
+        self._saved_mode_index = idx if idx >= 0 else self.bibkey_mode_combo.findData("medium")
+        with QSignalBlocker(self.bibkey_mode_combo):
+            self.bibkey_mode_combo.setCurrentIndex(self._saved_mode_index)
     
     def _save_settings(self):
         bibkey_mode = self.bibkey_mode_combo.currentData()
         if not _save_preferences(self, {"bibkey_mode": bibkey_mode}):
+            with QSignalBlocker(self.bibkey_mode_combo):
+                self.bibkey_mode_combo.setCurrentIndex(self._saved_mode_index)
+            self.bibkey_status.setText("未保存，已恢复原选项。")
             return
         
         # 应用BibKey模式到全局
         from core.extractor import set_bibkey_mode
         set_bibkey_mode(bibkey_mode)
-        
-        self.accept()
-        QMessageBox.information(self, "完成", "设置已保存")
+        self._saved_mode_index = self.bibkey_mode_combo.currentIndex()
+        self.bibkey_status.setText("已保存。")
 
 
-class ProxySettingsDialog(QDialog):
+class ProxySettingsDialog(_ConfigurationDialog):
     """代理设置对话框"""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("代理设置")
-        self.setMinimumWidth(400)
+        self.setMinimumWidth(min(400, self.screen().availableGeometry().width() - 32))
         self._setup_ui()
         self._load_settings()
+        self._add_config_actions(self.layout(), "代理配置尚未保存。", (
+            self.proxy_enabled, self.proxy_host_edit, self.proxy_port_edit, self.proxy_type_combo,
+        ))
     
     def _setup_ui(self):
         layout = QVBoxLayout()
@@ -2346,19 +2533,6 @@ class ProxySettingsDialog(QDialog):
         self.proxy_settings.setLayout(proxy_form)
         layout.addWidget(self.proxy_settings)
         
-        # 按钮
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-        
-        self.save_btn = QPushButton("保存")
-        self.save_btn.clicked.connect(self._save_settings)
-        btn_layout.addWidget(self.save_btn)
-        
-        self.cancel_btn = QPushButton("取消")
-        self.cancel_btn.clicked.connect(self.reject)
-        btn_layout.addWidget(self.cancel_btn)
-        
-        layout.addLayout(btn_layout)
         self.setLayout(layout)
     
     def _on_proxy_changed(self, index):
@@ -2368,31 +2542,31 @@ class ProxySettingsDialog(QDialog):
         settings = read_preferences()
         self.proxy_enabled.setCurrentIndex(1 if settings.get('proxy_enabled', False) else 0)
         self.proxy_host_edit.setText(settings.get('proxy_host', '127.0.0.1'))
-        self.proxy_port_edit.setText(settings.get('proxy_port', '1080'))
+        self.proxy_port_edit.setText(str(settings.get('proxy_port', '1080')))
         proxy_type = settings.get('proxy_type', 'SOCKS5')
         idx = self.proxy_type_combo.findText(proxy_type)
         if idx >= 0:
             self.proxy_type_combo.setCurrentIndex(idx)
         self._on_proxy_changed(self.proxy_enabled.currentIndex())
+
+    def _valid_port(self):
+        port = self.proxy_port_edit.text().strip()
+        if re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535:
+            return True
+        QMessageBox.warning(self, "端口无效", "请输入 1 至 65535 之间的整数。")
+        self.proxy_port_edit.setFocus()
+        self.proxy_port_edit.selectAll()
+        return False
     
     def _test_proxy(self):
         """测试代理连接"""
         import requests
-        
-        host = self.proxy_host_edit.text().strip() or '127.0.0.1'
-        port = self.proxy_port_edit.text().strip() or '1080'
-        proxy_type = self.proxy_type_combo.currentText().lower()
-        
-        if proxy_type == 'http':
-            proxies = {
-                'http': f'http://{host}:{port}',
-                'https': f'http://{host}:{port}'
-            }
-        else:
-            proxies = {
-                'http': f'{proxy_type}://{host}:{port}',
-                'https': f'{proxy_type}://{host}:{port}'
-            }
+
+        if not self._valid_port():
+            return
+        settings = self._configuration()
+        url = f"{settings['proxy_type'].lower()}://{settings['proxy_host']}:{settings['proxy_port']}"
+        proxies = {"http": url, "https": url}
         
         try:
             self.proxy_test_btn.setEnabled(False)
@@ -2411,22 +2585,26 @@ class ProxySettingsDialog(QDialog):
             self.proxy_test_btn.setEnabled(True)
             self.proxy_test_btn.setText("测试代理连接")
     
-    def _save_settings(self):
-        settings = {
+    def _configuration(self):
+        return {
             'proxy_enabled': self.proxy_enabled.currentIndex() == 1,
             'proxy_host': self.proxy_host_edit.text().strip() or '127.0.0.1',
-            'proxy_port': self.proxy_port_edit.text().strip() or '1080',
+            'proxy_port': self.proxy_port_edit.text().strip(),
             'proxy_type': self.proxy_type_combo.currentText()
         }
+
+    def _save_settings(self):
+        settings = self._configuration()
+        if settings["proxy_enabled"] and not self._valid_port():
+            return
         if not _save_preferences(self, settings):
             return
         
         # 应用代理设置到全局
         from core.proxy import apply_proxy_settings
         apply_proxy_settings(settings)
-        
+        self._saved_config = settings
         self.accept()
-        QMessageBox.information(self, "完成", "代理设置已保存")
 
 
 class JournalImpactDialog(QDialog):

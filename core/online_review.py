@@ -14,6 +14,8 @@ from core.names import author_key
 @dataclass(frozen=True)
 class OnlineSuggestion(Suggestion):
     manual: bool
+    corroborated: frozenset = frozenset()
+    disputed: frozenset = frozenset()
 
     @property
     def defaults(self):
@@ -53,36 +55,59 @@ def _names(value):
     return [author_key(name) for name in (value or "").split(";") if name.strip()]
 
 
-def _combine(rows):
+def _combine(rows, *, omit_conflicts=False):
     """只在同一 DOI 内补齐缺项。优先采用 Crossref 的正式出版日期。"""
     candidate = {}
     warnings = []
+    conflicts = set()
     for _, row in rows:
         if resolver.titles_conflict(candidate.get("title"), row.get("title")):
-            return {}, ["同一 DOI 对应多个不符的题名，请核实原文。"]
+            return {}, ["同一 DOI 对应多个不符的题名，请核实原文。"], set(CITATION)
         before, extra = _names(candidate.get("authors")), _names(row.get("authors"))
         if before and extra and before != extra:
             if extra[:len(before)] == before:
                 candidate["authors"] = row["authors"]
             elif before[:len(extra)] != extra:
                 warnings.append("不同来源的作者或顺序不一致。")
+                conflicts.add("authors")
         if (candidate.get("year") and row.get("year")
                 and row["year"] not in (candidate["year"], candidate.get("year_online"))):
             warnings.append("不同来源的出版年不一致。")
+            conflicts.add("year")
         if (candidate.get("venue") and row.get("venue")
                 and resolver.normalize_title(candidate["venue"]) != resolver.normalize_title(row["venue"])):
             warnings.append("不同来源的期刊或会议名称不一致。")
+            conflicts.add("venue")
         for key in ("volume", "issue", "pages"):
             if candidate.get(key) and row.get(key) and candidate[key] != row[key]:
                 warnings.append("不同来源的卷期或页码不一致。")
-                break
+                conflicts.add(key)
         for key in (*CITATION, "doi", "year_online"):
             if not candidate.get(key) and row.get(key):
                 candidate[key] = row[key]
-    return candidate, list(dict.fromkeys(warnings))
+    if omit_conflicts:
+        for key in conflicts:
+            candidate.pop(key, None)
+    return candidate, list(dict.fromkeys(warnings)), conflicts
 
 
-def suggest_online(db, paper):
+def _corroborated(rows, values):
+    """同一 DOI 下，两个独立索引均给出相同字段。重复的单源命中只算一次。"""
+    matched = defaultdict(set)
+    for source, row in rows:
+        for key, value in clean_fields(row, ("authors", "year", "venue", "title")).items():
+            if key not in values:
+                continue
+            if key == "authors":
+                same = _names(value) == _names(values[key])
+            else:
+                same = str(value).casefold() == str(values[key]).casefold()
+            if same:
+                matched[key].add(source)
+    return frozenset(key for key, sources in matched.items() if len(sources) > 1)
+
+
+def suggest_online(db, paper, *, include_matches=False):
     """为批量或单篇预览提供建议，明确冲突时不开放 DOI 写入。"""
     doi = valid_doi(paper.get("doi"))
     if not doi:
@@ -114,7 +139,7 @@ def suggest_online(db, paper):
 
     identifier, reason = next(iter(matched.items()))
     rows = groups[identifier]
-    candidate, warnings = _combine(rows)
+    candidate, warnings, conflicts = _combine(rows, omit_conflicts=include_matches)
     if not candidate:
         return Suggestion(paper, {}, warnings[0])
     if resolver.titles_conflict(paper.get("title"), candidate.get("title")):
@@ -141,9 +166,11 @@ def suggest_online(db, paper):
     if doi and empty(paper.get("url")):
         candidate["url"] = f"https://doi.org/{quote(doi)}"
     values = clean_fields(candidate, ("doi", *CITATION))
-    values = {k: v for k, v in values.items() if str(paper.get(k)) != str(v)}
+    if not include_matches:
+        values = {k: v for k, v in values.items() if str(paper.get(k)) != str(v)}
     if not values:
         notes.append("没有可更新的字段。")
     elif manual:
         notes.append("请核实候选后逐项勾选。")
-    return OnlineSuggestion(paper, values, "\n".join(notes), manual)
+    corroborated = _corroborated(rows, values) if include_matches else frozenset()
+    return OnlineSuggestion(paper, values, "\n".join(notes), manual, corroborated, frozenset(conflicts))

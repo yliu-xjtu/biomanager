@@ -47,6 +47,14 @@ class ListFilter:
         year_field, self.fields = _FIELDS[tab]
         self.years = [_year(item.get(year_field)) for item in self.items]
         self._text = None
+        self._review = None
+
+    def review_reasons(self):
+        if self._review is None:
+            from core.smart_review import issues, patent_issues
+            check = issues if self.tab == 0 else patent_issues
+            self._review = {row["id"]: why for row in self.items if (why := check(row))}
+        return self._review
 
     def is_current(self, db, tab):
         return db is self.db and tab == self.tab and self.version == _version(db)

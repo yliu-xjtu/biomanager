@@ -7,8 +7,9 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QThreadPool
-from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox
 
+from core.ocr import JOB_MODELS, JOB_URL, get_cloud_config
 from core.settings import read_preferences, write_preferences
 from ui.detail_panel import DetailPanel
 from ui.main_window import PreferencesDialog
@@ -40,7 +41,7 @@ class OCRControlsTests(unittest.TestCase):
 
     def show_settings(self):
         dialog = PreferencesDialog()
-        self.addCleanup(dialog.close)
+        self.addCleanup(dialog.done, QDialog.Rejected)
         dialog.show()
         self.app.processEvents()
         return dialog
@@ -89,6 +90,112 @@ class OCRControlsTests(unittest.TestCase):
         })
         self.assertEqual(self.show_settings().ocr_mode_combo.currentData(), "local")
 
+    def test_new_online_setup_runs_selected_job_on_sample_before_saving(self):
+        dialog = self.show_settings()
+        self.assertFalse(dialog.ocr_model_combo.isVisible())
+        dialog.ocr_mode_combo.setCurrentIndex(1)
+        self.assertTrue(dialog.ocr_model_combo.isVisible())
+        self.assertEqual(dialog.ocr_url_edit.text(), JOB_URL)
+        self.assertTrue(dialog.ocr_url_edit.isReadOnly())
+        models = dialog.ocr_model_combo
+        self.assertEqual(tuple(models.itemText(i) for i in range(models.count())), JOB_MODELS)
+        self.assertEqual(models.currentData(), "PaddleOCR-VL-1.8")
+        models.setCurrentText("PP-OCRv6")
+        dialog.ocr_key_edit.setText(self.cloud["key"])
+        with patch("core.ocr.cloud_ocr", return_value="BioManager OCR") as service:
+            self.run_ocr_test(dialog)
+        service.assert_called_once()
+        image, *config = service.call_args.args
+        self.assertTrue(image.startswith(b"\x89PNG"))
+        self.assertEqual(config, [JOB_URL, self.cloud["key"], "PP-OCRv6"])
+        self.assertIn("PP-OCRv6", self.info.call_args.args[2])
+        self.assertNotIn(self.cloud["key"], str(self.info.call_args))
+        self.assertFalse(read_preferences())
+        dialog.save_btn.click()
+        self.assertEqual(get_cloud_config(), tuple(config))
+        self.assertEqual(self.show_settings().ocr_model_combo.currentData(), "PP-OCRv6")
+
+    def test_short_official_address_is_upgraded_without_losing_saved_fields(self):
+        current = {**self.cloud, "url": JOB_URL.removesuffix("/jobs"), "option": 2}
+        write_preferences({"ocr_engines": {"current": current}})
+        dialog = self.show_settings()
+        self.assertEqual(dialog.ocr_url_edit.text(), JOB_URL)
+        self.assertEqual(dialog.ocr_key_edit.text(), self.cloud["key"])
+        self.assertTrue(dialog.ocr_model_combo.isVisible())
+        dialog.ocr_model_combo.setCurrentText("PP-StructureV3")
+        dialog.save_btn.click()
+        self.assertEqual(read_preferences()["ocr_engines"]["current"], {
+            **current, "url": JOB_URL, "model": "PP-StructureV3",
+        })
+
+    def test_job_errors_show_quota_advice_without_server_content(self):
+        dialog = self.show_settings()
+        dialog.ocr_mode_combo.setCurrentIndex(1)
+        dialog.ocr_model_combo.setCurrentText("PP-StructureV3")
+        dialog.ocr_key_edit.setText(self.cloud["key"])
+        with patch("requests.post") as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {"code": 12001, "errorMsg": self.cloud["key"]}
+            self.run_ocr_test(dialog)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], JOB_URL)
+        self.assertEqual(post.call_args.kwargs["data"]["model"], "PP-StructureV3")
+        self.assertIn("12001", self.warning.call_args.args[2])
+        self.assertIn("额度", self.warning.call_args.args[2])
+        self.assertNotIn(self.cloud["key"], str(self.warning.call_args))
+
+    def test_switching_services_keeps_each_token_with_its_own_host(self):
+        write_preferences({"ocr_engines": {"current": self.cloud}})
+        dialog = self.show_settings()
+        self.assertFalse(dialog.ocr_model_combo.isVisible())
+        self.assertFalse(dialog.ocr_url_edit.isReadOnly())
+        dialog.ocr_switch_btn.click()
+        self.assertTrue(dialog.ocr_model_combo.isVisible())
+        self.assertEqual(dialog.ocr_url_edit.text(), JOB_URL)
+        self.assertFalse(dialog.ocr_key_edit.text())
+        dialog.ocr_key_edit.setText("job-token")
+        dialog.ocr_switch_btn.click()
+        self.assertEqual(dialog.ocr_url_edit.text(), self.cloud["url"])
+        self.assertEqual(dialog.ocr_key_edit.text(), self.cloud["key"])
+        dialog.ocr_switch_btn.click()
+        self.assertEqual(dialog.ocr_key_edit.text(), "job-token")
+        self.assertEqual(read_preferences()["ocr_engines"]["current"], self.cloud)
+
+    def test_editing_custom_url_removes_old_host_token(self):
+        write_preferences({"ocr_engines": {"current": self.cloud}})
+        dialog = self.show_settings()
+        dialog.ocr_url_edit.selectAll()
+        dialog.ocr_url_edit.insert(JOB_URL.removesuffix("/jobs"))
+        self.assertFalse(dialog.ocr_key_edit.text())
+        self.assertTrue(dialog.ocr_model_combo.isVisible())
+        dialog.ocr_test_btn.click()
+        self.assertIn("TOKEN", self.warning.call_args.args[2])
+
+    def test_confirmation_uses_selected_model_even_if_preferences_change(self):
+        current = {**self.cloud, "url": JOB_URL, "model": "PP-StructureV3"}
+        write_preferences({"ocr_engines": {"mode": "cloud", "current": current}})
+
+        def change_settings(*args):
+            write_preferences({"ocr_engines": {"current": {**current, "model": "PP-OCRv6"}}})
+            return QMessageBox.Yes
+
+        self.question.side_effect = change_settings
+        panel = PatentDetailPanel()
+        panel.load_patent({"id": 1, "title": "A", "file_path": "a.pdf"})
+        with patch("core.ocr.ocr_pdf_page", return_value="[OCR Warning] empty") as request:
+            panel._trigger_ocr()
+            worker = panel.ocr_thread
+            self.assertTrue(worker.wait(3000))
+            self.app.processEvents()
+        prompt = self.question.call_args.args[2]
+        self.assertIn("paddleocr.aistudio-app.com", prompt)
+        self.assertIn("PP-StructureV3", prompt)
+        self.assertNotIn(self.cloud["key"], prompt)
+        request.assert_called_once_with(
+            "a.pdf", page_num=0, cloud_config=(JOB_URL, self.cloud["key"], "PP-StructureV3")
+        )
+        self.assertIsNone(worker.cloud_config)
+
     def test_cloud_test_uses_sample_and_does_not_display_response(self):
         dialog = self.show_settings()
         dialog.ocr_mode_combo.setCurrentIndex(1)
@@ -112,6 +219,30 @@ class OCRControlsTests(unittest.TestCase):
             dialog.save_btn.click()
         self.assertEqual(read_preferences()["ocr_engines"]["mode"], "cloud")
         self.assertNotIn(self.cloud["key"], str(read_preferences()))
+
+    def test_config_only_job_can_switch_api_and_save_a_different_model(self):
+        with patch("config.OCR_API_URL", JOB_URL), patch("config.OCR_API_KEY", self.cloud["key"]):
+            dialog = self.show_settings()
+            self.assertTrue(dialog.ocr_model_combo.isVisible())
+            dialog.ocr_switch_btn.click()
+            self.assertFalse(dialog.ocr_model_combo.isVisible())
+            self.assertEqual(dialog._cloud_settings(), ("", ""))
+            dialog.ocr_switch_btn.click()
+            dialog.ocr_model_combo.setCurrentText("PP-OCRv6")
+            dialog.save_btn.click()
+            self.assertEqual(get_cloud_config(), (JOB_URL, self.cloud["key"], "PP-OCRv6"))
+        self.assertNotIn(self.cloud["key"], str(read_preferences()))
+
+    def test_unknown_job_model_requires_selection_before_upload(self):
+        current = {**self.cloud, "url": JOB_URL, "model": "obsolete-model"}
+        write_preferences({"ocr_engines": {"current": current}})
+        dialog = self.show_settings()
+        self.assertEqual(dialog.ocr_model_combo.currentIndex(), -1)
+        dialog.ocr_test_btn.click()
+        dialog.save_btn.click()
+        self.assertEqual(self.warning.call_count, 2)
+        self.assertIn("模型", self.warning.call_args.args[2])
+        self.assertEqual(read_preferences()["ocr_engines"]["current"], current)
 
     def test_unconfigured_cloud_and_plain_http_are_rejected(self):
         dialog = self.show_settings()

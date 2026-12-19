@@ -26,6 +26,7 @@ BATCH_FIELDS = {
     "pdf": ("title", "authors", "year", "venue", "volume", "issue", "pages", "doi"),
     "online": ("doi", *CITATION),
     "model": ("title", "authors", "year", "venue"),
+    "smart": ("title", "authors", "year", "venue", "volume", "issue", "pages", "doi"),
 }
 
 
@@ -169,7 +170,7 @@ def apply_batch(db, batch: Batch, mode: str, updates: dict[int, dict], *, review
     if not allowed or not updates:
         raise ValueError("未选择有效的更新。")
     originals = {p["id"]: p for p in batch.papers}
-    if mode in ("pdf", "model", "online"):
+    if mode in ("pdf", "model", "online", "smart"):
         from core.local_review import check_files, check_links
         if mode == "online":
             snapshots = []
@@ -190,10 +191,10 @@ def apply_batch(db, batch: Batch, mode: str, updates: dict[int, dict], *, review
             row = conn.execute("SELECT * FROM papers WHERE id = ?", (pid,)).fetchone()
             if not row or dict(row) != originals[pid]:
                 raise ValueError(f"论文 #{pid} 在预览后已变更，请重新核对。")
-        if mode in ("pdf", "model", "online"):
+        if mode in ("pdf", "model", "online", "smart"):
             check_links(conn, db, snapshots, updates)
         backup = safety_backup(db, "metadata")
-        if mode in ("pdf", "model"):
+        if mode in ("pdf", "model", "smart"):
             # 备份期间用户可能移动文件，提交前再检查状态。
             check_links(conn, db, snapshots, updates)
         for pid, fields in updates.items():

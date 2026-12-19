@@ -7,7 +7,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QApplication, QScrollArea
+from PySide6.QtWidgets import QApplication, QDialog, QScrollArea
 
 from ui.main_window import PreferencesDialog
 from ui.theme import get_theme
@@ -25,7 +25,7 @@ class SettingsThemeTests(unittest.TestCase):
                 patch("core.ocr.read_preferences", return_value={}):
             self.dialog = PreferencesDialog()
         self.addCleanup(self.dialog.deleteLater)
-        self.addCleanup(self.dialog.close)
+        self.addCleanup(self.dialog.done, QDialog.Rejected)
         self.scroll = self.dialog.findChild(QScrollArea)
         self.dialog.show()
         self.app.processEvents()

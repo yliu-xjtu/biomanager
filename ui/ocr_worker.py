@@ -29,7 +29,7 @@ class OCRThread(QThread):
 
 
 def start_ocr(panel, record):
-    from core.ocr import cloud_config_error, get_ocr_config, is_ocr_configured, ocr_mode
+    from core.ocr import cloud_config_error, get_cloud_config, is_ocr_configured, ocr_mode
 
     worker = OCRThread(panel, record)
     if not worker.pdf_path:
@@ -42,27 +42,29 @@ def start_ocr(panel, record):
                    if cloud else "请在“设置 → 扫描设置”检查中英文语言包目录。桌面版可留空使用内置语言包。")
         QMessageBox.warning(panel, "OCR 暂不可用", message)
         return
+    # 固定用户确认的服务，防止在确认窗口打开或任务排队时切换配置。
+    config = get_cloud_config() if cloud else ()
     if cloud:
-        # 固定用户确认的服务，防止在确认窗口打开或任务排队时切换配置。
-        url, key = get_ocr_config()
-        error = cloud_config_error(url, key)
+        error = cloud_config_error(*config)
         if error:
             QMessageBox.warning(panel, "OCR 暂不可用", error)
             return
-        host = urlsplit(url).hostname
+        host = urlsplit(config[0]).hostname
+        method = f"使用 {config[2]} 异步识别" if len(config) == 3 else "同步识别"
         if QMessageBox.question(
             panel, "使用在线 OCR",
-            f"将把当前附件的首页图像发送到 {host} 识别。是否继续？",
+            f"将把当前附件的首页图像发送到 {host}，{method}。可能消耗服务额度，是否继续？",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         ) != QMessageBox.Yes:
             return
-        worker.cloud_config = (url, key)
+        worker.cloud_config = config
     panel.ocr_thread = worker
     panel.ocr_in_progress = True
     panel.ocr_btn.setEnabled(False)
     panel.ocr_btn.setText("识别中...")
-    panel.status_label.setText("OCR识别中，请稍候...")
-    panel.status_label.setStyleSheet("color: blue;")
+    hint = f"正在等待 {config[2]} 返回识别结果…" if len(config) == 3 else "OCR 识别中，请稍候…"
+    panel.status_label.setText(hint)
+    panel.status_label.setStyleSheet("")
     panel.ocr_result.setPlainText("正在使用在线 OCR…" if cloud else "正在本机识别…")
     worker.finished.connect(panel._on_ocr_finished, Qt.QueuedConnection)
     worker.start()

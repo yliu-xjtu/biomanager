@@ -3,6 +3,7 @@ import re
 from dataclasses import dataclass
 from datetime import date
 
+from core.byline import split_byline
 from core.names import is_organization
 
 _IMPRINT = re.compile(
@@ -72,6 +73,10 @@ def _heading(rows, height, start, columns):
         byline.append(line.text.rstrip("*†‡∗"))
     # 会议分栏按行从左至右，期刊的逗号和下一位作者可能在另一个文本块。
     raw = ("; " if columns else " ").join(byline)
+    # 部分 PDF 把单位标记压平到同一字号，无法靠 span 的上标位剔除。
+    if names := split_byline(raw):
+        result["authors"] = "; ".join(names)
+        return result
     authors = []
     for part in re.split(r"[,;]|\s+and\s+", raw):
         name = re.sub(r"^and\s+", "", part.strip()).rstrip(" *†‡∗")

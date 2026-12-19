@@ -23,13 +23,13 @@ class PaddleEndpointTests(unittest.TestCase):
         self.response.json.return_value = body
         return cloud_ocr(self.image, self.url, self.token)
 
-    def test_baidu_websites_async_jobs_and_unsafe_addresses_never_receive_images(self):
+    def test_baidu_websites_wrong_job_addresses_and_unsafe_urls_never_receive_images(self):
         for url in (
             "https://aistudio.baidu.com/paddleocr",
             "https://AISTUDIO.BAIDU.COM./paddleocr/task?source=web",
             "https://aistudio.baidu.com/paddleocr/task#api",
             "https://ai.baidu.com/ai-doc/AISTUDIO/Example",
-            "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+            "https://untrusted.aistudio-app.com/api/v2/ocr/jobs",
             "https://example.invalid/api/v2/ocr/jobs/abc",
             "https://example.aistudio-app.com/",
             "https://user@example.invalid/ocr", "http://example.invalid/ocr",

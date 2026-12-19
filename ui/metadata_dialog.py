@@ -27,19 +27,22 @@ _TITLES = {
     "pdf": "从 PDF 重新提取题录",
     "online": "联网核对论文题录",
     "model": "用大模型核对论文题录",
+    "ocr": "核对识别结果",
+    "smart": "智能识别 · 核对论文题录",
 }
 
 
 class _Lookup(QThread):
     progress = Signal(int)
 
-    def __init__(self, papers, mode, parent, dirty, model_settings=None):
+    def __init__(self, papers, mode, parent, dirty, model_settings=None, smart_options=None):
         super().__init__(parent)
         self.dirty = dirty
         self.papers = papers
         self.db, self.batch = parent.db, parent.batch
         self.mode = mode
         self.model_settings = model_settings
+        self.smart_options = smart_options
         self.results = []
 
     def run(self):
@@ -49,6 +52,10 @@ class _Lookup(QThread):
             try:
                 if paper["id"] == self.dirty:
                     result = Suggestion(paper, {}, "本篇有未保存的编辑，已跳过。请先保存，再进行批量核对。")
+                elif self.mode == "smart":
+                    from core.smart_review import suggest_smart
+                    result = suggest_smart(self.db, self.batch, paper, self.smart_options,
+                                           cancelled=self.isInterruptionRequested)
                 elif self.mode == "pdf":
                     result = suggest_pdf(self.db, self.batch, paper)
                 elif self.mode == "online":
@@ -62,12 +69,13 @@ class _Lookup(QThread):
                     result = suggest(paper, self.mode)
             except Exception as exc:
                 message = "未能提取题录。" if self.mode == "pdf" else "查询失败，请稍后重试。"
-                result = Suggestion(paper, {}, message if self.mode in ("online", "model") else f"{message}\n{exc}")
+                result = Suggestion(paper, {}, message if self.mode in ("online", "model", "smart") else f"{message}\n{exc}")
             self.results.append(result)
             self.progress.emit(len(self.results))
         self.model_settings = None
-        if self.mode in ("pdf", "online"):
-            exclude_duplicate_dois(self.results, online=self.mode == "online")
+        self.smart_options = None
+        if self.mode in ("pdf", "online", "smart"):
+            exclude_duplicate_dois(self.results, online=self.mode != "pdf")
 
 
 def _label(text=""):
@@ -88,13 +96,15 @@ def _button(text, action):
 class MetadataDialog(QDialog):
     """单篇只返回表单改动。批量模式需要数据库快照，确认后直接写入。"""
 
-    def __init__(self, mode, parent=None, *, form=None, db=None, batch=None, dirty=None, model_settings=None):
+    def __init__(self, mode, parent=None, *, form=None, db=None, batch=None, dirty=None,
+                 model_settings=None, suggestion=None, smart_options=None):
         super().__init__(parent)
         self.mode, self.db, self.batch = mode, db, batch
         self.updates = {}
         self.backup = None
         self.results = []
         self.checked = []
+        self.recommended = []
         self.index = -1
         self.closing = False
         papers = batch.papers if batch else [form]
@@ -105,7 +115,11 @@ class MetadataDialog(QDialog):
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
         hint = "默认只勾选空缺字段。已有值需逐项勾选才会替换。"
-        if mode == "pdf":
+        if mode == "ocr":
+            hint = "勾选要采用的识别结果，已有内容不会自动覆盖。"
+        elif mode == "smart":
+            hint = "已勾选可靠的补空和署名修正，可一次写入。其他建议默认保留原值。"
+        elif mode == "pdf":
             hint = "仅在本机读取已关联的 PDF。默认只勾选可补充的空缺字段。"
         elif mode == "online":
             hint = "Crossref / OpenAlex · 优先按 DOI 核对。近似匹配、来源有差异或替换已有值时，需手动勾选。"
@@ -166,9 +180,14 @@ class MetadataDialog(QDialog):
         self.summary = _label("正在准备建议，取消不会修改数据。")
         layout.addWidget(self.summary)
         footer = QHBoxLayout()
-        self.reset = _button("清空选择" if mode == "model" else "仅勾选空缺", self._defaults)
+        self.reset = _button("清空选择" if mode in ("model", "ocr") else "仅勾选空缺", self._defaults)
         self.reset.setEnabled(False)
         footer.addWidget(self.reset)
+        if mode == "smart":
+            self.reset.setText("仅选可靠项")
+            self.next_issue = _button("下一篇待核对", self._next_issue)
+            self.next_issue.hide()
+            footer.addWidget(self.next_issue)
         self.select_format = _button("勾选全部格式修正", self._all_format)
         self.select_format.setVisible(mode == "format")
         self.select_format.setEnabled(False)
@@ -179,7 +198,13 @@ class MetadataDialog(QDialog):
         self.apply_button.setEnabled(False)
         footer.addWidget(self.apply_button)
         layout.addLayout(footer)
-        self.worker = _Lookup(papers, mode, self, dirty, model_settings)
+        if mode == "ocr":
+            if batch or suggestion is None or suggestion.paper != form:
+                raise ValueError("识别结果与当前表单不符。")
+            self.worker = None
+            self._show_results([suggestion])
+            return
+        self.worker = _Lookup(papers, mode, self, dirty, model_settings, smart_options)
         self.worker.progress.connect(self.progress.setValue)
         self.worker.finished.connect(self._finished)
         self.worker.start()
@@ -209,27 +234,47 @@ class MetadataDialog(QDialog):
         if self.closing:
             super().reject()
             return
-        self.results = worker.results
+        self._show_results(worker.results)
+
+    def _show_results(self, results):
+        self.results = results
         self.progress.hide()
         self.reset.setEnabled(True)
         self.select_format.setEnabled(True)
-        self.checked = [r.defaults for r in self.results]
+        if self.mode == "smart":
+            from core.smart_review import SmartSuggestion, issues
+            self.recommended = [r.defaults if isinstance(r, SmartSuggestion) else set() for r in results]
+            self.pending = [i for i, (r, keys) in enumerate(zip(results, self.recommended))
+                            if issues({**r.paper, **{k: r.values[k] for k in keys}})]
+            self.next_issue.setVisible(bool(self.pending) and len(results) > 1)
+        self.checked = self._initial_selection()
         for _ in self.results:
             self.list.addItem("")
         for i in range(len(self.results)):
             self._list_text(i)
         self.list.setCurrentRow(next((i for i, r in enumerate(self.results) if r.values), 0))
 
+    def _next_issue(self):
+        if self.pending:
+            self.list.setCurrentRow(next((i for i in self.pending if i > self.index), self.pending[0]))
+
     def _list_text(self, i):
         paper = self.results[i].paper
         count = len(self.results[i].values)
         status = f"{len(self.checked[i])}/{count}" if count else "跳过"
+        if self.mode == "smart":
+            status = ("待核对" if i in self.pending else "可补齐") + f" · {len(self.checked[i])} 项"
         item = self.list.item(i)
         item.setText(f"{status}   #{paper['id']}  {paper.get('title') or '无标题'}")
 
     @Slot()
     def _defaults(self):
-        self._set_all([r.defaults for r in self.results])
+        self._set_all(self._initial_selection())
+
+    def _initial_selection(self):
+        if self.mode == "smart":
+            return [set(fields) for fields in self.recommended]
+        return [set() if self.mode == "ocr" else r.defaults for r in self.results]
 
     @Slot()
     def _all_format(self):
@@ -253,7 +298,8 @@ class MetadataDialog(QDialog):
         self.table.setRowCount(0)
         for row, (key, value) in enumerate(result.values.items()):
             self.table.insertRow(row)
-            check = QTableWidgetItem(LABELS[key])
+            reliable = self.mode == "smart" and key in self.recommended[index]
+            check = QTableWidgetItem(LABELS[key] + (" · 可靠" if reliable else ""))
             check.setData(Qt.UserRole, key)
             check.setCheckState(Qt.Checked if key in self.checked[index] else Qt.Unchecked)
             self.table.setItem(row, 0, check)
@@ -293,19 +339,26 @@ class MetadataDialog(QDialog):
         self.summary.setText(f"已选 {len(self.updates)} / {len(self.results)} 篇  ·  补空 {total - replaced} 项"
                              f"  ·  替换已有值 {replaced} 项")
         self.apply_button.setEnabled(bool(total))
+        if self.mode == "smart":
+            self.apply_button.setText(f"写入可靠项 ({total})" if self._only_reliable() else "确认写入…")
+
+    def _only_reliable(self):
+        return (self.mode == "smart" and len(self.checked) == len(self.recommended)
+                and all(chosen <= allowed for chosen, allowed in zip(self.checked, self.recommended)))
 
     @Slot()
     def _apply(self):
         if self.worker or not self.updates:
             return
         if self.batch:
-            answer = QMessageBox.question(
-                self, "确认批量修改", self.summary.text() + "\n\n将先备份当前数据库。确认写入勾选的字段吗？",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if answer != QMessageBox.Yes:
-                return
+            if not self._only_reliable():
+                answer = QMessageBox.question(
+                    self, "确认批量修改", self.summary.text() + "\n\n将先备份当前数据库。确认写入勾选的字段吗？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    return
             try:
-                if self.mode in ("pdf", "model", "online"):
+                if self.mode in ("pdf", "model", "online", "smart"):
                     from ui.paper_files_dialog import _Busy
                     self.backup = _Busy(self).run(
                         "正在复核记录、备份文献库并保存题录…",
