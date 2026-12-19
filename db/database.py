@@ -2,6 +2,8 @@ import sqlite3
 import os
 import logging
 from contextlib import closing, contextmanager
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
@@ -99,23 +101,41 @@ class Database:
                 params = (tag_name,)
         sql += " ORDER BY p.sort_order, p.updated_at DESC, p.id, f.id"
         root = os.path.dirname(os.path.abspath(self.db_path))
-        papers = {}
+        papers = []
         with self.connection() as conn:
             cursor = conn.execute(sql, params)
             fields = [column[0] for column in cursor.description]
-            id_col = fields.index("id")
-            for row in cursor:
-                previous = papers.get(row[id_col])
-                if previous is not None:
-                    # 仅多附件时检查文件是否存在，避免改名后仍指向已失效路径。
-                    path = attachment_path(root, previous["file_path"]) if previous["file_path"] else None
-                    if path and path.is_file():
+            path_col = fields.index("file_path")
+            name_col = fields.index("file_name")
+
+            def filename(row):
+                return row[name_col] or row[path_col].replace("\\", "/").rsplit("/", 1)[-1]
+
+            def is_available(path):
+                try:
+                    target = attachment_path(root, path) if path else None
+                    return bool(target and target.is_file())
+                except (OSError, ValueError):
+                    # 旧库中的超长或非法路径不应阻止显示其余文件。
+                    return False
+
+            # 同一篇论文的结果按附件 ID 相邻排列。收集全部文件名，单附件无需访问磁盘。
+            for _, rows in groupby(cursor, itemgetter(fields.index("id"))):
+                selected = next(rows)
+                selected_name = filename(selected) if selected[path_col] is not None else None
+                names = [selected_name] if selected_name is not None else []
+                available = False
+                for row in rows:
+                    if row[path_col] is None:
                         continue
-                record = dict(zip(fields, row))
-                if not record["file_name"] and record["file_path"]:
-                    record["file_name"] = record["file_path"].replace("\\", "/").rsplit("/", 1)[-1]
-                papers[row[id_col]] = record
-        return list(papers.values())
+                    names.append(filename(row))
+                    available = available or is_available(selected[path_col])
+                    if not available:
+                        selected, selected_name = row, names[-1]
+                record = dict(zip(fields, selected))
+                record.update(file_name=selected_name, file_count=len(names), file_names=tuple(names))
+                papers.append(record)
+        return papers
 
     def get_all_papers(self) -> List[Dict[str, Any]]:
         return self._list_papers()

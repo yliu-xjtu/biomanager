@@ -1,4 +1,4 @@
-"""从工具菜单打开的文献库检查。检查在后台只读执行，所有变更都逐项确认。"""
+"""从工具菜单打开的文献库检查。检查在后台只读执行，所有变更均需确认。"""
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, Slot
@@ -98,16 +98,18 @@ class _Results(QAbstractTableModel):
 
 
 class LibraryMaintenanceDialog(QDialog):
-    def __init__(self, db, parent=None, *, open_records=None):
+    def __init__(self, db, parent=None, *, open_records=None, dirty_paper=None):
         super().__init__(parent)
         self.db = db
         self.open_records = open_records or {}
+        self.dirty_paper = dirty_paper
         self.changed = set()
         self.worker = None
         self.closing = False
         self.error = None
         self.setWindowTitle(f"文献库检查 · {Path(db.db_path).name}")
-        self.resize(1000, 590)
+        available = self.screen().availableGeometry()
+        self.resize(min(1000, available.width() - 32), min(590, available.height() - 64))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(12)
@@ -142,6 +144,11 @@ class LibraryMaintenanceDialog(QDialog):
         close.setAutoDefault(False)
         close.clicked.connect(self.reject)
         footer.addWidget(close)
+        self.batch_action = QPushButton("批量查找 PDF…")
+        self.batch_action.setAutoDefault(False)
+        self.batch_action.setToolTip("从指定目录及其子目录中，按文件指纹查找当前筛选结果中的论文附件。")
+        self.batch_action.clicked.connect(self._batch_relink)
+        footer.addWidget(self.batch_action)
         self.action = QPushButton()
         self.action.setAutoDefault(False)
         self.action.clicked.connect(self.process_selected)
@@ -231,6 +238,8 @@ class LibraryMaintenanceDialog(QDialog):
         selected = self._selected()
         self.action.setEnabled(bool(selected) and not self.worker and not self.error)
         count = self.tabs.currentWidget().model().rowCount()
+        self.batch_action.setVisible(not papers)
+        self.batch_action.setEnabled(bool(count) and not papers and not self.worker and not self.error)
         if self.worker:
             status, text = "正在检查…", "正在核对论文信息及附件路径，请稍候。"
         elif self.error:
@@ -244,7 +253,7 @@ class LibraryMaintenanceDialog(QDialog):
             status = f"显示 {count} 对候选" if papers else f"显示 {count} 项附件"
             text = selected[2] if selected else (
                 "选择一对论文查看作者和 DOI。请逐项核对，系统不会自动合并。"
-                if papers else "请选择一项附件，定位移动或更名后的文件。只更新数据库，不移动原件。")
+                if papers else "选择一项附件手动定位，或在指定文件夹中按文件指纹批量查找当前结果中的 PDF。")
         self.status.setText(status)
         self.detail.setText(text)
 
@@ -266,6 +275,28 @@ class LibraryMaintenanceDialog(QDialog):
         if current in ids and (kind, current) not in self.changed:
             return f"\n主窗口中 #{current} 的未保存编辑将丢失。如需保留，请取消并先保存。\n"
         return ""
+
+    @Slot()
+    def _batch_relink(self):
+        from ui.batch_relink_dialog import BatchRelinkDialog
+
+        if self.worker or self.error or self.tabs.currentIndex() != 1:
+            return
+        items = tuple(row[0] for row in self.tabs.currentWidget().model().visible)
+        if not items:
+            return
+        if not any(item.kind == "paper" and item.sha256 for item in items):
+            QMessageBox.information(self, "无法批量查找", "当前结果没有带指纹的论文附件。请逐项重新定位。")
+            return
+        directory = QFileDialog.getExistingDirectory(
+            self, "选择 PDF 所在文件夹（包含子文件夹）", str(Path(self.db.db_path).parent)
+        )
+        if not directory:
+            return
+        dialog = BatchRelinkDialog(self.db, items, directory, self, dirty_paper=self.dirty_paper)
+        if dialog.exec() == QDialog.Accepted:
+            self._success("paper", dialog.affected_ids, f"已重新定位 {len(dialog.plans)} 份 PDF", dialog.backup_path)
+        dialog.deleteLater()
 
     def _compare(self, pair):
         ids = (pair.left["id"], pair.right["id"])
