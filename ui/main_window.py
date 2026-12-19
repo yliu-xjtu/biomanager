@@ -427,6 +427,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction(delete_action)
         
         tools_menu = menubar.addMenu("工具")
+        check_action = QAction("文献库检查…", self)
+        check_action.triggered.connect(self._show_library_maintenance)
+        tools_menu.addAction(check_action)
         
         view_menu = tools_menu.addMenu("查看")
         
@@ -1196,6 +1199,29 @@ class MainWindow(QMainWindow):
     
     def _on_double_click(self, index):
         self._open_attachment(self.paper_model.get_paper_at(index.row()))
+
+    @Slot()
+    def _show_library_maintenance(self):
+        if not self.db or self._library_busy():
+            return
+        from ui.library_maintenance import LibraryMaintenanceDialog
+
+        editors = (
+            ("paper", self.detail_panel.current_paper, self.detail_panel.load_paper),
+            ("patent", self.patent_detail_panel.current_patent, self.patent_detail_panel.load_patent),
+            ("software", self.software_detail_panel.current_software, self.software_detail_panel.load_software),
+        )
+        displayed = {kind: record["id"] for kind, record, _ in editors if record}
+        dialog = LibraryMaintenanceDialog(self.db, self, open_records=displayed)
+        dialog.exec()
+        changed = dialog.changed
+        dialog.deleteLater()
+        # 仅清空已被修改的编辑对象。其他未保存的编辑和列表筛选继续保留。
+        for tab, (kind, record, load) in enumerate(editors):
+            if record and (kind, record["id"]) in changed:
+                load(None)
+            if any(changed_kind == kind for changed_kind, _ in changed):
+                self._refresh_list(tab)
 
     def _reload_library(self):
         # 两个库中可能存在相同 ID，必须同时清空详情和批量编辑对象。
