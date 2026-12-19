@@ -3,6 +3,7 @@ import logging
 import requests
 
 from core.settings import read_preferences
+from core.model_review import DEFAULT_MODEL, configuration, model_fields
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +27,11 @@ def load_settings():
 def parse_with_llm(text: str, *, settings=None) -> dict:
     if settings is None:
         settings = load_settings()
-    if not settings.get('use_llm', False):
+    settings = configuration(settings)
+    if not settings:
         return None
+    if settings["host"] == "api.deepseek.com":
+        return model_fields(text, settings) or None
     
     api_url = settings.get('api_url', '').strip()
     api_key = settings.get('api_key', '').strip()
@@ -44,7 +48,7 @@ def parse_with_llm(text: str, *, settings=None) -> dict:
     full_prompt = f"{DEFAULT_PROMPT}\n\n论文文本内容：\n{text[:3000]}"
     
     data = {
-        "model": "deepseek-chat",
+        "model": settings.get("llm_model") or DEFAULT_MODEL,
         "messages": [{"role": "user", "content": full_prompt}],
         "max_tokens": 500
     }

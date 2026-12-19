@@ -30,11 +30,15 @@ def make_request(url: str, params: Dict = None, headers: Dict = None,
                                     timeout=timeout, proxies=proxies)
             response.raise_for_status()
             return response.json()
-        except Exception as e:
-            wait_time = (2 ** attempt) * 1
-            logger.warning(f"Request failed (attempt {attempt+1}/{retries}): {e}, retry in {wait_time}s")
+        except Exception as exc:
+            # 异常文本常包含请求参数、代理地址或口令，不记录原始异常或 URL。
+            status = getattr(getattr(exc, 'response', None), 'status_code', None)
+            logger.warning("题录查询失败 (%d/%d)：%s%s", attempt + 1, retries,
+                           type(exc).__name__, f" HTTP {status}" if type(status) is int else "")
+            if type(status) is int and 400 <= status < 500:
+                break
             if attempt < retries - 1:
-                time.sleep(wait_time)
+                time.sleep(2 ** attempt)
     return None
 
 
@@ -56,6 +60,18 @@ def _first_text(value) -> str:
     if isinstance(value, list):
         return next((_text(v) for v in value if _text(v)), '')
     return _text(value)
+
+
+def _number(value):
+    return str(value) if type(value) is int else (_text(value) or None)
+
+
+def _pagination(first, last=None):
+    """网络先发的占位页码 1–1 不能作为正式页码。"""
+    first, last = _number(first), _number(last)
+    if not first or re.fullmatch(r"1\s*[-‐‑–—]\s*1", first) or first == last == "1":
+        return None
+    return f"{first}-{last}" if last and first != last else first
 
 
 def _year(value) -> Optional[int]:
@@ -101,21 +117,27 @@ def _crossref_paper(item: Dict) -> Dict:
         if name:
             authors.append(name)
     online = _crossref_year(item, 'published-online')
+    title = _first_text(item.get('title'))
+    subtitle = _first_text(item.get('subtitle'))
+    if title and subtitle and normalize_title(subtitle) not in normalize_title(title):
+        title = title.rstrip(':： ') + ': ' + subtitle
     paper = {
         'doi': valid_doi(item.get('DOI')),
-        'title': _first_text(item.get('title')),
+        'title': title,
         'authors': normalize_authors('; '.join(authors)),
-        'year': (_crossref_year(item, 'published-print') or online
+        'year': (_crossref_year(item, 'published-print')
+                 or _crossref_year(_object(item.get('journal-issue')), 'published-print') or online
                  or _crossref_year(item, 'published') or _crossref_year(item, 'issued')),
         'year_online': online,
-        'venue': normalize_venue(_first_text(item.get('container-title'))),
+        'venue': normalize_venue(_first_text(item.get('container-title'))
+                                 or _text(_object(item.get('event')).get('name'))),
         'url': _text(item.get('URL')),
         'type': _text(item.get('type')) or 'article',
         'score': item.get('score', 0),
     }
-    for key, field in [('volume', 'volume'), ('issue', 'issue'), ('pages', 'page')]:
-        value = item.get(field)
-        paper[key] = str(value) if type(value) is int else (_text(value) or None)
+    paper['volume'] = _number(item.get('volume'))
+    paper['issue'] = _number(item.get('issue')) or _number(_object(item.get('journal-issue')).get('issue'))
+    paper['pages'] = _pagination(item.get('page')) or _number(item.get('article-number'))
     return paper
 
 
@@ -142,37 +164,58 @@ def query_crossref(title: str = None, authors: str = None, year: int = None,
     query = ' '.join(query_parts).strip()
     if not query:
         return []
-    params = {'query.bibliographic': query[:500], 'rows': 5, 'mailto': config.RESOLVER_EMAIL}
+    params = {'query.bibliographic': query[:500], 'rows': 5}
+    email = _text(config.RESOLVER_EMAIL)
+    if email and not email.lower().endswith('@example.com'):
+        params['mailto'] = email
     result = _object(make_request(config.CROSSREF_API_URL, params))
     items = _rows(_object(result.get('message')).get('items'))
     return [_crossref_paper(item) for item in items[:5]]
 
 
+def _openalex_paper(work):
+    authors = []
+    for entry in _rows(work.get('authorships')):
+        name = (_text(entry.get('raw_author_name')) or _text(_object(entry.get('author')).get('display_name'))
+                or _text(entry.get('display_name')))
+        if name:
+            authors.append(format_author_from_display_name(name))
+    source = _object(_object(work.get('primary_location')).get('source')) or _object(work.get('host_venue'))
+    biblio = _object(work.get('biblio'))
+    return {
+        'doi': valid_doi(work.get('doi')) or valid_doi(_object(work.get('ids')).get('doi')),
+        'title': _text(work.get('title')) or _text(work.get('display_name')),
+        'authors': normalize_authors('; '.join(authors)),
+        'year': _year(work.get('publication_year')),
+        'venue': normalize_venue(_text(source.get('display_name'))),
+        'volume': _number(biblio.get('volume')),
+        'issue': _number(biblio.get('issue')),
+        'pages': _pagination(biblio.get('first_page'), biblio.get('last_page')),
+        'score': work.get('relevance_score', 0),
+        'url': _text(work.get('doi')) or _text(work.get('id')),
+    }
+
+
+def query_openalex_by_doi(doi: str) -> Optional[Dict]:
+    doi = valid_doi(doi)
+    if not doi:
+        return None
+    work = _object(make_request(f"{config.OPENALEX_API_URL}/https://doi.org/{quote(doi)}"))
+    paper = _openalex_paper(work)
+    if (paper['doi'] or '').lower() == doi.lower():
+        return paper
+    return None
+
+
 def query_openalex(title: str = None, year: int = None) -> List[Dict]:
-    if not _text(title):
+    title = _text(title)
+    if not title:
         return []
-    query = f'title.search:"{title}"'
+    params = {'search.title': title[:500], 'per_page': 5}
     if _year(year):
-        query += f',publication_year:{year}'
-    result = _object(make_request(config.OPENALEX_API_URL, {'filter': query, 'per-page': 5}))
-    items = []
-    for work in _rows(result.get('results'))[:5]:
-        authors = []
-        for entry in _rows(work.get('authorships')):
-            name = _text(_object(entry.get('author')).get('display_name')) or _text(entry.get('display_name'))
-            if name:
-                authors.append(format_author_from_display_name(name))
-        source = _object(_object(work.get('primary_location')).get('source')) or _object(work.get('host_venue'))
-        items.append({
-            'doi': valid_doi(work.get('doi')),
-            'title': _text(work.get('title')),
-            'authors': normalize_authors('; '.join(authors)),
-            'year': _year(work.get('publication_year')),
-            'venue': normalize_venue(_text(source.get('display_name'))),
-            'score': work.get('relevance_score', 0),
-            'url': _text(work.get('doi')) or _text(work.get('id')),
-        })
-    return items
+        params['filter'] = f'publication_year:{year}'
+    result = _object(make_request(config.OPENALEX_API_URL, params))
+    return [_openalex_paper(work) for work in _rows(result.get('results'))[:5]]
 
 
 _HAN = r'[\u3400-\u9fff]'

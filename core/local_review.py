@@ -29,7 +29,7 @@ def _verify_pdf(snapshot):
     return path
 
 
-def suggest_pdf(db, batch, paper):
+def suggest_pdf(db, batch, paper, *, model_settings=None):
     from core.extractor import extract_metadata_from_pdf
     from core.resolver import titles_conflict
 
@@ -55,8 +55,20 @@ def suggest_pdf(db, batch, paper):
     if meta.get("error"):
         return Suggestion(paper, {}, f"无法读取 PDF。{meta['error']}")
 
-    values = clean_fields(meta, BATCH_FIELDS["pdf"])
     notes = [f"本地附件    {source.path}"]
+    values = clean_fields(meta, BATCH_FIELDS["pdf"])
+    if model_settings is not None:
+        from core.model_review import model_fields
+
+        pdf_doi, old_doi = valid_doi(meta.get("doi")), valid_doi(paper.get("doi"))
+        if pdf_doi and old_doi and pdf_doi.casefold() != old_doi.casefold():
+            return Suggestion(paper, {}, "附件 DOI 与原记录不符，未发送文本。")
+        if not (meta.get("text") or "").strip():
+            return Suggestion(paper, {}, "未提取到首页文字，未发送文本。")
+        values = model_fields(meta["text"], model_settings)
+        if not values:
+            return Suggestion(paper, {}, "模型没有返回能在首页核对的字段，请检查配置或查看原文。")
+        notes.append("大模型建议仅供核对，已滤除无法在原文找到的值。")
     if meta.get("doi_uncertain"):
         values.pop("doi", None)
         notes.append("DOI 存在歧义，未采用。")
@@ -72,7 +84,7 @@ def suggest_pdf(db, batch, paper):
             values.pop("doi")
             notes.append(f"DOI 已归属论文 #{owner['id']}，请在文献库检查中核对。")
     values = {k: v for k, v in values.items() if str(paper.get(k)) != str(v)}
-    manual = set()
+    manual = set(values) if model_settings is not None else set()
     if titles_conflict(paper.get("title"), values.get("title")):
         manual.update(values)
         notes.append("PDF 题名与当前记录明显不符，请先核实附件，再逐项勾选。")
@@ -89,11 +101,14 @@ def suggest_pdf(db, batch, paper):
     return PDFSuggestion(paper, values, "\n".join(notes), snapshot, frozenset(manual))
 
 
-def exclude_duplicate_dois(results):
+def exclude_duplicate_dois(results, *, online=False):
     """同批多个附件存在相同 DOI 时，不让第一次写入决定归属。"""
     counts = Counter(r.values["doi"].casefold() for r in results if "doi" in r.values)
     for i, result in enumerate(results):
         if "doi" in result.values and counts[result.values["doi"].casefold()] > 1:
+            if online:
+                results[i] = replace(result, values={}, note=result.note + "\n多条记录命中同一 DOI，已跳过，请先核对版本。")
+                continue
             results[i] = replace(result, values={k: v for k, v in result.values.items() if k != "doi"},
                                  note=result.note + "\n本批多篇论文的 DOI 相同，已跳过 DOI。")
 
