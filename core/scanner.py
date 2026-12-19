@@ -5,6 +5,8 @@ import json
 from typing import List, Dict, Tuple, Optional
 from pathlib import Path
 
+from core.paths import attachment_path
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -136,15 +138,31 @@ def compare_file_changes(existing_info: Dict, new_info: Dict) -> bool:
             existing_info.get('mtime') != new_info.get('mtime'))
 
 
-def library_path(path: str, root_dir: str) -> str:
-    """按数据库所在目录保存路径。Windows 跨盘时保留绝对路径。"""
+def registered_paths(db) -> set[str]:
+    """每批扫描只读一次原始路径，避免对每个文件遍历三张表。"""
+    with db.connection() as conn:
+        return {path for (path,) in conn.execute("""
+            SELECT path FROM pdf_files
+            UNION ALL SELECT file_path FROM patents
+            UNION ALL SELECT file_path FROM softwares
+        """) if path}
+
+
+def library_path(path: str, root_dir: str, registered: set[str] | None = None) -> str:
+    """保留旧库已有的路径写法。Windows 跨盘时使用绝对路径。"""
     try:
-        return os.path.relpath(path, root_dir)
+        relative = os.path.relpath(path, root_dir)
     except ValueError:
         return os.path.abspath(path)
+    if registered and relative not in registered and os.sep in relative:
+        legacy = relative.replace(os.sep, "/" if os.sep == "\\" else "\\")
+        # 必须是同一个路径，不能因为内容相同或存在硬链接就丢掉其他附件。
+        if legacy in registered and attachment_path(root_dir, legacy) == Path(root_dir) / relative:
+            return legacy
+    return relative
 
 
-def copy_dropped_pdf(path: str, root_dir: str, db=None) -> str:
+def copy_dropped_pdf(path: str, root_dir: str, db=None, *, reuse_paper=True) -> str:
     """库内文件直接使用。外部同名文件复用相同内容的副本，避免覆盖其他文件。"""
     import shutil
     from itertools import count
@@ -155,21 +173,23 @@ def copy_dropped_pdf(path: str, root_dir: str, db=None) -> str:
         return str(source)
 
     digest = None
-    if db is not None:
+    if db is not None and reuse_paper:
         digest = compute_sha256(source)
         duplicate = db.get_paper_by_pdf_sha256(digest)
         if duplicate:
             # 旧附件可能已移动或替换，复用之前先检查库内的实际文件。
-            saved = (root / duplicate["file_path"]).resolve()
+            saved = attachment_path(root, duplicate["file_path"]).resolve()
             if saved.is_relative_to(root) and saved.is_file() and compute_sha256(saved) == digest:
                 return str(saved)
 
     for counter in count():
         target = root / (source.name if counter == 0 else f"{source.stem}_{counter}{source.suffix}")
         if db is not None and not target.exists():
-            # 附件暂时缺失时，不能把同名的另一篇论文绑定到旧条目。
+            # 失效证书没有指纹可供核对，必须留给用户手动重定位。
+            if db.has_certificate(target.name):
+                continue
             reserved = db.get_pdf_by_path(target.name)
-            if reserved and reserved["sha256"] != digest and db.get_paper_by_pdf_path(target.name):
+            if reserved and (not reuse_paper or reserved["sha256"] != digest) and db.get_paper_by_pdf_path(target.name):
                 continue
         try:
             output = target.open("xb")

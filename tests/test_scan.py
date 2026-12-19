@@ -60,6 +60,85 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(self.scan(), [])
         self.assertEqual(len(self.db.get_all_papers()), 1)
 
+    def test_other_platform_paths_survive_refresh_and_content_updates(self):
+        path = self.root / "sub" / "article.pdf"
+        create_pdf(path, "Original")
+        paper_id = self.scan()[0]["id"]
+        separator = "/" if os.sep == "\\" else "\\"
+        legacy = f"sub{separator}article.pdf"
+        self.db.update_pdf_path(str(path.relative_to(self.root)), legacy)
+        create_pdf(path.with_name("a.pdf"), "Patent")
+        create_pdf(path.with_name("b.pdf"), "Software")
+        self.db.upsert_patent(title="Patent", file_path=f"sub{separator}a.pdf")
+        self.db.upsert_software(title="Software", file_path=f"sub{separator}b.pdf")
+        self.assertEqual(self.scan(), [])
+        create_pdf(path, "New content")
+        self.assertEqual(self.scan(path.parent), [{"path": legacy, "type": "paper", "id": paper_id}])
+        self.assertEqual(self.db.get_all_papers()[0]["title"], "Original")
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT path FROM pdf_files").fetchall(), [(legacy,)])
+
+    @patch("ui.main_window.QMessageBox")
+    def test_drag_recognizes_legacy_windows_paths_and_reuses_the_existing_copy(self, message):
+        path = self.root / "sub" / "article.pdf"
+        create_pdf(path, "Original")
+        self.scan()
+        legacy = r"sub\article.pdf"
+        self.db.update_pdf_path(str(path.relative_to(self.root)), legacy)
+        cert = path.with_name("cert.pdf")
+        create_pdf(cert, "Existing patent")
+        self.db.upsert_patent(title="Patent", file_path=r"sub\cert.pdf")
+        incoming = self.root.parent / "external.pdf"
+        incoming.write_bytes(path.read_bytes())
+        with patch.object(MainWindow, "_load_theme_setting"):
+            window = MainWindow(self.db, self.db.db_path)
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.close)
+        window._process_dropped_files([str(path), str(incoming), str(cert)])
+        window.tab_widget.setCurrentIndex(1)
+        with patch.object(window, "_add_patent_from_pdf") as add:
+            window._process_dropped_files([str(cert), str(path)])
+            add.assert_not_called()
+        self.assertFalse((self.root / incoming.name).exists())
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT path FROM pdf_files").fetchall(), [(legacy,)])
+        message.warning.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "Windows 文件名不能含反斜杠")
+    def test_native_backslash_filename_and_hardlinked_nested_path_stay_distinct(self):
+        literal = self.root / r"sub\paper.pdf"
+        create_pdf(literal, "Original")
+        self.scan()
+        nested = self.root / "sub" / "paper.pdf"
+        nested.parent.mkdir()
+        os.link(literal, nested)
+        self.assertEqual(len(self.scan()), 1)
+        with self.db.connection() as conn:
+            paths = {r[0] for r in conn.execute("SELECT path FROM pdf_files")}
+        self.assertEqual(paths, {literal.name, "sub/paper.pdf"})
+
+    @patch("ui.main_window.QMessageBox")
+    def test_drops_cannot_occupy_missing_certificate_or_paper_paths(self, message):
+        self.db.upsert_software(title="旧证书", file_path="incoming.pdf")
+        paper = self.db.upsert_paper(title="旧论文")
+        self.db.link_paper_pdf(paper, self.db.upsert_pdf_file("patent.pdf", "old", 1, 1, "success"))
+        with patch.object(MainWindow, "_load_theme_setting"):
+            window = MainWindow(self.db, self.db.db_path)
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.close)
+        with patch("core.extractor.extract_certificate_info", return_value={"type": "unknown"}):
+            for tab, name in enumerate(("incoming", "patent")):
+                incoming = self.root.parent / f"{name}.pdf"
+                create_pdf(incoming, "New")
+                window.tab_widget.setCurrentIndex(tab)
+                window._process_dropped_files([str(incoming)])
+                self.assertFalse((self.root / incoming.name).exists())
+                self.assertEqual((self.root / f"{name}_1.pdf").read_bytes(), incoming.read_bytes())
+        self.assertEqual(self.db.get_all_patents()[0]["file_path"], "patent_1.pdf")
+        self.assertEqual(self.db.get_paper_by_pdf_path("patent.pdf")["id"], paper)
+        self.assertEqual(self.db.get_all_softwares()[0]["file_path"], "incoming.pdf")
+        message.warning.assert_not_called()
+
     def test_no_doi_and_changed_file_keep_manual_edits_and_links(self):
         first = self.root / "a.pdf"
         create_pdf(first, "First")

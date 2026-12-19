@@ -3,6 +3,7 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                 QFileDialog, QProgressBar, QMessageBox, QSplitter, QApplication, QInputDialog, QDialog, QGroupBox, QFormLayout, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QStackedWidget, QFrame, QListWidget, QListWidgetItem, QProgressDialog, QMenu, QTextEdit)
 from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker
 from PySide6.QtGui import QAction, QKeySequence, QShortcut, QIcon
+from core.paths import attachment_path
 from ui.file_opener import open_local_path
 from ui.table_model import PaperTableModel
 from ui.patent_table_model import PatentTableModel
@@ -58,11 +59,12 @@ class ScanThread(QThread):
         self.cancelled = False
 
     def run(self):
-        from core.scanner import import_paper, library_path, scan_directory
+        from core.scanner import import_paper, library_path, registered_paths, scan_directory
 
         updated = []
         try:
             files = scan_directory(self.root_dir)
+            registered = registered_paths(self.db)
             total = len(files)
             for i, path in enumerate(files, 1):
                 if self.isInterruptionRequested():
@@ -72,7 +74,7 @@ class ScanThread(QThread):
                 self.status.emit(f"扫描 {i}/{total}: {filename}")
                 self.progress.emit(int(i / total * 100))
                 try:
-                    rel_path = library_path(path, self.library_dir)
+                    rel_path = library_path(path, self.library_dir, registered)
                     # 已绑定的文件按库内类别处理，文件名仅用于判断新文件。
                     if self.db.has_certificate(rel_path):
                         continue
@@ -175,9 +177,7 @@ class MainWindow(QMainWindow):
     def _get_abs_path(self, rel_path):
         if not rel_path:
             return None
-        if os.path.isabs(rel_path):
-            return rel_path
-        return os.path.join(self.root_dir, rel_path)
+        return str(attachment_path(self.root_dir, rel_path))
     
     def _setup_ui(self):
         db_name = os.path.basename(self.db_path)
@@ -622,7 +622,7 @@ class MainWindow(QMainWindow):
     
     def _process_dropped_files(self, pdf_files):
         """处理拖入的 PDF 文件"""
-        from core.scanner import copy_dropped_pdf, import_paper, library_path
+        from core.scanner import copy_dropped_pdf, import_paper, library_path, registered_paths
 
         if self._scan_in_progress():
             return
@@ -630,10 +630,13 @@ class MainWindow(QMainWindow):
         current_tab = self.tab_widget.currentIndex()
         added_count = skipped_count = 0
         errors = []
+        registered = None
         for pdf_path in pdf_files:
             try:
-                dest_path = copy_dropped_pdf(pdf_path, self.root_dir, self.db if current_tab == 0 else None)
-                rel_path = library_path(dest_path, self.root_dir)
+                if registered is None:
+                    registered = registered_paths(self.db)
+                dest_path = copy_dropped_pdf(pdf_path, self.root_dir, self.db, reuse_paper=current_tab == 0)
+                rel_path = library_path(dest_path, self.root_dir, registered)
                 if self.db.has_certificate(rel_path):
                     skipped_count += 1
                     continue
@@ -1705,12 +1708,15 @@ class MainWindow(QMainWindow):
             return
         
         try:
-            from core.scanner import get_file_info, library_path
+            from core.scanner import get_file_info, library_path, registered_paths
 
             pdf = get_file_info(pdf_path)
             if pdf.get("error"):
                 raise OSError(pdf["error"])
-            pdf["path"] = library_path(pdf_path, self.root_dir)
+            pdf["path"] = library_path(pdf_path, self.root_dir, registered_paths(self.db))
+            if self.db.has_certificate(pdf["path"]):
+                QMessageBox.warning(self, "无法绑定", "所选文件已登记为证书，请核对原件。")
+                return
             pdf["parse_status"] = "success"
             filename = pdf["filename"]
             self.db.save_import(pdf, paper_id=paper_id, replace_path=existing_path)
@@ -1779,9 +1785,13 @@ class MainWindow(QMainWindow):
             return
         
         try:
-            from core.scanner import library_path
+            from core.scanner import library_path, registered_paths
 
-            new_rel_path = library_path(new_abs_path, self.root_dir)
+            registered = registered_paths(self.db)
+            new_rel_path = library_path(new_abs_path, self.root_dir, registered)
+            if new_rel_path in registered:
+                QMessageBox.warning(self, "无法重命名", "新路径已登记为其他附件，请换一个文件名。")
+                return
             os.rename(abs_path, new_abs_path)
             try:
                 self.db.update_pdf_path(rel_path, new_rel_path, new_filename)
@@ -3031,7 +3041,7 @@ class FulltextSearchDialog(QDialog):
     def _open_file(self, index):
         row = index.row()
         rel_path = self.result_table.item(row, 0).data(Qt.UserRole)
-        open_local_path(self, os.path.join(self.root_dir, rel_path) if rel_path else None)
+        open_local_path(self, attachment_path(self.root_dir, rel_path) if rel_path else None)
 
 
 class TagManagerDialog(QDialog):
@@ -3272,7 +3282,7 @@ class PaperDetailViewDialog(QDialog):
             self.status_label.setStyleSheet("color: orange;")
             return
         
-        open_local_path(self, os.path.join(self.root_dir, file_path))
+        open_local_path(self, attachment_path(self.root_dir, file_path))
 
     def _extract_abstract(self):
         if not self.current_paper:
@@ -3284,7 +3294,7 @@ class PaperDetailViewDialog(QDialog):
             self.status_label.setStyleSheet("color: orange;")
             return
         
-        abs_path = os.path.join(self.root_dir, file_path) if not os.path.isabs(file_path) else file_path
+        abs_path = str(attachment_path(self.root_dir, file_path))
         if not os.path.exists(abs_path):
             self.status_label.setText(f"文件不存在: {abs_path}")
             self.status_label.setStyleSheet("color: red;")

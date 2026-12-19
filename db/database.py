@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 from core.doi import normalize_doi
+from core.paths import attachment_path
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -103,7 +104,7 @@ class Database:
                 if previous is not None:
                     # 仅多附件时检查文件是否存在，避免改名后仍指向已失效路径。
                     path = previous["file_path"]
-                    if path and os.path.isfile(os.path.join(root, path)):
+                    if path and os.path.isfile(attachment_path(root, path)):
                         continue
                 papers[row["id"]] = dict(row)
         return list(papers.values())
