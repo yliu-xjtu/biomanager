@@ -61,34 +61,119 @@ def extract_text_from_pdf(pdf_path: str, max_pages: int = 5) -> Tuple[str, int]:
     return text, total_pages
 
 
+def _author_value(value, title):
+    value = (value or "").strip()
+    if (value == title or value.casefold() in {"cnki", "vip", "cqvip", "wanfang", "unknown", "author",
+                                               "administrator", "microsoft office user"}
+            or re.match(r"https?://", value, re.I)
+            or re.fullmatch(r"(?:[\w-]+\.)+(?:com|org|cn|net|edu|gov)(?:/\S*)?", value, re.I)):
+        return ""
+    return value
+
+
+def _filename_hints(result, path, meta):
+    """只有题名、刊名或年份可交叉核对时，才用规范文件名补缺，不从文件名提取 DOI。"""
+    from datetime import date
+    from pathlib import Path
+    from unicodedata import normalize
+
+    def key(text):
+        return "".join(c for c in normalize("NFKC", text or "").casefold() if c.isalnum())
+
+    match = re.fullmatch(r"((?:19|20)\d\d)-([\u3400-\u9fff（）()：:·]{3,32})-(.+)", Path(path).stem)
+    title = key(result["title"])
+    if not match or len(title) < 8 or not key(match[3]).startswith(title):
+        return ()
+    year, venue = int(match[1]), match[2]
+    if year > date.today().year + 1:
+        return ()
+    if not result.get("venue") and result.get("year") == year:
+        result["venue"] = venue
+        return ("venue",)
+    if (not result.get("year") and key(result.get("venue")) == key(venue)
+            and (meta.get("creationDate") or "").startswith(f"D:{year}")):
+        result["year"] = year
+        return ("year",)
+    return ()
+
+
+def _page_fields(doc, text):
+    from core.chinese_front import extract_chinese_front
+    from core.chinese_imprint import extract_chinese_imprint
+    from core.ieee_front import extract_ieee_front
+
+    if is_chinese_text(text):
+        front = extract_chinese_front(doc[0])
+        if front:
+            return {**front, **extract_chinese_imprint(doc)}, "zh"
+    fields = extract_ieee_front(doc, text)
+    return fields, "ieee" if fields else None
+
+
 def extract_metadata_from_pdf(pdf_path: str) -> Dict[str, any]:
-    result = {
-        'title': None, 'authors': None, 'year': None, 'venue': None,
-        'doi': None, 'url': None, 'text': '', 'page_count': 0, 'char_count': 0
-    }
+    """仅在本机读取。优先使用可验证的版面和出版字段，文字层缺失时才用本地 OCR。"""
+    from core.local_ocr import scan_text, volume_from_header
+
+    result = dict.fromkeys(("title", "authors", "year", "venue", "doi", "url", "volume", "issue", "pages"))
+    result.update(text="", page_count=0, char_count=0, filename_hints=(), ocr_fields=())
     try:
         with fitz.open(pdf_path) as doc:
             meta = doc.metadata or {}
             result["page_count"] = len(doc)
-            # OCR 判定和题录提取只看首页，不能用后页正文替代扫描版封面。
-            text = doc[0].get_text("text")
-        result["text"] = text
-        result["char_count"] = len(text.strip())
-        title = (meta.get("title") or "").strip()
-        if not _usable_title(title):
-            title = extract_title_from_text(text)
-        result["title"] = title
-        author = (meta.get("author") or "").strip()
-        if author == title or author.lower() in {"unknown", "author", "administrator", "microsoft office user"}:
-            author = ""
-        result["authors"] = author or extract_authors_from_text(text)
-        result["doi"] = extract_doi_from_text(text)
-        result["doi_uncertain"] = not result["doi"] and bool(re.search(r"\b10\.\d{3,}/", text))
-        result["year"] = extract_year_from_text(text)
-        result["venue"] = extract_venue_from_text(text)
-    except Exception as e:
-        logger.error(f"Failed to extract metadata from {pdf_path}: {e}")
-        result["error"] = str(e)
+            page = doc[0]
+            text = page.get_text("text")
+            # 缺少模型或个别 PDF 的字体/图像异常时，仍须保留原有题录。
+            try:
+                recognized = scan_text(page, text)
+            except Exception as exc:
+                logger.warning("本地 OCR 不可用：%s", type(exc).__name__)
+                recognized = ""
+            fields, layout = {}, None
+            if recognized:
+                text = recognized
+            else:
+                try:
+                    fields, layout = _page_fields(doc, text)
+                except Exception as exc:
+                    logger.warning("首页版式未能识别：%s", type(exc).__name__)
+            result.update(text=text, char_count=len(text.strip()), layout=layout)
+            title = (meta.get("title") or "").strip()
+            if not _usable_title(title):
+                title = ""
+            author = _author_value(meta.get("author"), title)
+            parse_title = extract_title_from_ocr if recognized else extract_title_from_text
+            parse_authors = extract_authors_from_ocr if recognized else extract_authors_from_text
+            result["title"] = fields.get("title") or title or parse_title(text)
+            byline = _author_value(fields.get("authors"), result["title"]) or author
+            result["authors"] = byline or (parse_authors(text) if not layout else None)
+            result["venue"] = fields.get("venue") or (extract_venue_from_text(text) if not layout else None)
+            result["year"] = fields.get("year") or (extract_year_from_text(text) if not layout else None)
+            for key in ("volume", "issue", "pages"):
+                result[key] = fields.get(key)
+            # 两个来源给出不同 DOI 时，不允许据任意一个自动关联论文。
+            ids = {doi.lower() for doi in (extract_doi_from_text(text), fields.get("doi")) if doi}
+            if len(ids) == 1 and not fields.get("doi_uncertain"):
+                result["doi"] = ids.pop()
+            result["doi_uncertain"] = bool(fields.get("doi_uncertain") or len(ids) > 1 or
+                                           (not result["doi"] and re.search(r"\b10\.\d{3,}/", text)))
+            if recognized:
+                result["local_ocr"] = True
+                result["ocr_fields"] = tuple(k for k in ("title", "authors", "venue", "year", "doi")
+                                             if result[k] and not ((k == "title" and title) or
+                                                                   (k == "authors" and author)))
+            if layout == "zh":
+                result["filename_hints"] = _filename_hints(result, pdf_path, meta)
+                if not result["volume"] and fields.get("year") and fields.get("issue"):
+                    try:
+                        volume = volume_from_header(page, fields["year"])
+                    except Exception as exc:
+                        logger.warning("图片刊头识别失败：%s", type(exc).__name__)
+                    else:
+                        if volume:
+                            result.update(volume=volume, ocr_fields=("volume",))
+    except Exception as exc:
+        logger.error("Failed to extract metadata from %s: %s", pdf_path, exc)
+        result["error"] = str(exc)
     return result
 
 
@@ -201,8 +286,27 @@ def extract_title_from_text(text: str) -> Optional[str]:
     return _title_and_end(list(_front_lines(text)))[0]
 
 
+def _ocr_front(text: str) -> str:
+    """去掉扫描件上跨行的会议名、会期以及位于卷期之前的刊头。"""
+    lines = list(_article_lines(text))
+    for i, line in enumerate(lines[:4]):
+        if re.search(r"第\s*\d+\s*卷\s*第\s*\d+\s*期", line):
+            lines = lines[i + 1:]
+            break
+        if re.match(r"^(?:19|20)\d\d\s+.*\b(?:IEEE|ACM|Conference)\b", line, re.I):
+            for j in range(i + 1, min(i + 4, len(lines))):
+                if (re.search(r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z.]*\s+\d", lines[j], re.I)
+                        and re.search(YEAR_REGEX, lines[j])):
+                    lines = lines[j + 1:]
+                    break
+            break
+    return "\n".join(line for line in lines if not re.search(
+        r"杂志社|^(?:SCIENTIA SINICA|SCIENCE CHINA PRESS|[®© ]*CrossMark)\b", line, re.I))
+
+
 def extract_title_from_ocr(text: str) -> Optional[str]:
-    return extract_title_from_text(text)
+    title = extract_title_from_text(_ocr_front(text))
+    return title.rstrip("*†‡") if title else None
 
 
 def extract_authors_from_text(text: str) -> Optional[str]:
@@ -225,7 +329,13 @@ def extract_authors_from_text(text: str) -> Optional[str]:
 
 
 def extract_authors_from_ocr(text: str) -> Optional[str]:
-    return extract_authors_from_text(text)
+    front = _ocr_front(text)
+    authors = extract_authors_from_text(front)
+    if authors and is_chinese_text(authors) and not re.search(r"[、，,;；·\s]|^作者[：:]", authors):
+        # 连在一起的中文长行更可能是下半行题名。
+        if len(authors) > 4 and not re.search(r"^作者\s*[:：]", front, re.M):
+            return None
+    return authors
 
 
 def extract_emails_from_ocr(text: str) -> List[str]:
@@ -665,7 +775,8 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
         certificate_path: 证书文件路径
         use_ocr: 是否强制使用OCR
     """
-    from core.ocr import ocr_pdf_page
+    # 自动扫描证书仅在本机识别；上传页面须由用户从详情面板明确触发。
+    from core.local_ocr import local_ocr_page as ocr_pdf_page
     result = {
         'type': None,
         'data': {},

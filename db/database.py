@@ -185,7 +185,8 @@ class Database:
     def _linked_paper(self, field: str, value: str) -> Optional[Dict[str, Any]]:
         match = {
             "path": "f.path = ?",
-            "sha256": "f.sha256 = ? AND f.parse_status NOT IN ('failed', 'pending')",
+            "sha256": ("f.sha256 = ? AND f.parse_status NOT IN ('failed', 'pending') "
+                       "AND COALESCE(f.parse_error, '') = ''"),
         }[field]
         with self.connection() as conn:
             conn.row_factory = sqlite3.Row
@@ -305,6 +306,7 @@ class Database:
                     JOIN paper_files pf ON pf.pdf_file_id = f.id
                     JOIN papers p ON p.id = pf.paper_id
                     WHERE f.sha256 = ? AND f.parse_status NOT IN ('failed', 'pending')
+                      AND COALESCE(f.parse_error, '') = ''
                     ORDER BY p.id LIMIT 1
                 """, (pdf["sha256"],)).fetchone()
                 if match:

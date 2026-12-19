@@ -163,6 +163,22 @@ class ScanTests(unittest.TestCase):
         self.assertIsNone(self.db.get_fulltext(pdf_id))
         self.resolve.assert_not_called()
 
+    def test_changed_attachment_conflict_cannot_capture_other_copies(self):
+        original = self.root / "a.pdf"
+        create_pdf(original, "Measuring Solar Activity in Winter")
+        paper_id = self.scan()[0]["id"]
+        create_pdf(original, "Exploring Maritime Shipping Routes")
+        self.assertEqual(self.scan()[0]["id"], paper_id)
+        file = self.db.get_pdf_by_path("a.pdf")
+        self.assertEqual(file["parse_status"], "needs_review")
+        self.assertTrue(file["parse_error"])
+        self.assertIsNone(self.db.get_paper_by_pdf_sha256(file["sha256"]))
+        (self.root / "b.pdf").write_bytes(original.read_bytes())
+        second_id = self.scan()[0]["id"]
+        self.assertNotEqual(paper_id, second_id)
+        self.assertEqual(self.db.get_paper_by_pdf_sha256(file["sha256"])["id"], second_id)
+        self.assertEqual(self.scan(), [])
+
     def test_doi_match_links_to_existing_manual_entry(self):
         paper_id = self.db.upsert_paper(title="Edited", doi="10.1234/example", source="manual")
         create_pdf(self.root / "paper.pdf", "From PDF", "Readable text. " * 25)
