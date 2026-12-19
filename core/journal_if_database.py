@@ -2,7 +2,8 @@
 本地期刊影响因子数据库（2024年常见SCI期刊）
 来源：Journal Citation Reports (JCR)
 """
-from typing import Optional, List, Dict
+
+from core.names import normalize_venue
 
 JOURNAL_IF_DATABASE = {
     'nature': 64.8,
@@ -322,39 +323,39 @@ JOURNAL_IF_DATABASE = {
     'fire safety journal': 2.8,
 }
 
-def get_impact_factor_from_db(journal_name: str) -> Optional[float]:
-    """从本地数据库查询影响因子"""
-    if not journal_name:
-        return None
-    
-    journal_lower = journal_name.lower().strip()
-    journal_normalized = journal_lower.replace('-', '').replace(' ', '')
-    
-    for name, if_value in JOURNAL_IF_DATABASE.items():
-        name_normalized = name.replace('-', '').replace(' ', '')
-        if name in journal_lower or journal_lower in name:
-            return float(if_value)
-        if name_normalized == journal_normalized:
-            return float(if_value)
-    
-    return None
 
 def normalize_journal_name(name: str) -> str:
-    """标准化期刊名称"""
-    if not name:
-        return ''
-    return name.strip().lower()
+    """期刊全名和白名单别名使用同一匹配键。"""
+    return normalize_venue(name).casefold()
 
-def search_journal_in_db(keyword: str) -> List[Dict[str, float]]:
-    """模糊搜索期刊"""
-    if not keyword or len(keyword) < 3:
+
+def _build_factor_index():
+    factors = {}
+    for name, value in JOURNAL_IF_DATABASE.items():
+        factors.setdefault(normalize_journal_name(name), set()).add(float(value))
+    # 不同表项归一到同一刊名时，只有数值一致才可自动采用。
+    return {name: values.pop() for name, values in factors.items() if len(values) == 1}
+
+
+_FACTORS_BY_NAME = _build_factor_index()
+
+
+def get_impact_factor_from_db(journal_name: str) -> float | None:
+    """自动赋值要求完整期刊名一致，不能使用搜索建议。"""
+    return _FACTORS_BY_NAME.get(normalize_journal_name(journal_name))
+
+
+def search_journal_in_db(keyword: str) -> list[dict[str, str | float]]:
+    """按用户输入的部分刊名或已知别名列出候选，仅供手动查找。"""
+    keyword = " ".join(keyword.split()).casefold() if isinstance(keyword, str) else ""
+    if len(keyword) < 3:
         return []
-    
-    keyword = normalize_journal_name(keyword)
+
+    key = normalize_journal_name(keyword)
     results = []
-    
-    for name, if_value in JOURNAL_IF_DATABASE.items():
-        if keyword in name:
-            results.append({'journal_name': name, 'impact_factor': if_value})
-    
-    return results[:10]
+    for name, value in JOURNAL_IF_DATABASE.items():
+        if keyword in name.casefold() or key == normalize_journal_name(name):
+            results.append({"journal_name": name, "impact_factor": value})
+            if len(results) == 10:
+                break
+    return results

@@ -7,7 +7,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from itertools import combinations
 
-from core.doi import normalize_doi
+from core.doi import normalize_doi, valid_doi
+from core.names import author_key
 from db.maintenance import read_snapshot
 
 
@@ -28,7 +29,6 @@ _REASONS = {
     "author": "标题和第一作者相同",
 }
 _MAX_GROUP = 32
-_DOI = re.compile(r"10\.[0-9]{4,9}/\S+")
 _SHA256 = re.compile(r"[a-fA-F0-9]{64}")
 _HAN = r"[\u3400-\u9fff]"
 _HAN_SPACES = re.compile(rf"(?<={_HAN})\s+|\s+(?={_HAN})")
@@ -58,28 +58,17 @@ def _title(value) -> str:
     return text
 
 
-def _first_author(value) -> str:
-    name = re.split(r";|、|\s+(?:and|&)\s+", _text(value), maxsplit=1)[0].strip()
-    if name.count(",") == 1:
-        family, given = name.split(",")
-        name = f"{given} {family}"
-    name = _HAN_SPACES.sub("", " ".join(name.replace(".", " ").split()))
-    if name in {"unknown", "anonymous", "unknown author", "n/a", "none",
-                "未知", "佚名", "匿名", "未知作者", "不详", "作者不详"}:
-        return ""
-    return name if sum(char.isalpha() for char in name) >= 2 else ""
-
-
-def _paper_keys(row, doi: str) -> set[tuple]:
+def _paper_keys(row) -> set[tuple]:
     keys = set()
-    if _DOI.fullmatch(doi) and any(c.isalnum() for c in doi.partition("/")[2]):
-        keys.add(("doi", doi))
+    doi = valid_doi(row["doi"])
+    if doi:
+        keys.add(("doi", doi.lower()))
     title = _title(row["title"])
     if title:
         year = str(row["year"]).strip()
         if re.fullmatch(r"[12][0-9]{3}", year):
             keys.add(("year", title, year))
-        author = _first_author(row["authors"])
+        author = author_key(row["authors"])
         if author:
             keys.add(("author", title, author))
     return keys
@@ -112,10 +101,8 @@ def _pairs(conn: sqlite3.Connection, ids: tuple = ()) -> list[DuplicatePair]:
     keys_by_id, dois = {}, {}
     for row in cursor.execute(sql + " ORDER BY id", ids):
         # DOI 仅去常见前缀、首尾空白并转小写，不能按标题规则折叠不同标识符。
-        raw = row["doi"] if isinstance(row["doi"], str) else None
-        doi = (normalize_doi(raw) or "").lower()
-        dois[row["id"]] = doi
-        keys_by_id[row["id"]] = _paper_keys(row, doi)
+        dois[row["id"]] = (normalize_doi(row["doi"]) or "").lower()
+        keys_by_id[row["id"]] = _paper_keys(row)
     if len(keys_by_id) < 2:
         return []
 

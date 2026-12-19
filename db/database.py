@@ -5,7 +5,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
-from core.doi import normalize_doi
+from core.doi import normalize_doi, valid_doi
 from core.paths import attachment_path
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -120,10 +120,24 @@ class Database:
             "http://dx.doi.org/", "doi:", "doi: ",
         )]
         placeholders = ", ".join("?" for _ in variants)
-        return conn.execute(
+        found = conn.execute(
             f"SELECT * FROM papers WHERE doi COLLATE NOCASE IN ({placeholders}) "
             "ORDER BY doi = ? DESC, id LIMIT 1", (*variants, doi)
         ).fetchone()
+        if found or not valid_doi(doi):
+            return found
+        # 旧库还可能含有前后空白、DOI : 等非标准前缀。用索引限定到该 DOI
+        # 的前缀区间和不以 10. 开头的记录，再比较完整标识符，不能按子串关联。
+        # 用 UNION ALL 让 SQLite 分别使用大小写不敏感索引和普通索引。
+        target = doi.lower()
+        for pid, raw in conn.execute("""
+            SELECT id, doi FROM papers WHERE doi COLLATE NOCASE BETWEEN ? AND ?
+            UNION ALL SELECT id, doi FROM papers WHERE doi < '10.'
+            UNION ALL SELECT id, doi FROM papers WHERE doi >= '10/'
+        """, (doi, doi + chr(0x10ffff))):
+            if (normalize_doi(raw) or "").lower() == target:
+                return conn.execute("SELECT * FROM papers WHERE id = ?", (pid,)).fetchone()
+        return None
 
     def get_paper_by_doi(self, doi: Optional[str]) -> Optional[Dict[str, Any]]:
         doi = normalize_doi(doi)
@@ -267,6 +281,14 @@ class Database:
                 """, (pdf["sha256"],)).fetchone()
                 if match:
                     paper_id = match[0]
+            if paper_id is None and pdf and fields and valid_doi(fields.get("doi")):
+                # 解析期间可能有其他进程录入了相同 DOI。复查时只用本地题名，不在事务中联网。
+                from core.resolver import titles_conflict
+                conn.row_factory = sqlite3.Row
+                existing = self._find_doi(conn, valid_doi(fields["doi"]))
+                if existing and titles_conflict(fields.get("title"), existing["title"]):
+                    fields = dict(fields, doi=None, source="review", confidence=0)
+                    pdf = dict(pdf, parse_status="needs_review")
             if paper_id is None:
                 paper_id = self.upsert_paper(**fields, preserve_existing=True, connection=conn)
             if pdf is not None:
