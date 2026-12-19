@@ -1,0 +1,5 @@
+-r requirements.txt
+PyInstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+# PyInstaller converts the project PNG to an .icns on macOS.
+Pillow==12.2.0 ; sys_platform == "darwin"

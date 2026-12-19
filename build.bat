@@ -1,38 +1,15 @@
 @echo off
-echo ========================================
-echo BioManager Build Script
-echo ========================================
-
-REM Check if PyInstaller is installed
-python -m pip show pyinstaller >nul 2>&1
-if errorlevel 1 (
-    echo Installing PyInstaller...
-    python -m pip install pyinstaller
+setlocal
+cd /d "%~dp0"
+if not exist ".venv-build\Scripts\python.exe" (
+    python -m venv .venv-build || goto :failed
 )
-
-REM Create resources directory if not exists
-if not exist "resources\icons" mkdir "resources\icons"
-
-REM Check if icon exists
-if not exist "resources\icons\app.ico" (
-    echo WARNING: Icon file not found at resources/icons/app.ico
-    echo Building without icon...
-)
-
-REM Build the executable
-echo Building BioManager...
-python -m PyInstaller build.spec --clean
-
-if errorlevel 1 (
-    echo.
-    echo ========================================
-    echo Build FAILED! Check errors above.
-    echo ========================================
-) else (
-    echo.
-    echo ========================================
-    echo Build complete!
-    echo Executable: dist\BioManager.exe
-    echo ========================================
-)
+".venv-build\Scripts\python.exe" -m pip install -r requirements-build.txt || goto :failed
+".venv-build\Scripts\python.exe" tools\build_desktop.py || goto :failed
+echo Built and checked dist\BioManager.exe
 pause
+exit /b 0
+:failed
+echo Build failed. Check the log above.
+pause
+exit /b 1
