@@ -32,9 +32,10 @@ def read_snapshot(db):
         yield conn
 
 
-def _check_schema(conn):
+def _check_schema(conn, extra_tables):
     # 旧库可缺少级联约束，但额外的列或关联可能携带无法迁移的用户数据。
     affected = {"patents", "softwares", "papers", "pdf_files", "paper_files", "paper_tags", "pdf_fulltext"}
+    affected.update(extra_tables)
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view')").fetchone():
         raise ValueError("当前库包含自定义触发器或视图，无法保证可从备份恢复。")
 
@@ -56,13 +57,13 @@ def _check_schema(conn):
 
 
 @contextmanager
-def maintenance_transaction(db):
+def maintenance_transaction(db, *, extra_tables=(), connection=None):
     """先取得写锁，再复核用户看过的数据，防止另一进程在备份与写入之间修改库。"""
     original = library_file(db)
-    with db.connection() as conn:
+    with db.connection(connection) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
-        _check_schema(conn)
+        _check_schema(conn, extra_tables)
         yield conn
         if library_file(db) != original:
             raise ValueError('操作期间文献库已切换，请重新检查。')
