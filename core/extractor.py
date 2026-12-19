@@ -671,7 +671,7 @@ def extract_certificate_info(certificate_path: str, use_ocr: bool = False) -> Di
         certificate_path: 证书文件路径
         use_ocr: 是否强制使用OCR
     """
-    # 自动扫描证书仅在本机识别；上传页面须由用户从详情面板明确触发。
+    # 基础提取只在本机运行。经授权的导入补识在查重后单独进行。
     from core.local_ocr import local_ocr_page as ocr_pdf_page
     from core.patent_fields import inventor_candidates, read_form, reconcile, uncertain_names, verified_scan
     certificate_path = str(certificate_path)

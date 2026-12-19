@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
 from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker, QTimer, QItemSelectionModel
 from PySide6.QtGui import QAction, QKeySequence, QShortcut, QIcon
 from core.paths import attachment_path
+from core.import_services import DetectedCertificate, ImportSession, Services
 from core.settings import read_preferences, write_preferences
 from ui.file_opener import open_local_path
 from ui.list_filter import ListFilter
@@ -37,8 +38,8 @@ logger = logging.getLogger(__name__)
 class _CertificateImports:
     """扫描和拖放共用同一套专利去重与缺号提示。"""
 
-    def __init__(self, db):
-        self.db = db
+    def __init__(self, db, session):
+        self.db, self.session = db, session
         self.missing = set()
         self.duplicates = []
 
@@ -48,23 +49,39 @@ class _CertificateImports:
             self.missing.add(path)
         return row is not None
 
-    @staticmethod
-    def read_patent(path):
-        from core.extractor import extract_certificate_info
+    def duplicate(self, result):
+        if result.get("type") == "patent":
+            number = self.db.existing_patent_number(result["data"])
+            if number:
+                self.duplicates.append(number)
+                return True
+        return False
 
-        result = extract_certificate_info(path)
-        return result["data"] if result.get("type") == "patent" else {}
+    def add_patent(self, path, result, actual_path, digest, *, prior_ocr=None):
+        from core.import_patent import improve_patent
+        from core.smart_review import patent_issues
 
-    def add_patent(self, path, data):
+        if self.duplicate(result):
+            return None
+        data = result["data"] if result.get("type") == "patent" else {}
         fields = {key: data.get(key) or "" for key in (
             "patent_number", "grant_number", "inventors", "patentee", "application_date", "grant_date"
         )}
+        created = {}
+        services = Services(self.session, "patent", actual_path, digest, prior_ocr=prior_ocr)
+        changes = {}
+        if self.session.options.enabled:
+            changes = improve_patent(result, services)
+            fields.update(changes)
+        services.check(self.db)
         new_id, duplicate = self.db.import_patent(
-            title=data.get("title") or os.path.basename(path),
+            title=data.get("title") or os.path.basename(path), created=created,
             patent_type=data.get("patent_type") or "发明", file_path=path, **fields
         )
         if duplicate:
             self.duplicates.append(duplicate)
+        elif self.session.options.enabled:
+            services.finish(created, path, changes, patent_issues(fields))
         elif not fields["patent_number"].strip():
             self.missing.add(path)
         return new_id
@@ -87,86 +104,111 @@ class ScanThread(QThread):
     progress = Signal(int)
     status = Signal(str)
     
-    def __init__(self, db, root_dir):
+    def __init__(self, db, root_dir, *, dropped=None, tab=None):
         super().__init__()
         self.db = db
         self.root_dir = root_dir
         self.library_dir = os.path.dirname(os.path.abspath(db.db_path))
         self.errors = []
-        self.certificates = _CertificateImports(db)
+        self.dropped, self.tab = dropped, tab
+        boundary = self.library_dir if dropped is not None else root_dir
+        self.session = ImportSession(db, boundary, cancelled=self.isInterruptionRequested,
+                                     status=self.status.emit)
+        self.certificates = _CertificateImports(db, self.session)
         self.cancelled = False
+        self.skipped = 0
 
     def run(self):
-        from core.scanner import import_paper, library_path, registered_paths, scan_directory
+        from core.scanner import registered_paths, scan_directory
 
         updated = []
         try:
-            files = scan_directory(self.root_dir)
+            files = self.dropped if self.dropped is not None else scan_directory(self.root_dir)
             registered = registered_paths(self.db)
-            total = len(files)
+            action = "导入" if self.dropped is not None else "扫描"
             for i, path in enumerate(files, 1):
                 if self.isInterruptionRequested():
                     self.cancelled = True
                     break
                 filename = os.path.basename(path)
-                self.status.emit(f"扫描 {i}/{total}: {filename}")
-                self.progress.emit(int(i / total * 100))
+                self.status.emit(f"{action} {i}/{len(files)} · {filename}")
+                self.progress.emit(int((i - 1) / len(files) * 100))
                 try:
-                    rel_path = library_path(path, self.library_dir, registered)
-                    # 已绑定的文件按库内类别处理，文件名仅用于判断新文件。
-                    if self.certificates.linked(rel_path):
-                        continue
-                    is_pdf = filename.lower().endswith(".pdf")
-                    certificate_name = any(kw in filename.lower() for kw in
-                                           ("专利", "软著", "证书", "certificate", "patent"))
-                    if not is_pdf or (certificate_name and not self.db.get_pdf_by_path(rel_path)):
-                        self._process_certificate(path, rel_path, updated)
+                    item = self._process_file(path, registered)
+                    if item:
+                        updated.append(item)
                     else:
-                        paper_id = import_paper(self.db, path, rel_path)
-                        if paper_id is not None:
-                            updated.append({"path": rel_path, "type": "paper", "id": paper_id})
+                        self.skipped += 1
                 except Exception as exc:
                     self.errors.append(f"{filename}: {exc}")
                     logger.error("Failed to process %s: %s", filename, exc)
+            self.cancelled = self.cancelled or self.isInterruptionRequested()
             if not self.cancelled:
-                self.status.emit(f"扫描完成，新增/更新 {len(updated)} 项")
+                self.progress.emit(100)
+                self.status.emit(f"{action}完成，新增/更新 {len(updated)} 项")
         except Exception as exc:
             self.errors.append(str(exc))
             self.status.emit(f"扫描错误: {exc}")
         finally:
+            self.session.cancelled = lambda: True
+            self.session.status = lambda msg: None
             self.finished.emit(updated)
 
-    def _process_certificate(self, path, rel_path, updated):
-        """处理证书图片和 PDF 文件"""
+    def _process_file(self, path, registered):
         from core.extractor import extract_certificate_info
+        from core.scanner import compute_sha256, copy_dropped_pdf, import_paper, library_path
 
-        try:
+        # 拖入外部专利时，先在本机查重再复制。副本与原件一致后才允许按需联网。
+        result = digest = None
+
+        def before_copy(source):
+            nonlocal result, digest
+            digest = compute_sha256(source)
+            result = extract_certificate_info(source)
+            return not self.certificates.duplicate(result)
+
+        if self.dropped is not None:
+            path = copy_dropped_pdf(path, self.library_dir, self.db, registered=registered,
+                                    reuse_paper=self.tab == 0, before_copy=before_copy if self.tab == 1 else None)
+            if path is None:
+                return None
+        relative = library_path(path, self.library_dir, registered)
+        registered.add(relative)
+        if self.certificates.linked(relative):
+            return None
+        name = os.path.basename(path).lower()
+        certificate = (not name.endswith(".pdf") or
+                       ((any(kw in name for kw in ("专利", "软著", "证书", "certificate", "patent"))
+                         or re.search(r"\bzl\s*\d{12}", name)) and not self.db.get_pdf_by_path(relative)))
+        prior_ocr = detected = None
+        if self.tab == 0 or (self.tab is None and not certificate):
+            try:
+                pid = import_paper(self.db, path, relative, session=self.session)
+                return {"path": relative, "type": "paper", "id": pid} if pid is not None else None
+            except DetectedCertificate as page:
+                detected, digest, prior_ocr = page.kind, page.digest, page.text
+        if self.db.get_paper_by_pdf_path(relative):
+            return None
+        if result is None:
+            digest = digest or compute_sha256(path)
             result = extract_certificate_info(path)
-            
-            if result.get('type') == 'patent':
-                patent_id = self.certificates.add_patent(rel_path, result["data"])
-                if patent_id is not None:
-                    updated.append({'path': rel_path, 'type': 'patent', 'id': patent_id})
-                
-            elif result.get('type') == 'software':
-                data = result['data']
-                software_id = self.db.upsert_software(
-                    software_name=data.get('software_name') or '',
-                    title=data.get('software_name') or os.path.basename(path),
-                    version=data.get('version') or '',
-                    registration_number=data.get('registration_number') or '',
-                    copyright_holder=data.get('copyright_holder') or '',
-                    development_date=data.get('development_date') or '',
-                    file_path=rel_path
-                )
-                updated.append({'path': rel_path, 'type': 'software', 'id': software_id})
-            
-            else:
-                logger.info(f"[DEBUG] No certificate detected: {os.path.basename(path)}")
-        
-        except Exception as e:
-            self.errors.append(f"{os.path.basename(path)}: {e}")
-            logger.error(f"[ERROR] Failed to process certificate {os.path.basename(path)}: {e}")
+        kind = detected or {1: "patent", 2: "software"}.get(self.tab, result.get("type"))
+        if kind == "patent":
+            pid = self.certificates.add_patent(relative, result, path, digest, prior_ocr=prior_ocr)
+        elif kind == "software":
+            data = result["data"] if result.get("type") == kind else {}
+            pid = self.db.upsert_software(
+                software_name=data.get("software_name") or "",
+                title=data.get("software_name") or os.path.basename(path),
+                version=data.get("version") or "",
+                registration_number=data.get("registration_number") or "",
+                copyright_holder=data.get("copyright_holder") or "",
+                development_date=data.get("development_date") or "",
+                file_path=relative
+            )
+        else:
+            return None
+        return {"path": relative, "type": kind, "id": pid} if pid is not None else None
 
 
 def get_resource_path(relative_path):
@@ -283,6 +325,11 @@ class MainWindow(QMainWindow):
         self.progress_bar.setFixedWidth(120)
         self.progress_bar.setVisible(False)
         self.statusBar().addPermanentWidget(self.progress_bar)
+        self._import_pending = {}
+        self.btn_import_review = QPushButton()
+        self.btn_import_review.hide()
+        self.btn_import_review.clicked.connect(self._review_import)
+        self.statusBar().addPermanentWidget(self.btn_import_review)
         
         toolbar.addStretch()
         
@@ -697,108 +744,9 @@ class MainWindow(QMainWindow):
         self._process_dropped_files(pdf_files)
     
     def _process_dropped_files(self, pdf_files):
-        """处理拖入的 PDF 文件"""
-        from core.scanner import copy_dropped_pdf, import_paper, library_path, registered_paths
+        """扫描和拖入走同一后台任务，固定拖入时所在的分类。"""
+        self._scan_directory(self.root_dir, dropped=list(pdf_files), tab=self.tab_widget.currentIndex())
 
-        if self._scan_in_progress():
-            return
-
-        current_tab = self.tab_widget.currentIndex()
-        added_count = skipped_count = 0
-        certificates = _CertificateImports(self.db)
-        errors = []
-        registered = None
-
-        def check_patent(path):
-            nonlocal patent_data
-            patent_data = certificates.read_patent(path)
-            duplicate = self.db.existing_patent_number(patent_data)
-            if duplicate:
-                certificates.duplicates.append(duplicate)
-            return not duplicate
-
-        for pdf_path in pdf_files:
-            try:
-                patent_data = None
-                if registered is None:
-                    registered = registered_paths(self.db)
-                dest_path = copy_dropped_pdf(pdf_path, self.root_dir, self.db,
-                                             reuse_paper=current_tab == 0, registered=registered,
-                                             before_copy=check_patent if current_tab == 1 else None)
-                if dest_path is None:
-                    continue
-                rel_path = library_path(dest_path, self.root_dir, registered)
-                registered.add(rel_path)
-                if certificates.linked(rel_path):
-                    skipped_count += 1
-                    continue
-                if current_tab == 0:
-                    if import_paper(self.db, dest_path, rel_path) is None:
-                        skipped_count += 1
-                        continue
-                elif self.db.get_paper_by_pdf_path(rel_path):
-                    skipped_count += 1
-                    continue
-                elif current_tab == 1:
-                    if self._add_patent_from_pdf(dest_path, rel_path, certificates, patent_data) is None:
-                        continue
-                else:
-                    self._add_software_from_pdf(dest_path, rel_path)
-                added_count += 1
-            except Exception as exc:
-                logger.error("Failed to process dropped file %s: %s", pdf_path, exc)
-                errors.append(f"{os.path.basename(pdf_path)}: {exc}")
-
-        if added_count:
-            (self.refresh_table, self.refresh_patents, self.refresh_softwares)[current_tab]()
-
-        tab_name = ("论文", "专利", "软著")[current_tab]
-        msg = f"新增或更新 {added_count} 个{tab_name}文件"
-        if skipped_count:
-            msg += f"，跳过已关联文件 {skipped_count} 个"
-        if errors:
-            msg += f"，处理失败 {len(errors)} 个\n" + "\n".join(errors[:5])
-        msg += certificates.notice()
-        if errors or certificates.duplicates:
-            QMessageBox.warning(self, "导入结果", msg)
-        else:
-            QMessageBox.information(self, "完成", msg)
-
-    def _add_patent_from_pdf(self, pdf_path, rel_path, certificates, data):
-        """外部文件已在复制前识别，库内未登记的文件才需在这里读取。"""
-        if data is None:
-            data = certificates.read_patent(pdf_path)
-        return certificates.add_patent(rel_path, data)
-    
-    def _add_software_from_pdf(self, pdf_path, rel_path):
-        """从PDF添加软著"""
-        from core.extractor import extract_certificate_info
-        
-        result = extract_certificate_info(pdf_path)
-        
-        if result.get('type') == 'software':
-            data = result['data']
-            self.db.upsert_software(
-                software_name=data.get('software_name') or '',
-                title=data.get('software_name') or os.path.basename(pdf_path),
-                version=data.get('version') or '',
-                registration_number=data.get('registration_number') or '',
-                copyright_holder=data.get('copyright_holder') or '',
-                development_date=data.get('development_date') or '',
-                file_path=rel_path
-            )
-        else:
-            # 无法识别为软著，添加空记录
-            self.db.upsert_software(
-                software_name='',
-                title=os.path.basename(pdf_path),
-                version='',
-                registration_number='',
-                copyright_holder='',
-                development_date='',
-                file_path=rel_path
-            )
-    
     def _focus_search(self):
         self.search_edit.setFocus()
         self.search_edit.selectAll()
@@ -1094,13 +1042,13 @@ class MainWindow(QMainWindow):
         if self.db and self.root_dir:
             self._scan_directory(self.root_dir)
 
-    def _scan_directory(self, directory):
+    def _scan_directory(self, directory, *, dropped=None, tab=None):
         if self._scan_in_progress():
             return
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
         self.statusBar().showMessage("扫描中...")
-        self.scan_thread = ScanThread(self.db, directory)
+        self.scan_thread = ScanThread(self.db, directory, dropped=dropped, tab=tab)
         self._update_scan_button_state()
         self.scan_thread.progress.connect(self.progress_bar.setValue)
         self.scan_thread.status.connect(self.statusBar().showMessage)
@@ -1145,17 +1093,88 @@ class MainWindow(QMainWindow):
         self.refresh_patents()
         self.refresh_softwares()
         counts = [sum(u.get("type") == kind for u in updated) for kind in ("paper", "patent", "software")]
-        state = "扫描已停止" if worker.cancelled else "扫描完成"
+        action = "扫描" if worker.dropped is None else "导入"
+        state = action + ("已停止" if worker.cancelled else "完成")
         msg = f"{state}，新增或更新 {counts[0]} 个论文附件、{counts[1]} 项专利、{counts[2]} 项软著"
+        if worker.skipped:
+            msg += f"，跳过 {worker.skipped} 项"
+        session = worker.session
+        if session.options.enabled and (any(counts[:2]) or any(session.calls.values())):
+            msg += "  ·  " + session.summary()
+        batch = {(it.kind, it.record["id"]): it for it in session.pending}
+        self._import_pending.update(batch)
+        self._update_import_review()
+        self.statusBar().showMessage(msg)
         if worker.errors:
             msg += f"，失败 {len(worker.errors)} 项\n" + "\n".join(worker.errors[:5])
         notice = worker.certificates.notice()
         msg += notice
         if worker.errors or worker.certificates.duplicates:
-            QMessageBox.warning(self, "扫描结果", msg)
-        elif (updated or notice) and not worker.cancelled:
+            QMessageBox.warning(self, action + "结果", msg)
+        elif notice and not worker.cancelled:
             QMessageBox.information(self, "完成", msg)
-        self.statusBar().showMessage(msg)
+        elif batch and not worker.cancelled and (session.options.model or session.options.ocr or session.options.index):
+            self._review_import(batch=batch, summary=msg)
+
+    def _update_import_review(self):
+        self.btn_import_review.setText(f"导入待核对 ({len(self._import_pending)})")
+        self.btn_import_review.setVisible(bool(self._import_pending))
+
+    def _review_import(self, *, batch=None, summary=""):
+        from ui.import_review import ImportReviewDialog
+        if self._scan_in_progress():
+            return
+        dirty = set()
+        for tab, kind in enumerate(("paper", "patent")):
+            panel, current, _ = self._editor(tab)
+            if current and panel._form() != panel._baseline:
+                dirty.add((kind, current["id"]))
+        items = []
+        for key, item in list((batch or self._import_pending).items()):
+            get = self.db.get_paper_by_id if item.kind == "paper" else self.db.get_patent_by_id
+            if get(key[1]) != item.record:
+                self._import_pending.pop(key, None)
+            elif key not in dirty:
+                items.append(item)
+        self._update_import_review()
+        if not items:
+            self.statusBar().showMessage("请先保存或撤销当前修改。" if self._import_pending else "记录已有变化，已清除旧建议。")
+            return
+        dialog = ImportReviewDialog(self, self.db, items, summary or f"有 {len(items)} 项导入结果待核对")
+        try:
+            dialog.exec()
+            if dialog.updated:
+                for key in dialog.updated:
+                    self._import_pending.pop(key, None)
+                self._update_import_review()
+                self.refresh_table()
+                self.refresh_patents()
+                for tab, kind in enumerate(("paper", "patent")):
+                    _, current, load = self._editor(tab)
+                    if current and (kind, current["id"]) in dialog.updated:
+                        model = (self.paper_model, self.patent_model)[tab]
+                        load(next((r for r in model._data if r["id"] == current["id"]), None))
+                self.statusBar().showMessage(f"已备份并更新 {len(dialog.updated)} 项。")
+            if dialog.review_item:
+                self._open_import_item(dialog.review_item)
+        finally:
+            dialog.deleteLater()
+
+    def _open_import_item(self, item):
+        tab = 0 if item.kind == "paper" else 1
+        panel, current, _ = self._editor(tab)
+        if current and panel._form() != panel._baseline:
+            self.statusBar().showMessage("请先保存或撤销当前修改，再打开详情。")
+            return
+        if self.tab_widget.currentIndex() == tab:
+            self._on_tab_changed(tab)
+        else:
+            self.tab_widget.setCurrentIndex(tab)
+        table = (self.paper_table_view, self.patent_table_view)[tab]
+        for i, row in enumerate(table.model()._data):
+            if row["id"] == item.record["id"]:
+                table.selectRow(i)
+                break
 
     def _backup_database(self):
         from datetime import datetime
@@ -1324,6 +1343,8 @@ class MainWindow(QMainWindow):
                 self._refresh_list(tab)
 
     def _reload_library(self):
+        self._import_pending.clear()
+        self._update_import_review()
         # 两个库中可能存在相同 ID，必须同时清空详情和批量编辑对象。
         self.detail_panel.set_selected_papers([])
         self.detail_panel.load_paper(None)
@@ -1568,6 +1589,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"已添加论文: {paper_data.get('title', '')[:50]}...")
     
     def _show_preferences(self):
+        if self.scan_thread is not None:
+            self.statusBar().showMessage("请先停止当前导入或等待完成，再更改识别设置。")
+            return
         dialog = PreferencesDialog(self)
         dialog.exec()
     
@@ -1968,10 +1992,17 @@ class PreferencesDialog(_ConfigurationDialog):
         self.ocr_tested.connect(self._ocr_test_result, Qt.QueuedConnection)
         self._setup_ui()
         self._load_settings()
-        self._add_config_actions(self.layout(), "OCR 或大模型配置尚未保存。", (
+        fields = (
             self.ocr_mode_combo, self.data_dir, self.ocr_model_combo, self.ocr_url_edit, self.ocr_key_edit,
             self.parse_method_combo, self.api_url_edit, self.model_name, self.api_key_edit,
-        ))
+        )
+        for field in fields:
+            signal = field.currentIndexChanged if isinstance(field, QComboBox) else field.textChanged
+            signal.connect(self._refresh_import_services)
+        self._add_config_actions(self.layout(), "识别配置尚未保存。", fields)
+        self.smart_import.toggled.connect(self._refresh_import_services)
+        for option in (self.smart_import, self.import_ocr, self.import_model, self.import_index):
+            option.toggled.connect(self._update_config_actions)
     
     def _setup_ui(self):
         outer = QVBoxLayout(self)
@@ -1986,6 +2017,7 @@ class PreferencesDialog(_ConfigurationDialog):
         # setWidget 会强制用系统窗口色填充，覆盖应用自己选择的深浅主题。
         content.setAutoFillBackground(False)
         outer.addWidget(scroll)
+        layout.addWidget(self._import_settings())
 
         self.ocr_group = QGroupBox("OCR 文字识别")
         ocr_layout = self.ocr_layout = QFormLayout(self.ocr_group)
@@ -2062,8 +2094,8 @@ class PreferencesDialog(_ConfigurationDialog):
         llm_form = QFormLayout()
         llm_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         llm_form.setSpacing(6)
-        model_hint = QLabel("配置后，在“工具”中核对论文题录，或在专利详情中核对 OCR 文字。"
-                            "需单独确认发送，自动扫描不会调用大模型。")
+        model_hint = QLabel("可在“工具”中核对论文题录，或在专利详情中核对 OCR 文字。"
+                            "如需导入时自动调用，请在上方勾选大模型。")
         model_hint.setWordWrap(True)
         llm_form.addRow(model_hint)
         
@@ -2129,6 +2161,62 @@ class PreferencesDialog(_ConfigurationDialog):
         self.resize(min(640, area.width() - 32), min(680, area.height() - 64))
         self._on_method_changed(0)
 
+    def _import_settings(self):
+        from PySide6.QtWidgets import QCheckBox
+        from core.model_review import LIMIT
+
+        group = QGroupBox("导入时智能识别")
+        form = QFormLayout(group)
+        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        form.setSpacing(6)
+        self.smart_import = QCheckBox("扫描或拖入新论文、专利时自动纠错，只提示疑点")
+        form.addRow(self.smart_import)
+        self.import_ocr = QCheckBox("PaddleOCR · 发送首页图片")
+        self.import_model = QCheckBox("大模型 · 发送首页或 OCR 文字")
+        self.ocr_target, self.model_target = QLabel(), QLabel()
+        for option, target in ((self.import_ocr, self.ocr_target), (self.import_model, self.model_target)):
+            target.setTextFormat(Qt.PlainText)
+            target.setWordWrap(True)
+            form.addRow(option, target)
+        self.import_index = QCheckBox("用 DOI 补查 Crossref / OpenAlex（仅发送 DOI）")
+        form.addRow(self.import_index)
+        notice = QLabel("优先在本机识别，原有扫描的题录检索范围不变。勾选服务并保存后，导入时会按需自动发送，"
+                        f"取消勾选可关闭。图片或文字（最多 {LIMIT} 字符）可能含姓名、邮箱和摘要，服务可能收费。")
+        notice.setWordWrap(True)
+        form.addRow(notice)
+        self._import_targets = {}
+        return group
+
+    @Slot()
+    def _refresh_import_services(self):
+        """自动发送的授权绑定到当前完整地址。切换服务、关闭或清空配置后须重新勾选。"""
+        from urllib.parse import urlsplit
+        from core.import_services import target_id
+        from core.model_review import configuration
+        from core.ocr import cloud_config_error
+
+        enabled = self.smart_import.isChecked()
+        self.import_index.setEnabled(enabled)
+        if not enabled:
+            self.import_index.setChecked(False)
+        ocr = self._cloud_settings()
+        ocr_ready = self.ocr_mode_combo.currentData() == "cloud" and not cloud_config_error(*ocr)
+        model = configuration({
+            "use_llm": self.parse_method_combo.currentIndex() == 1, "api_url": self.api_url_edit.text(),
+            "api_key": self.api_key_edit.text(), "llm_model": self.model_name.text().strip(),
+        })
+        for key, option, label, url, missing in (
+            ("ocr", self.import_ocr, self.ocr_target, ocr[0] if ocr_ready else "", "请先配置在线 PaddleOCR"),
+            ("model", self.import_model, self.model_target, model["api_url"] if model else "", "请先配置大模型"),
+        ):
+            identity = target_id(url) if enabled and url else ""
+            if not identity or self._import_targets.get(key) != identity:
+                option.setChecked(False)
+            self._import_targets[key] = identity
+            option.setEnabled(bool(identity))
+            label.setText(urlsplit(url).netloc if url else missing)
+            option.setAccessibleDescription(label.text())
+
     def _select_ocr_directory(self):
         path = QFileDialog.getExistingDirectory(self, "选择中英文语言包目录", self.data_dir.text())
         if path:
@@ -2157,6 +2245,7 @@ class PreferencesDialog(_ConfigurationDialog):
         self.ocr_url_edit.setText(url)
         self.ocr_url_edit.setCursorPosition(0)
         self._show_ocr_mode()
+        self._refresh_import_services()
         self._update_config_actions()
 
     def _show_ocr_mode(self):
@@ -2187,7 +2276,7 @@ class PreferencesDialog(_ConfigurationDialog):
         hint = ("复杂版面可选 PaddleOCR-VL，证书文字可选 PP-OCRv6，分栏文档可选 PP-StructureV3。"
                 if jobs else "同步接口的模型由服务端指定。点击“改用百度异步接口”可选模型。")
         self.ocr_hint.setText(
-            hint + "\n测试只发送示例图。手动识别需确认发送首页，自动扫描只在本机识别。"
+            hint + "\n测试只发送示例图。手动识别需确认发送首页。导入时自动发送需在上方单独勾选。"
         )
     
     def _on_method_changed(self, index):
@@ -2272,6 +2361,13 @@ class PreferencesDialog(_ConfigurationDialog):
         self._saved_exclusions = self._exclusions()
         
         self._on_method_changed(self.parse_method_combo.currentIndex())
+        saved = settings.get("smart_import")
+        saved = saved if isinstance(saved, dict) else {}
+        self.smart_import.setChecked(saved.get("enabled", True) is True)
+        self._refresh_import_services()
+        self.import_index.setChecked(self.smart_import.isChecked() and saved.get("index") is True)
+        for key, option in (("ocr", self.import_ocr), ("model", self.import_model)):
+            option.setChecked(bool(self._import_targets[key]) and self._import_targets[key] == saved.get(key))
     
     def _test_api(self):
         import requests
@@ -2396,6 +2492,12 @@ class PreferencesDialog(_ConfigurationDialog):
             engines["current"]["model"] = config[2]
         return {
             'ocr_engines': engines,
+            'smart_import': {
+                'enabled': self.smart_import.isChecked(),
+                'index': self.import_index.isChecked(),
+                'ocr': self._import_targets['ocr'] if self.import_ocr.isChecked() else '',
+                'model': self._import_targets['model'] if self.import_model.isChecked() else '',
+            },
             'use_llm': self.parse_method_combo.currentIndex() == 1,
             'llm_model': self.model_name.text().strip(),
             'api_url': self.api_url_edit.text().strip(),

@@ -44,6 +44,12 @@ class ScanTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
+    def drop(self, window, files):
+        window._process_dropped_files(files)
+        self.assertTrue(window.scan_thread.wait(5000))
+        QApplication.processEvents()
+        self.assertIsNone(window.scan_thread)
+
     def scan(self, directory=None):
         worker = ScanThread(self.db, str(directory or self.root))
         finished = Mock()
@@ -94,10 +100,10 @@ class ScanTests(unittest.TestCase):
             window = MainWindow(self.db, self.db.db_path)
         self.addCleanup(window.deleteLater)
         self.addCleanup(window.close)
-        window._process_dropped_files([str(path), str(incoming), str(cert)])
+        self.drop(window, [str(path), str(incoming), str(cert)])
         window.tab_widget.setCurrentIndex(1)
-        with patch.object(window, "_add_patent_from_pdf") as add:
-            window._process_dropped_files([str(cert), str(path)])
+        with patch("core.extractor.extract_certificate_info") as add:
+            self.drop(window, [str(cert), str(path)])
             add.assert_not_called()
         self.assertFalse((self.root / incoming.name).exists())
         with self.db.connection() as conn:
@@ -131,7 +137,7 @@ class ScanTests(unittest.TestCase):
                 incoming = self.root.parent / f"{name}.pdf"
                 create_pdf(incoming, "New")
                 window.tab_widget.setCurrentIndex(tab)
-                window._process_dropped_files([str(incoming)])
+                self.drop(window, [str(incoming)])
                 self.assertFalse((self.root / incoming.name).exists())
                 self.assertEqual((self.root / f"{name}_1.pdf").read_bytes(), incoming.read_bytes())
         self.assertEqual(self.db.get_all_patents()[0]["file_path"], "patent_1.pdf")
@@ -290,12 +296,12 @@ class ScanTests(unittest.TestCase):
             window = MainWindow(self.db, self.db.db_path)
         self.addCleanup(window.deleteLater)
         self.addCleanup(window.close)
-        window._process_dropped_files([str(incoming), str(incoming)])
+        self.drop(window, [str(incoming), str(incoming)])
         self.assertEqual(other.read_bytes(), before)
         self.assertEqual(sorted(p.name for p in self.root.glob("*.pdf")), ["paper.pdf", "paper_1.pdf"])
         self.assertEqual(len(self.db.get_all_papers()), 1)
         incoming = incoming.rename(incoming.with_name("renamed.pdf"))
-        window._process_dropped_files([str(incoming)])
+        self.drop(window, [str(incoming)])
         self.assertFalse((self.root / "renamed.pdf").exists())
         self.assertEqual(len(self.scan()), 1)
         self.assertEqual(self.scan(), [])
