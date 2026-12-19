@@ -153,7 +153,10 @@ def _registered_pdf(conn, root, target):
             candidate = saved.stat()
         except OSError as exc:
             # 旧库中的无效路径不可能与目标文件相同。权限等其他错误仍需停止操作。
-            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG) or getattr(exc, "winerror", None) == 206:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                continue
+            # Windows 对过长的文件名可能返回 ERROR_INVALID_NAME 或 ERROR_FILENAME_EXCED_RANGE。
+            if getattr(exc, "winerror", None) in (123, 206):
                 continue
             raise
         if os.path.samestat(candidate, target_stat):

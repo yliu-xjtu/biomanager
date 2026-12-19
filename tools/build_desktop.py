@@ -27,7 +27,7 @@ def mac_image():
     app = DIST / "BioManager.app"
     executable = app / "Contents/MacOS/BioManager"
     arch = platform.machine()
-    run("lipo", "-verify_arch", arch, executable)
+    run("lipo", executable, "-verify_arch", arch)
     run("codesign", "--verify", "--deep", "--strict", app)
     self_test(executable)
     image = DIST / f"BioManager-macOS-{arch}.dmg"
