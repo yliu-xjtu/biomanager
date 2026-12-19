@@ -74,12 +74,20 @@ def _authorize_dump(action, obj, column, database, trigger):
 
 
 def _load_sql(path, staged):
-    text = path.read_text(encoding="utf-8-sig")
-    legacy = text.startswith("-- 数据库备份\n")
-    if text.startswith(_SQL_HEADER + "\n"):
+    # 文本模式的自动换行转换也会改写 SQL 字符串内的笔记和全文。
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        first_line = stream.readline()
+        text = stream.read()
+    signature = first_line.rstrip("\r\n")
+    legacy = signature == "-- 数据库备份"
+    if signature == _SQL_HEADER:
         if not text.rstrip().endswith("COMMIT;"):
             raise ValueError("SQL 备份不完整，缺少结束标记")
     elif legacy:
+        # 旧版按系统换行写入。仅撤销导出时对 LF 的替换，保留字段原有的 CR。
+        newline = first_line[len(signature):]
+        if newline and newline != "\n":
+            text = text.replace(newline, "\n")
         # 旧版只导出七张表的定义，却会写入所有表的数据。使用自带的完整表结构。
         header, marker, data = text.partition("\n-- 数据: ")
         if (not marker or "\nINSERT INTO " not in data or not data.rstrip().endswith(";")

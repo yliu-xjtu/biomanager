@@ -82,6 +82,7 @@ class SoftwareDetailPanel(QWidget):
         self.ocr_in_progress = False
         self.parsed_data = None
         self._setup_ui()
+        self.load_software(None)
     
     def set_database(self, db, get_abs_path: Callable, software_model=None):
         self.db = db
@@ -341,8 +342,23 @@ class SoftwareDetailPanel(QWidget):
             self.tag_edit.clear()
             self.save_btn.setEnabled(False)
             self.delete_btn.setEnabled(False)
+            self._original = {}
+            self._tags = []
+            self._baseline = self._form()
             return
-        
+
+        try:
+            tags = self.db.get_software_tags(software["id"]) if self.db else []
+        except Exception as exc:
+            self.load_software(None)
+            self.status_label.setText(f"无法加载证书标签：{exc}")
+            self.status_label.setStyleSheet("color: red;")
+            return
+        self._fill_fields(software, [t["name"] for t in tags])
+
+    def _fill_fields(self, software, tag_names):
+        self._original = dict(software)
+        self._tags = tag_names
         self.save_btn.setEnabled(True)
         self.delete_btn.setEnabled(True)
         
@@ -359,54 +375,51 @@ class SoftwareDetailPanel(QWidget):
         
         self.url_edit.setText(software.get('url', ''))
         
-        # 加载标签
-        if self.db:
-            tags = self.db.get_software_tags(software['id'])
-            self.tag_edit.setText('; '.join([t['name'] for t in tags]))
-    
+        self.tag_edit.setText("; ".join(tag_names))
+        self._baseline = self._form()
+
+    def _form(self):
+        return {
+            "software_name": self.title_edit.toPlainText(),
+            "registration_number": self.registration_number_edit.text(),
+            "version": self.version_edit.text(),
+            "copyright_holder": self.copyright_holder_edit.text(),
+            "development_date": self.development_date_edit.text(),
+            "rights_scope": self.rights_scope_combo.currentText(),
+            "tags": self.tag_edit.text(),
+        }
+
     def _save(self):
         if not self.db or not self.current_software:
             return
-        
         try:
-            name = self.title_edit.toPlainText().strip()
-            self.db.update_software(
-                self.current_software['id'],
-                software_name=name,
-                title=name,
-                registration_number=self.registration_number_edit.text().strip(),
-                version=self.version_edit.text().strip(),
-                copyright_holder=self.copyright_holder_edit.text().strip(),
-                development_date=self.development_date_edit.text().strip(),
-                rights_scope=self.rights_scope_combo.currentText()
+            updates = {k: v.strip() for k, v in self._form().items() if v != self._baseline[k]}
+            if not updates:
+                self.status_label.setText("没有待保存的修改")
+                return
+            if "software_name" in updates:
+                updates["title"] = updates["software_name"]
+            tags = None
+            if "tags" in updates:
+                tags = [t.strip() for t in updates.pop("tags").split(";") if t.strip()]
+            saved, tag_names = self.db.save_certificate_edits(
+                "software", self._original, updates, tags=tags, original_tags=self._tags
             )
-            
-            # 保存标签
-            tag_names = [t.strip() for t in self.tag_edit.text().split(';') if t.strip()]
-            self.db.set_software_tags(self.current_software['id'], tag_names)
-            
-            self.data_changed.emit(self.current_software['id'])
-            
+            self.current_software.update(saved)
+            self._fill_fields(saved, tag_names)
             self.status_label.setText("软著信息已保存")
             self.status_label.setStyleSheet("color: green;")
+            self.data_changed.emit(saved["id"])
         except Exception as e:
             self.status_label.setText(f"保存失败: {e}")
             self.status_label.setStyleSheet("color: red;")
-    
+
     def _delete(self):
-        if not self.db or not self.current_software:
-            return
-        
-        reply = QMessageBox.question(
-            self, "确认删除", "确定要删除此软著吗？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
-        )
-        if reply == QMessageBox.No:
-            return
-        
-        try:
-            self.db.delete_software(self.current_software['id'])
-            self.data_changed.emit(-1)
+        from ui.delete_dialog import confirm_delete
+
+        def selection():
+            return [self.current_software] if self.current_software else []
+
+        if self.current_software and confirm_delete(self, "softwares", selection):
             self.load_software(None)
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"删除失败: {e}")
+            self.data_changed.emit(-1)

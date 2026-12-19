@@ -1,10 +1,11 @@
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                                 QTableView, QPushButton, QLabel, QLineEdit, 
-                                QFileDialog, QProgressBar, QMessageBox, QSplitter, QApplication, QInputDialog, QDialog, QGroupBox, QFormLayout, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QStackedWidget, QFrame, QListWidget, QListWidgetItem, QProgressDialog, QMenu, QTextEdit)
-from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker
+                                QFileDialog, QProgressBar, QMessageBox, QSplitter, QApplication, QInputDialog, QDialog, QGroupBox, QFormLayout, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QStackedWidget, QFrame, QListWidget, QListWidgetItem, QMenu, QTextEdit)
+from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut, QIcon
 from core.paths import attachment_path
 from ui.file_opener import open_local_path
+from ui.list_filter import ListFilter
 from ui.table_model import PaperTableModel
 from ui.patent_table_model import PatentTableModel
 from ui.software_table_model import SoftwareTableModel
@@ -168,6 +169,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         
         self.scan_thread = None
+        self._list_filter = None
         self._setup_ui()
         self._setup_menu()
         self._connect_signals()
@@ -203,7 +205,8 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(spacer)
         
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("搜索...")
+        self.search_edit.setPlaceholderText("搜索论文、DOI、引用键或文件名…")
+        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setFixedWidth(300)
         toolbar.addWidget(self.search_edit)
         
@@ -270,11 +273,11 @@ class MainWindow(QMainWindow):
         vheader.setDefaultSectionSize(22)
         vheader.setVisible(False)
         self.paper_table_view.setSortingEnabled(True)
-        self.paper_table_view.sortByColumn(0, Qt.DescendingOrder)
+        self.paper_table_view.sortByColumn(-1, Qt.AscendingOrder)
         self.paper_table_view.doubleClicked.connect(self._on_double_click)
         self.paper_table_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.paper_table_view.customContextMenuRequested.connect(lambda pos: self._show_context_menu(pos, 'paper'))
-        self.paper_table_view.setColumnWidth(0, 35)
+        self.paper_table_view.setColumnWidth(0, 68)
         self.paper_table_view.setColumnWidth(1, 280)
         self.paper_table_view.setColumnWidth(2, 160)
         self.paper_table_view.setColumnWidth(3, 50)
@@ -297,11 +300,11 @@ class MainWindow(QMainWindow):
         vheader.setDefaultSectionSize(22)
         vheader.setVisible(False)
         self.patent_table_view.setSortingEnabled(True)
-        self.patent_table_view.sortByColumn(0, Qt.DescendingOrder)
+        self.patent_table_view.sortByColumn(-1, Qt.AscendingOrder)
         self.patent_table_view.doubleClicked.connect(self._on_patent_double_click)
         self.patent_table_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.patent_table_view.customContextMenuRequested.connect(lambda pos: self._show_context_menu(pos, 'patent'))
-        self.patent_table_view.setColumnWidth(0, 35)   # 序号
+        self.patent_table_view.setColumnWidth(0, 68)   # 序号
         self.patent_table_view.setColumnWidth(1, 250)  # 专利名称
         self.patent_table_view.setColumnWidth(2, 50)   # 专利类型 (缩小)
         self.patent_table_view.setColumnWidth(3, 180)  # 专利号 (增加)
@@ -324,11 +327,11 @@ class MainWindow(QMainWindow):
         vheader.setDefaultSectionSize(22)
         vheader.setVisible(False)
         self.software_table_view.setSortingEnabled(True)
-        self.software_table_view.sortByColumn(0, Qt.DescendingOrder)
+        self.software_table_view.sortByColumn(-1, Qt.AscendingOrder)
         self.software_table_view.doubleClicked.connect(self._on_software_double_click)
         self.software_table_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.software_table_view.customContextMenuRequested.connect(lambda pos: self._show_context_menu(pos, 'software'))
-        self.software_table_view.setColumnWidth(0, 35)
+        self.software_table_view.setColumnWidth(0, 68)
         self.software_table_view.setColumnWidth(1, 250)
         
         self.detail_panel = DetailPanel()
@@ -422,7 +425,6 @@ class MainWindow(QMainWindow):
         file_menu.addAction(add_paper_action)
         
         delete_action = QAction("删除选中项目\tDelete", self)
-        delete_action.setShortcut(QKeySequence("Delete"))
         delete_action.triggered.connect(self._delete_selected_items)
         file_menu.addAction(delete_action)
         
@@ -539,7 +541,9 @@ class MainWindow(QMainWindow):
             ("F5", "刷新数据库"),
             ("Ctrl+F", "搜索框聚焦"),
             ("Enter / 双击", "打开PDF/证书"),
-            ("Delete", "删除选中项目"),
+            ("Delete", "在列表中删除选中项目"),
+            ("Ctrl+C", "在论文列表中复制引用"),
+            ("Esc", "清空搜索框"),
             ("Ctrl+S", "保存修改（论文/专利/软著详情）"),
             ("Ctrl+Up", "上移选中项"),
             ("Ctrl+Down", "下移选中项"),
@@ -561,12 +565,13 @@ class MainWindow(QMainWindow):
         self.detail_panel.data_changed.connect(lambda p: self.refresh_table())
         self.patent_detail_panel.data_changed.connect(lambda p: self.refresh_patents())
         self.software_detail_panel.data_changed.connect(lambda p: self.refresh_softwares())
-        self.paper_table_view.selectionModel().currentChanged.connect(self._on_paper_current_changed)
+        for tab, table in enumerate((self.paper_table_view, self.patent_table_view, self.software_table_view)):
+            table.selectionModel().currentChanged.connect(
+                lambda index, previous, page=tab: self._on_current_changed(page, index)
+            )
         self.paper_table_view.selectionModel().selectionChanged.connect(self._on_paper_selection_changed)
         # Qt 重置模型时会清空选区，但不触发 selectionChanged。
         self.paper_model.modelReset.connect(lambda: self.detail_panel.set_selected_papers([]))
-        self.patent_table_view.selectionModel().currentChanged.connect(self._on_patent_current_changed)
-        self.software_table_view.selectionModel().currentChanged.connect(self._on_software_current_changed)
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
         self._update_scan_button_state()
         
@@ -578,14 +583,16 @@ class MainWindow(QMainWindow):
         for table in (self.paper_table_view, self.patent_table_view, self.software_table_view):
             for key, handler in (("Return", self._open_selected_file),
                                  ("Enter", self._open_selected_file),
+                                 ("Delete", self._delete_selected_items),
+                                 ("Ctrl+Up", self._move_item_up),
+                                 ("Ctrl+Down", self._move_item_down),
                                  ("Ctrl+E", self._open_selected_folder)):
                 shortcut = QShortcut(QKeySequence(key), table, handler)
                 shortcut.setContext(Qt.WidgetShortcut)
-        QShortcut(QKeySequence("Ctrl+C"), self, self._copy_selected_citation)
+        copy_citation = QShortcut(QKeySequence("Ctrl+C"), self.paper_table_view, self._copy_selected_citation)
+        copy_citation.setContext(Qt.WidgetShortcut)
         QShortcut(QKeySequence("Ctrl+S"), self, self._save_current_detail)
         QShortcut(QKeySequence("Escape"), self, self._clear_search)
-        QShortcut(QKeySequence("Ctrl+Up"), self, self._move_item_up)
-        QShortcut(QKeySequence("Ctrl+Down"), self, self._move_item_down)
     
     def dragEnterEvent(self, event):
         """拖拽进入事件"""
@@ -754,106 +761,47 @@ class MainWindow(QMainWindow):
         elif current_tab == 2:
             self.software_detail_panel._save()
     
-    def _refresh_moved_item(self, table_view, item_id):
-        """保留筛选条件，按实际主键重新定位移动的记录。"""
-        self._on_filter_changed()
-        for row, item in enumerate(table_view.model()._data):
-            if item['id'] == item_id:
-                table_view.selectRow(row)
-                break
-
     def _move_item_up(self):
-        """Ctrl+Up: 将选中项上移"""
-        if not self.db:
-            return
-        
-        current_tab = self.tab_widget.currentIndex()
-        
-        if current_tab == 0:
-            indexes = self.paper_table_view.selectionModel().selectedRows()
-            if not indexes:
-                return
-            row = indexes[0].row()
-            if row == 0:
-                return  # 已经在最上面
-            
-            item_id = self.paper_model._data[row]['id']
-            if self.db.move_item_up('papers', item_id, self.paper_model._data):
-                self._refresh_moved_item(self.paper_table_view, item_id)
-                self.statusBar().showMessage(f"已上移", 2000)
-        
-        elif current_tab == 1:
-            indexes = self.patent_table_view.selectionModel().selectedRows()
-            if not indexes:
-                return
-            row = indexes[0].row()
-            if row == 0:
-                return
-            
-            item_id = self.patent_model._data[row]['id']
-            if self.db.move_item_up('patents', item_id, self.patent_model._data):
-                self._refresh_moved_item(self.patent_table_view, item_id)
-                self.statusBar().showMessage(f"已上移", 2000)
-        
-        elif current_tab == 2:
-            indexes = self.software_table_view.selectionModel().selectedRows()
-            if not indexes:
-                return
-            row = indexes[0].row()
-            if row == 0:
-                return
-            
-            item_id = self.software_model._data[row]['id']
-            if self.db.move_item_up('softwares', item_id, self.software_model._data):
-                self._refresh_moved_item(self.software_table_view, item_id)
-                self.statusBar().showMessage(f"已上移", 2000)
-    
+        self._move_item(-1)
+
     def _move_item_down(self):
-        """Ctrl+Down: 将选中项下移"""
-        if not self.db:
+        self._move_item(1)
+
+    def _move_item(self, offset):
+        if not self.db or self._library_busy():
             return
-        
-        current_tab = self.tab_widget.currentIndex()
-        
-        if current_tab == 0:
-            indexes = self.paper_table_view.selectionModel().selectedRows()
-            if not indexes:
-                return
-            row = indexes[0].row()
-            if row >= len(self.paper_model._data) - 1:
-                return  # 已经在最下面
-            
-            item_id = self.paper_model._data[row]['id']
-            if self.db.move_item_down('papers', item_id, self.paper_model._data):
-                self._refresh_moved_item(self.paper_table_view, item_id)
-                self.statusBar().showMessage(f"已下移", 2000)
-        
-        elif current_tab == 1:
-            indexes = self.patent_table_view.selectionModel().selectedRows()
-            if not indexes:
-                return
-            row = indexes[0].row()
-            if row >= len(self.patent_model._data) - 1:
-                return
-            
-            item_id = self.patent_model._data[row]['id']
-            if self.db.move_item_down('patents', item_id, self.patent_model._data):
-                self._refresh_moved_item(self.patent_table_view, item_id)
-                self.statusBar().showMessage(f"已下移", 2000)
-        
-        elif current_tab == 2:
-            indexes = self.software_table_view.selectionModel().selectedRows()
-            if not indexes:
-                return
-            row = indexes[0].row()
-            if row >= len(self.software_model._data) - 1:
-                return
-            
-            item_id = self.software_model._data[row]['id']
-            if self.db.move_item_down('softwares', item_id, self.software_model._data):
-                self._refresh_moved_item(self.software_table_view, item_id)
-                self.statusBar().showMessage(f"已下移", 2000)
-    
+        tab = self.tab_widget.currentIndex()
+        table = (self.paper_table_view, self.patent_table_view, self.software_table_view)[tab]
+        model = table.model()
+        if not model.is_manual_order():
+            self.statusBar().showMessage("请先点击“序号”列恢复手动顺序")
+            return
+        selected = table.selectionModel().selectedRows()
+        if len(selected) != 1:
+            self.statusBar().showMessage("请选择一条记录移动")
+            return
+        row = selected[0].row()
+        if not 0 <= row + offset < model.rowCount():
+            return
+        if not self._list_filter.is_current(self.db, tab):
+            self._refresh_list(tab)
+            self.statusBar().showMessage("列表已更新，请重新选择要移动的记录")
+            return
+        item_id = model._data[row]["id"]
+        move = self.db.move_item_up if offset < 0 else self.db.move_item_down
+        try:
+            moved = move(("papers", "patents", "softwares")[tab], item_id, model._data)
+        except Exception as exc:
+            QMessageBox.warning(self, "无法移动", str(exc))
+            return
+        self._refresh_list(tab)
+        if moved:
+            for row, item in enumerate(model._data):
+                if item["id"] == item_id:
+                    table.selectRow(row)
+                    self.statusBar().showMessage("已上移" if offset < 0 else "已下移", 2000)
+                    break
+
     def _open_attachment(self, record, *, folder=False):
         if record is not None:
             open_local_path(self, self._get_abs_path(record.get('file_path')), containing_folder=folder)
@@ -893,6 +841,9 @@ class MainWindow(QMainWindow):
         self.btn_scan.setToolTip("扫描文件夹，跳过已导入的文件" if self.db else "请先打开或创建数据库")
 
     def _scan_in_progress(self):
+        if getattr(self, "index_dialog", None) is not None:
+            self.statusBar().showMessage("正在建立全文索引，请等待完成或取消后再操作")
+            return True
         if self.scan_thread is not None:
             self.statusBar().showMessage("正在扫描，请等待扫描完成后再操作")
             return True
@@ -909,7 +860,7 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event):
-        if self._library_busy():
+        if self._library_busy() or (self.isVisible() and not self._confirm_discard()):
             event.ignore()
             return
         super().closeEvent(event)
@@ -926,7 +877,7 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, index):
         self.stacked_detail.setCurrentIndex(index)
-        placeholders = ["搜索论文...", "搜索专利...", "搜索软著..."]
+        placeholders = ["搜索论文、DOI、引用键或文件名…", "搜索专利、发明人或专利号…", "搜索软著、权利人或登记号…"]
         self.search_edit.setPlaceholderText(placeholders[index])
         # 切换类别时清空旧条件，仅查询一次新列表。
         with QSignalBlocker(self.search_edit), QSignalBlocker(self.tag_filter), QSignalBlocker(self.year_filter):
@@ -935,13 +886,54 @@ class MainWindow(QMainWindow):
             self.year_filter.setCurrentIndex(0)
         self._refresh_list(index)
 
-    def _on_paper_current_changed(self, current, previous):
-        if current.isValid():
-            row = current.row()
-            paper = self.paper_model.get_paper_at(row)
-            if paper:
-                self.detail_panel.load_paper(paper)
-    
+    def _editor(self, tab):
+        panel = self.stacked_detail.widget(tab)
+        if tab == 0:
+            return panel, panel.current_paper, panel.load_paper
+        if tab == 1:
+            return panel, panel.current_patent, panel.load_patent
+        return panel, panel.current_software, panel.load_software
+
+    def _confirm_discard(self, tabs=range(3)):
+        edited = []
+        for tab in tabs:
+            panel, record, _ = self._editor(tab)
+            if record and panel._form() != panel._baseline:
+                edited.append(f"{self.tab_widget.tabText(tab)} #{record['id']}")
+        if not edited:
+            return True
+        return QMessageBox.question(
+            self, "有未保存的修改",
+            f"{'、'.join(edited)} 的修改尚未保存。要放弃修改并继续吗？\n"
+            "取消后可返回详情，按 Ctrl+S 保存。",
+            QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) == QMessageBox.Discard
+
+    def _on_current_changed(self, tab, index):
+        if not index.isValid():
+            return
+        panel, current, load = self._editor(tab)
+        view = (self.paper_table_view, self.patent_table_view, self.software_table_view)[tab]
+        items = view.model()._data
+        target = items[index.row()]
+        if current and panel._form() != panel._baseline:
+            if target["id"] == current["id"]:
+                return
+            if not self._confirm_discard((tab,)):
+                # Qt 在 currentChanged 返回后才完成选区更新，等本轮事件结束再定位。
+                def restore_selection():
+                    if self._editor(tab)[1] is current:
+                        for row, item in enumerate(view.model()._data):
+                            if item["id"] == current["id"]:
+                                view.selectRow(row)
+                                break
+
+                QTimer.singleShot(0, view, restore_selection)
+                return
+            if items is not view.model()._data:
+                return
+        load(target)
+
     def _on_paper_selection_changed(self, selected, deselected):
         """当论文选择变化时，更新detail_panel的选中论文列表"""
         indexes = self.paper_table_view.selectionModel().selectedRows()
@@ -953,30 +945,11 @@ class MainWindow(QMainWindow):
                 selected_papers.append(paper)
         self.detail_panel.set_selected_papers(selected_papers)
     
-    def _on_patent_current_changed(self, current, previous):
-        if current.isValid():
-            row = current.row()
-            patent = self.patent_model.get_patent_at(row)
-            if patent:
-                self.patent_detail_panel.load_patent(patent)
-    
-    def _on_software_current_changed(self, current, previous):
-        if current.isValid():
-            row = current.row()
-            software = self.software_model.get_software_at(row)
-            if software:
-                self.software_detail_panel.load_software(software)
-    
     def _on_patent_double_click(self, index):
         self._open_attachment(self.patent_model.get_patent_at(index.row()))
 
     def _on_software_double_click(self, index):
         self._open_attachment(self.software_model.get_software_at(index.row()))
-
-    @staticmethod
-    def _extract_year(value):
-        match = re.search(r'\d{4}', str(value or ''))
-        return match.group() if match else None
 
     @staticmethod
     def _set_filter_options(combo, default, options):
@@ -993,72 +966,53 @@ class MainWindow(QMainWindow):
         self._refresh_list(self.tab_widget.currentIndex(), update_options=False)
 
     def _refresh_list(self, tab, *, update_options=True):
-        """搜索、切换条件和保存后刷新均取标签、年份、关键词的交集。"""
+        """完整刷新后缓存当前页，连续输入和切换条件直接筛选相同的数据。"""
         if not self.db:
             return
-
-        if tab == 0:
-            model = self.paper_model
-            get_all = self.db.get_all_papers
-            get_tagged = self.db.get_papers_by_tag_name
-            get_tags = self.db.get_all_paper_tags
-            year_field = 'year'
-            fields = ('title', 'authors', 'doi', 'venue')
-        elif tab == 1:
-            model = self.patent_model
-            get_all = self.db.get_all_patents
-            get_tagged = self.db.get_patents_by_tag_name
-            get_tags = self.db.get_all_patent_tags
-            year_field = 'grant_date'
-            fields = ('title', 'patent_number', 'inventors', 'patentee', 'grant_number')
-        else:
-            model = self.software_model
-            get_all = self.db.get_all_softwares
-            get_tagged = self.db.get_softwares_by_tag_name
-            get_tags = self.db.get_all_software_tags
-            year_field = 'development_date'
-            fields = ('software_name', 'title', 'registration_number', 'copyright_holder')
-
-        # 扫描或切库会依次刷新三张表，工具栏只属于当前页。
+        model = (self.paper_model, self.patent_model, self.software_model)[tab]
         if tab != self.tab_widget.currentIndex():
-            model.update_data(get_all())
+            # 扫描、切库和统计会刷新后台页，但不可替换前台页的筛选条件。
+            getter = (self.db.get_all_papers, self.db.get_all_patents, self.db.get_all_softwares)[tab]
+            model.update_data(getter())
             return
 
-        items = None
-        if update_options:
-            items = get_all()
-            self._set_filter_options(self.tag_filter, "全部标签", [t['name'] for t in get_tags()])
-            years = {self._extract_year(item.get(year_field)) for item in items}
-            self._set_filter_options(self.year_filter, "全部年份", sorted(years - {None}, reverse=True))
-
-        if self.tag_filter.currentIndex() > 0:
-            items = get_tagged(self.tag_filter.currentText())
-        elif items is None:
-            items = get_all()
-
-        if self.year_filter.currentIndex() > 0:
-            year = self.year_filter.currentText()
-            items = [item for item in items if self._extract_year(item.get(year_field)) == year]
-
-        keyword = self.search_edit.text().strip().casefold()
-        if keyword:
-            items = [item for item in items if any(
-                keyword in str(item.get(field) or '').casefold() for field in fields
-            )]
-
+        reload_rows = update_options or self._list_filter is None or not self._list_filter.is_current(self.db, tab)
+        if reload_rows:
+            self._list_filter = ListFilter(self.db, tab)
+            self._set_filter_options(self.tag_filter, "全部标签", sorted(self._list_filter.tags))
+            years = sorted(set(self._list_filter.years) - {None}, reverse=True)
+            self._set_filter_options(self.year_filter, "全部年份", years)
+        filters = (
+            self.search_edit.text(),
+            self.tag_filter.currentText() if self.tag_filter.currentIndex() > 0 else None,
+            self.year_filter.currentText() if self.year_filter.currentIndex() > 0 else None,
+        )
+        items = self._list_filter.matching(*filters)
+        panel, current, load = self._editor(tab)
+        if current:
+            visible = next((row for row in items if row["id"] == current["id"]), None)
+            if not visible and panel._form() != panel._baseline:
+                # 搜索框每个字符都会触发筛选，不能静默清空尚未保存的表单。
+                # 改标签或重命名后，旧条件也可能已经无法匹配，必要时解除筛选。
+                filters = self._applied_filter if not reload_rows else ("", None, None)
+                text, tag, year = filters
+                with QSignalBlocker(self.search_edit), QSignalBlocker(self.tag_filter), QSignalBlocker(self.year_filter):
+                    self.search_edit.setText(text)
+                    for combo, value in ((self.tag_filter, tag), (self.year_filter, year)):
+                        combo.setCurrentIndex(max(0, combo.findText(value)) if value else 0)
+                if not reload_rows:
+                    self.statusBar().showMessage("筛选将隐藏正在编辑的记录，请先按 Ctrl+S 保存或撤销修改")
+                    return
+                items = self._list_filter.items
+                visible = next((row for row in items if row["id"] == current["id"]), None)
+            if not visible:
+                load(None)
+            elif tab == 0 and reload_rows:
+                panel.sync_attachment(visible)
+        self._applied_filter = filters
         model.update_data(items)
-        # 避免继续编辑、删除已被筛选掉的条目。
-        if tab == 0:
-            current, load = self.detail_panel.current_paper, self.detail_panel.load_paper
-        elif tab == 1:
-            current, load = self.patent_detail_panel.current_patent, self.patent_detail_panel.load_patent
-        else:
-            current, load = self.software_detail_panel.current_software, self.software_detail_panel.load_software
-        if current and not any(item['id'] == current['id'] for item in items):
-            load(None)
-
         unit = ("篇", "项", "个")[tab]
-        self.statusBar().showMessage(f"筛选结果: {len(items)} {unit}")
+        self.statusBar().showMessage(f"筛选结果: {len(items)} / {len(self._list_filter.items)} {unit}")
 
     @Slot()
     def _start_scan(self):
@@ -1101,7 +1055,7 @@ class MainWindow(QMainWindow):
             "将先在原目录自动备份，再清空当前库并重新扫描。\n手工修改、标签、笔记和无附件条目需要从备份恢复。\n确定继续吗？",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
-        if reply != QMessageBox.Yes:
+        if reply != QMessageBox.Yes or not self._confirm_discard():
             return
         try:
             previous = reset_database(self.db)
@@ -1168,7 +1122,7 @@ class MainWindow(QMainWindow):
             f"将从以下文件恢复数据库：\n{path}\n\n校验通过后会自动备份当前库并替换数据，原始附件不受影响。确定继续吗？",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
-        if reply != QMessageBox.Yes:
+        if reply != QMessageBox.Yes or not self._confirm_discard():
             return
         try:
             def confirm_cleanup(count):
@@ -1194,12 +1148,6 @@ class MainWindow(QMainWindow):
         open_local_path(self, self.db.db_path, containing_folder=True)
 
     @Slot()
-    def _on_row_click(self, index):
-        row = index.row()
-        paper = self.paper_model.get_paper_at(row)
-        if paper:
-            self.detail_panel.load_paper(paper)
-    
     def _on_double_click(self, index):
         self._open_attachment(self.paper_model.get_paper_at(index.row()))
 
@@ -1251,7 +1199,7 @@ class MainWindow(QMainWindow):
         from db.database import Database
         from startup_dialog import save_last_db_path
 
-        if self._library_busy():
+        if self._library_busy() or not self._confirm_discard():
             return
         try:
             if not create and not os.path.isfile(path):
@@ -1311,111 +1259,29 @@ class MainWindow(QMainWindow):
         if dialog.exec() == QDialog.Accepted and dialog.result_path:
             self._switch_database(dialog.result_path, create=dialog.is_new_db)
         else:
-            save_last_db_path(None)
-            self.close()
+            if self.close():
+                save_last_db_path(None)
 
     def _delete_selected_items(self):
-        """删除当前选中标签页的选中项目"""
-        if self._scan_in_progress():
-            return
-        current_tab = self.tab_widget.currentIndex()
-        
-        if current_tab == 0:
-            # 论文标签页
-            selected = self.paper_table_view.selectionModel().selectedRows()
-            if not selected:
-                QMessageBox.information(self, "提示", "请先选中要删除的文献")
-                return
-            
-            count = len(selected)
-            reply = QMessageBox.question(
-                self,
-                "确认删除",
-                f"确定要删除选中的 {count} 篇文献吗？\n（仅从数据库删除，不删除PDF文件）",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No
-            )
-            if reply == QMessageBox.No:
-                return
-            
-            try:
-                for idx in selected:
-                    row = idx.row()
-                    paper = self.paper_model.get_paper_at(row)
-                    if paper and paper.get('id'):
-                        self.db.delete_paper(paper['id'])
-                
-                self.refresh_table()
-                self.detail_panel.load_paper(None)
-                self.statusBar().showMessage(f"已删除 {count} 篇文献")
-                
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"删除失败:\n{e}")
-                
-        elif current_tab == 1:
-            # 专利标签页
-            selected = self.patent_table_view.selectionModel().selectedRows()
-            if not selected:
-                QMessageBox.information(self, "提示", "请先选中要删除的专利")
-                return
-            
-            count = len(selected)
-            reply = QMessageBox.question(
-                self,
-                "确认删除",
-                f"确定要删除选中的 {count} 项专利吗？\n（仅从数据库删除，不删除PDF文件）",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No
-            )
-            if reply == QMessageBox.No:
-                return
-            
-            try:
-                for idx in selected:
-                    row = idx.row()
-                    patent = self.patent_model.get_patent_at(row)
-                    if patent and patent.get('id'):
-                        self.db.delete_patent(patent['id'])
-                
-                self.refresh_patents()
-                self.patent_detail_panel.load_patent(None)
-                self.statusBar().showMessage(f"已删除 {count} 项专利")
-                
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"删除失败:\n{e}")
-                
-        elif current_tab == 2:
-            # 软著标签页
-            selected = self.software_table_view.selectionModel().selectedRows()
-            if not selected:
-                QMessageBox.information(self, "提示", "请先选中要删除的软著")
-                return
-            
-            count = len(selected)
-            reply = QMessageBox.question(
-                self,
-                "确认删除",
-                f"确定要删除选中的 {count} 项软著吗？\n（仅从数据库删除，不删除PDF文件）",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No
-            )
-            if reply == QMessageBox.No:
-                return
-            
-            try:
-                for idx in selected:
-                    row = idx.row()
-                    software = self.software_model.get_software_at(row)
-                    if software and software.get('id'):
-                        self.db.delete_software(software['id'])
-                
-                self.refresh_softwares()
-                self.software_detail_panel.load_software(None)
-                self.statusBar().showMessage(f"已删除 {count} 项软著")
-                
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"删除失败:\n{e}")
-    
+        from ui.delete_dialog import confirm_delete
+
+        tab = self.tab_widget.currentIndex()
+        table, view = (
+            ("papers", self.paper_table_view),
+            ("patents", self.patent_table_view),
+            ("softwares", self.software_table_view),
+        )[tab]
+
+        def selection():
+            if self.tab_widget.currentIndex() != tab:
+                return []
+            return [view.model()._data[i.row()] for i in view.selectionModel().selectedRows()]
+
+        message = confirm_delete(self, table, selection)
+        if message:
+            self._refresh_list(tab)
+            self.statusBar().showMessage(message)
+
     def _export(self, mode):
         current_tab = self.tab_widget.currentIndex()
         required_tab = {'bibtex': 0, 'ris': 0, 'patents_csv': 1, 'softwares_csv': 2}.get(mode)
@@ -1928,64 +1794,16 @@ class MainWindow(QMainWindow):
         dialog.exec()
     
     def _build_fulltext_index(self):
-        """建立全文索引"""
-        import fitz
-        
-        if self._scan_in_progress():
+        from ui.index_worker import IndexDialog
+
+        if not self.db or self._library_busy():
             return
-        stats = self.db.get_fulltext_stats()
-        unindexed = self.db.get_unindexed_pdfs()
-        
-        if not unindexed:
-            QMessageBox.information(self, "提示", f"全文索引已完成\n已索引: {stats['indexed']}/{stats['total']}")
-            return
-        
-        reply = QMessageBox.question(
-            self, "建立全文索引",
-            f"当前状态: 已索引 {stats['indexed']}/{stats['total']}\n"
-            f"待索引: {len(unindexed)} 个文件\n\n"
-            f"是否开始建立索引？（可能需要几分钟）",
-            QMessageBox.Yes | QMessageBox.No
-        )
-        
-        if reply != QMessageBox.Yes:
-            return
-        
-        progress = QProgressDialog("正在建立全文索引...", "取消", 0, len(unindexed), self)
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        
-        indexed = 0
-        failed = 0
-        
-        for i, pdf in enumerate(unindexed):
-            if progress.wasCanceled():
-                break
-            
-            progress.setValue(i)
-            progress.setLabelText(f"正在索引: {pdf['filename'] or pdf['path']}")
-            QApplication.processEvents()
-            
-            try:
-                abs_path = self._get_abs_path(pdf['path'])
-                with fitz.open(abs_path) as doc:
-                    content = '\n'.join(page.get_text() for page in doc)
-                if content.strip():
-                    self.db.save_fulltext(pdf['id'], content)
-                    indexed += 1
-                else:
-                    failed += 1
-            except Exception as e:
-                failed += 1
-                logger.error(f"索引失败 {pdf['path']}: {e}")
-        
-        progress.setValue(len(unindexed))
-        
-        QMessageBox.information(
-            self, "索引完成",
-            f"成功索引: {indexed} 个文件\n"
-            f"失败: {failed} 个文件"
-        )
+        self.index_dialog = IndexDialog(self.db, self.root_dir, self)
+        try:
+            self.index_dialog.run()
+        finally:
+            self.index_dialog.deleteLater()
+            self.index_dialog = None
 
 
 class PreferencesDialog(QDialog):

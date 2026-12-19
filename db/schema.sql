@@ -172,6 +172,12 @@ CREATE TABLE IF NOT EXISTS software_tags (
 );
 
 -- 索引
+CREATE INDEX IF NOT EXISTS idx_papers_list ON papers(sort_order, updated_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_patents_list ON patents(sort_order, updated_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_softwares_list ON softwares(sort_order, updated_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_paper_files_pdf ON paper_files(pdf_file_id);
+CREATE INDEX IF NOT EXISTS idx_patent_files_file ON patent_files_link(file_id);
+CREATE INDEX IF NOT EXISTS idx_software_files_file ON software_files_link(file_id);
 CREATE INDEX IF NOT EXISTS idx_pdf_files_sha256 ON pdf_files(sha256);
 CREATE INDEX IF NOT EXISTS idx_pdf_files_path ON pdf_files(path);
 CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi);

@@ -58,6 +58,17 @@ class Database:
             )}
             if tables and not {"papers", "pdf_files", "paper_files"}.issubset(tables):
                 raise ValueError("该文件不是有效的 BioManager 文献库")
+            # 已有表先校验无法由迁移补齐的列，避免建索引时掩盖缺列错误。
+            with closing(sqlite3.connect(":memory:")) as reference:
+                reference.executescript(schema)
+                for (table,) in reference.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                    if table not in tables:
+                        continue
+                    required = {r[1] for r in reference.execute(f"PRAGMA table_info({table})")}
+                    existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                    missing = required - existing - set(migrations.get(table, ()))
+                    if missing:
+                        raise ValueError(f"数据库中的 {table} 表缺少必需字段：{', '.join(sorted(missing))}")
             statements = ["BEGIN IMMEDIATE;"]
             for table, additions in migrations.items():
                 if table not in tables:
@@ -68,14 +79,6 @@ class Database:
                         statements.append(f"ALTER TABLE {table} ADD COLUMN {name} {definition};")
             statements.append(schema)
             conn.executescript("\n".join(statements))
-            # 避免将缺少关键字段的数据库交给编辑面板，校验失败会撤销迁移。
-            with closing(sqlite3.connect(":memory:")) as reference:
-                reference.executescript(schema)
-                for (table,) in reference.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-                    required = {r[1] for r in reference.execute(f"PRAGMA table_info({table})")}
-                    actual = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-                    if not required.issubset(actual):
-                        raise ValueError(f"数据库中的 {table} 表缺少必需字段")
 
     def _list_papers(self, tag_id=None, tag_name=None):
         # 一篇论文可挂接多个文件。列表只显示一行，导出仍保留全部路径。
@@ -98,15 +101,20 @@ class Database:
         root = os.path.dirname(os.path.abspath(self.db_path))
         papers = {}
         with self.connection() as conn:
-            conn.row_factory = sqlite3.Row
-            for row in conn.execute(sql, params):
-                previous = papers.get(row["id"])
+            cursor = conn.execute(sql, params)
+            fields = [column[0] for column in cursor.description]
+            id_col = fields.index("id")
+            for row in cursor:
+                previous = papers.get(row[id_col])
                 if previous is not None:
                     # 仅多附件时检查文件是否存在，避免改名后仍指向已失效路径。
                     path = previous["file_path"]
                     if path and os.path.isfile(attachment_path(root, path)):
                         continue
-                papers[row["id"]] = dict(row)
+                record = dict(zip(fields, row))
+                if not record["file_name"] and record["file_path"]:
+                    record["file_name"] = record["file_path"].replace("\\", "/").rsplit("/", 1)[-1]
+                papers[row[id_col]] = record
         return list(papers.values())
 
     def get_all_papers(self) -> List[Dict[str, Any]]:
@@ -325,7 +333,7 @@ class Database:
                 if conflict and conflict['id'] != paper_id:
                     raise ValueError("该 DOI 已关联其他论文，请核对后再保存")
             conn.execute(f"UPDATE OR ABORT papers SET {set_clause}, updated_at = strftime('%s', 'now') WHERE id = ?", values)
-    
+
     def save_paper_edits(self, original, changes, *, tags=None, original_tags=()):
         """只提交编辑过的字段。必要时连同标签一起核对和保存。"""
         pid = original["id"]
@@ -369,20 +377,65 @@ class Database:
             conn.execute("DELETE FROM papers WHERE id NOT IN (SELECT DISTINCT paper_id FROM paper_files)")
     
     def delete_paper(self, paper_id: int):
+        self.delete_items("papers", [{"id": paper_id}])
+
+    def delete_items(self, table, records, *, confirm=None):
+        """整批删除已核对的记录。取消返回 None，成功返回删除数量和可选快照路径。"""
+        from db.maintenance import library_file, maintenance_transaction, safety_backup
+
+        relations = {
+            "papers": ("paper_id", "paper_tags", "paper_files", "pdf_file_id", "pdf_files"),
+            "patents": ("patent_id", "patent_tags", "patent_files_link", "file_id", "patent_files"),
+            "softwares": ("software_id", "software_tags", "software_files_link", "file_id", "software_files"),
+        }
+        if table not in relations:
+            raise ValueError("无效的记录类型")
+        owner, tags, links, file_id, files = relations[table]
+        expected = {r["id"]: dict(r) for r in records}
+        if not expected or len(expected) != len(records) or None in expected:
+            raise ValueError("请选择有效且不重复的记录")
+
+        # 确认期间不持锁。用同一连接的 data_version 检测其他窗口对标签、附件等的修改。
+        library = library_file(self)
         with self.connection() as conn:
-            cursor = conn.execute("SELECT pdf_file_id FROM paper_files WHERE paper_id = ?", (paper_id,))
-            pdf_ids = [row[0] for row in cursor.fetchall()]
-            
-            conn.execute("DELETE FROM paper_files WHERE paper_id = ?", (paper_id,))
-            conn.execute("DELETE FROM papers WHERE id = ?", (paper_id,))
-            
-            for pdf_id in pdf_ids:
-                remaining = conn.execute(
-                    "SELECT COUNT(*) FROM paper_files WHERE pdf_file_id = ?", (pdf_id,)
-                ).fetchone()[0]
-                if remaining == 0:
-                    conn.execute("DELETE FROM pdf_files WHERE id = ?", (pdf_id,))
-    
+            revision = conn.execute("PRAGMA data_version").fetchone()[0]
+            if confirm is not None and not confirm():
+                return None
+            with maintenance_transaction(self, extra_tables=(tags, links, files), connection=conn):
+                if library != library_file(self) or conn.execute("PRAGMA data_version").fetchone()[0] != revision:
+                    raise ValueError("确认期间文献库发生变更，请刷新后重新选择。")
+
+                # 临时表仅本次连接可见，避免大批量操作超过 SQLite 参数上限。
+                conn.execute("CREATE TEMP TABLE delete_ids(id INTEGER PRIMARY KEY)")
+                conn.executemany("INSERT INTO delete_ids VALUES (?)", ((key,) for key in expected))
+                targets = "id IN (SELECT id FROM delete_ids)"
+                found = 0
+                for row in conn.execute(f"SELECT * FROM {table} WHERE {targets}"):
+                    original = expected[row["id"]]
+                    if any(row[k] != original[k] for k in row.keys() if k in original):
+                        raise ValueError(f"记录 #{row['id']} 已变更，请刷新后重新选择。")
+                    found += 1
+                if found != len(expected):
+                    if not found and confirm is None and len(expected) == 1:
+                        return 0, None  # 兼容单条删除接口
+                    raise ValueError("部分记录已不存在，请刷新后重新选择。")
+
+                backup = safety_backup(self, "delete") if found > 1 else None
+                # 显式清理旧库可能缺少级联约束的关联。仅处理本批附件，绝不删除磁盘文件。
+                linked = f"{owner} IN (SELECT id FROM delete_ids)"
+                conn.execute(f"CREATE TEMP TABLE delete_files AS SELECT DISTINCT {file_id} AS id "
+                             f"FROM {links} WHERE {linked}")
+                conn.execute(f"DELETE FROM {tags} WHERE {linked}")
+                conn.execute(f"DELETE FROM {links} WHERE {linked}")
+                conn.execute(f"DELETE FROM delete_files WHERE EXISTS "
+                             f"(SELECT 1 FROM {links} WHERE {file_id} = delete_files.id)")
+                if table == "papers":
+                    conn.execute("DELETE FROM pdf_fulltext WHERE pdf_file_id IN (SELECT id FROM delete_files)")
+                conn.execute(f"DELETE FROM {files} WHERE id IN (SELECT id FROM delete_files)")
+                if conn.execute(f"DELETE FROM {table} WHERE {targets}").rowcount != found:
+                    raise ValueError("部分记录未删除，已撤销整批操作。")
+        return found, backup
+
     def get_pending_files(self) -> List[Dict[str, Any]]:
         with self.connection() as conn:
             conn.row_factory = sqlite3.Row
@@ -470,6 +523,20 @@ class Database:
             cursor = conn.execute("SELECT * FROM tags ORDER BY name")
             return [dict(row) for row in cursor.fetchall()]
     
+    def tag_members(self, kind):
+        """同一标签可跨类别，筛选器仅加载当前类别的标签及对应主键。"""
+        if kind not in ("paper", "patent", "software"):
+            raise ValueError("未知的条目类型")
+        tags = {}
+        with self.connection() as conn:
+            for name, item_id in conn.execute(f"""
+                SELECT t.name, link.{kind}_id FROM {kind}_tags link
+                JOIN tags t ON t.id = link.tag_id
+                JOIN {kind}s item ON item.id = link.{kind}_id
+            """):
+                tags.setdefault(name, set()).add(item_id)
+        return tags
+
     def get_all_paper_tags(self) -> List[Dict[str, Any]]:
         with self.connection() as conn:
             conn.row_factory = sqlite3.Row
@@ -615,7 +682,7 @@ class Database:
         """获取所有专利"""
         with self.connection() as conn:
             conn.row_factory = sqlite3.Row
-            cursor = conn.execute("SELECT * FROM patents ORDER BY sort_order ASC, updated_at DESC")
+            cursor = conn.execute("SELECT * FROM patents ORDER BY sort_order ASC, updated_at DESC, id")
             return [dict(row) for row in cursor.fetchall()]
     
     def get_patent_by_id(self, patent_id: int) -> Optional[Dict[str, Any]]:
@@ -642,7 +709,43 @@ class Database:
                   application_date, grant_date, abstract, url, file_path, tags, confidence))
             return cursor.lastrowid
     
-    def update_patent(self, patent_id: int, **kwargs):
+    def save_certificate_edits(self, kind, original, changes, *, tags=None, original_tags=()):
+        """在同一事务内核对并保存证书的修改，返回最新记录和标签。"""
+        if kind == "patent":
+            update, set_tags = self.update_patent, self.set_patent_tags
+        elif kind == "software":
+            update, set_tags = self.update_software, self.set_software_tags
+        else:
+            raise ValueError("未知证书类型")
+        record_id = original["id"]
+        row_sql = f"SELECT * FROM {kind}s WHERE id = ?"
+        tags_sql = (f"SELECT t.name FROM tags t JOIN {kind}_tags link ON t.id = link.tag_id "
+                    f"WHERE link.{kind}_id = ? ORDER BY t.name")
+        with self.connection() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(row_sql, (record_id,)).fetchone()
+            # 允许另一窗口独立保存不同字段，避免用旧表单覆盖这些值。
+            checked = set(changes) | {"file_path", "created_at"}
+            if not row or any(row[key] != original.get(key) for key in checked):
+                raise ValueError("证书已被修改或删除，请重新载入后核对。")
+            if tags is not None:
+                current = [t[0] for t in conn.execute(tags_sql, (record_id,))]
+                if current != list(original_tags):
+                    raise ValueError("标签已变更，请重新载入后核对。")
+            update(record_id, connection=conn, **changes)
+            if tags is not None:
+                tags = [t.strip() for t in tags if t.strip()]
+                set_tags(record_id, tags, connection=conn)
+            saved = dict(conn.execute(row_sql, (record_id,)).fetchone())
+            names = [t[0] for t in conn.execute(tags_sql, (record_id,))]
+            # 旧库中的触发器或 IGNORE 约束可能跳过写入而不抛异常。
+            if (any(saved[k] != v for k, v in changes.items())
+                    or (tags is not None and set(names) != set(tags))):
+                raise ValueError("证书或标签未完整写入，已取消本次修改。")
+            return saved, names
+
+    def update_patent(self, patent_id: int, *, connection=None, **kwargs):
         """更新专利字段"""
         allowed = ['title', 'patent_type', 'patent_number', 'grant_number', 'inventors', 'patentee',
                    'application_date', 'grant_date', 'abstract', 'url', 'file_path', 'tags', 'confidence']
@@ -652,13 +755,12 @@ class Database:
         set_clause = ', '.join([f"{k} = ?" for k in kwargs])
         values = list(kwargs.values())
         values.append(patent_id)
-        with self.connection() as conn:
+        with self.connection(connection) as conn:
             conn.execute(f"UPDATE patents SET {set_clause}, updated_at = strftime('%s', 'now') WHERE id = ?", values)
     
     def delete_patent(self, patent_id: int):
         """删除专利"""
-        with self.connection() as conn:
-            conn.execute("DELETE FROM patents WHERE id = ?", (patent_id,))
+        self.delete_items("patents", [{"id": patent_id}])
     
     # ========== Software 相关方法 ==========
     
@@ -666,7 +768,7 @@ class Database:
         """获取所有软著"""
         with self.connection() as conn:
             conn.row_factory = sqlite3.Row
-            cursor = conn.execute("SELECT * FROM softwares ORDER BY sort_order ASC, updated_at DESC")
+            cursor = conn.execute("SELECT * FROM softwares ORDER BY sort_order ASC, updated_at DESC, id")
             return [dict(row) for row in cursor.fetchall()]
     
     def get_software_by_id(self, software_id: int) -> Optional[Dict[str, Any]]:
@@ -693,7 +795,7 @@ class Database:
                   development_date, rights_scope, abstract, url, file_path, tags, confidence))
             return cursor.lastrowid
     
-    def update_software(self, software_id: int, **kwargs):
+    def update_software(self, software_id: int, *, connection=None, **kwargs):
         """更新软著字段"""
         allowed = ['software_name', 'title', 'registration_number', 'version', 'copyright_holder',
                    'development_date', 'rights_scope', 'abstract', 'url', 'file_path', 'tags', 'confidence']
@@ -703,13 +805,12 @@ class Database:
         set_clause = ', '.join([f"{k} = ?" for k in kwargs])
         values = list(kwargs.values())
         values.append(software_id)
-        with self.connection() as conn:
+        with self.connection(connection) as conn:
             conn.execute(f"UPDATE softwares SET {set_clause}, updated_at = strftime('%s', 'now') WHERE id = ?", values)
     
     def delete_software(self, software_id: int):
         """删除软著"""
-        with self.connection() as conn:
-            conn.execute("DELETE FROM softwares WHERE id = ?", (software_id,))
+        self.delete_items("softwares", [{"id": software_id}])
     
     # ========== Patent Tag 相关方法 ==========
     
@@ -741,9 +842,9 @@ class Database:
                 (patent_id, tag_id)
             )
     
-    def set_patent_tags(self, patent_id: int, tag_names: List[str]):
+    def set_patent_tags(self, patent_id: int, tag_names: List[str], *, connection=None):
         """设置专利的标签（替换所有现有标签）"""
-        with self.connection() as conn:
+        with self.connection(connection) as conn:
             conn.execute("DELETE FROM patent_tags WHERE patent_id = ?", (patent_id,))
             for tag_name in tag_names:
                 tag_name = tag_name.strip()
@@ -817,9 +918,9 @@ class Database:
                 (software_id, tag_id)
             )
     
-    def set_software_tags(self, software_id: int, tag_names: List[str]):
+    def set_software_tags(self, software_id: int, tag_names: List[str], *, connection=None):
         """设置软著的标签（替换所有现有标签）"""
-        with self.connection() as conn:
+        with self.connection(connection) as conn:
             conn.execute("DELETE FROM software_tags WHERE software_id = ?", (software_id,))
             for tag_name in tag_names:
                 tag_name = tag_name.strip()
@@ -866,91 +967,46 @@ class Database:
     # ========== 排序相关方法 ==========
     
     def swap_sort_order(self, table: str, id1: int, id2: int):
-        """交换两条记录的sort_order"""
-        if table not in ['papers', 'patents', 'softwares']:
+        """对调全表中的两个位置。筛选隐藏的条目仍留在原处。"""
+        if table not in ("papers", "patents", "softwares"):
             raise ValueError(f"Invalid table: {table}")
-        
+        if id1 == id2:
+            return False
         with self.connection() as conn:
-            # 获取两条记录的sort_order
-            cursor = conn.execute(f"SELECT id, sort_order FROM {table} WHERE id IN (?, ?)", (id1, id2))
-            rows = cursor.fetchall()
-            if len(rows) != 2:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(f"""
+                SELECT id, sort_order FROM {table} ORDER BY sort_order, updated_at DESC, id
+            """).fetchall()
+            positions = {item_id: i for i, (item_id, _) in enumerate(rows)}
+            if id1 not in positions or id2 not in positions:
                 return False
-            
-            order1 = rows[0][1] or 0
-            order2 = rows[1][1] or 0
-            
-            # 交换sort_order
-            conn.execute(f"UPDATE {table} SET sort_order = ? WHERE id = ?", (order2, rows[0][0]))
-            conn.execute(f"UPDATE {table} SET sort_order = ? WHERE id = ?", (order1, rows[1][0]))
+            a, b = positions[id1], positions[id2]
+            rows[a], rows[b] = rows[b], rows[a]
+            # 旧库及新导入的条目通常有相同的默认序号 0，直接互换不会生效。
+            # 首次移动时分配唯一位置，此后只写实际变化的行。
+            conn.executemany(
+                f"UPDATE {table} SET sort_order = ? WHERE id = ?",
+                ((i, item_id) for i, (item_id, order) in enumerate(rows, 1) if order != i),
+            )
             return True
-    
+
+    def _move_item(self, table, item_id, current_data, offset):
+        if table not in ("papers", "patents", "softwares"):
+            raise ValueError(f"Invalid table: {table}")
+        for index, item in enumerate(current_data):
+            if item["id"] == item_id:
+                target = index + offset
+                if 0 <= target < len(current_data):
+                    return self.swap_sort_order(table, item_id, current_data[target]["id"])
+                break
+        return False
+
     def move_item_up(self, table: str, item_id: int, current_data: List[Dict]) -> bool:
-        """将项目上移一位"""
-        if table not in ['papers', 'patents', 'softwares']:
-            raise ValueError(f"Invalid table: {table}")
-        
-        # 找到当前项目在列表中的位置
-        current_idx = None
-        for i, item in enumerate(current_data):
-            if item['id'] == item_id:
-                current_idx = i
-                break
-        
-        if current_idx is None or current_idx == 0:
-            return False  # 已经在最上面或找不到
-        
-        # 获取上一个项目
-        prev_item = current_data[current_idx - 1]
-        
-        # 交换sort_order
-        with self.connection() as conn:
-            current_order = current_data[current_idx].get('sort_order') or current_idx
-            prev_order = prev_item.get('sort_order') or (current_idx - 1)
-            
-            # 如果sort_order相同或未设置，使用索引作为新的sort_order
-            if current_order == prev_order:
-                current_order = current_idx
-                prev_order = current_idx - 1
-            
-            conn.execute(f"UPDATE {table} SET sort_order = ? WHERE id = ?", (prev_order, item_id))
-            conn.execute(f"UPDATE {table} SET sort_order = ? WHERE id = ?", (current_order, prev_item['id']))
-        
-        return True
-    
+        return self._move_item(table, item_id, current_data, -1)
+
     def move_item_down(self, table: str, item_id: int, current_data: List[Dict]) -> bool:
-        """将项目下移一位"""
-        if table not in ['papers', 'patents', 'softwares']:
-            raise ValueError(f"Invalid table: {table}")
-        
-        # 找到当前项目在列表中的位置
-        current_idx = None
-        for i, item in enumerate(current_data):
-            if item['id'] == item_id:
-                current_idx = i
-                break
-        
-        if current_idx is None or current_idx >= len(current_data) - 1:
-            return False  # 已经在最下面或找不到
-        
-        # 获取下一个项目
-        next_item = current_data[current_idx + 1]
-        
-        # 交换sort_order
-        with self.connection() as conn:
-            current_order = current_data[current_idx].get('sort_order') or current_idx
-            next_order = next_item.get('sort_order') or (current_idx + 1)
-            
-            # 如果sort_order相同或未设置，使用索引作为新的sort_order
-            if current_order == next_order:
-                current_order = current_idx
-                next_order = current_idx + 1
-            
-            conn.execute(f"UPDATE {table} SET sort_order = ? WHERE id = ?", (next_order, item_id))
-            conn.execute(f"UPDATE {table} SET sort_order = ? WHERE id = ?", (current_order, next_item['id']))
-        
-        return True
-    
+        return self._move_item(table, item_id, current_data, 1)
+
     def reset_sort_order(self, table: str):
         """重置表的sort_order为默认顺序（按updated_at DESC）"""
         if table not in ['papers', 'patents', 'softwares']:

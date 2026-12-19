@@ -57,11 +57,26 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(Database(str(target)).get_paper_by_id(1)["notes"], "已提交")
             writer.rollback()
 
+    def test_sql_preserves_line_endings_inside_text(self):
+        self.db.update_paper(1, notes="注释\r\n第二行\r第三行\n第四行\r\r\n")
+        self.db.save_fulltext(1, "正文\r\n-- 数据: 不是表名\r末尾")
+        expected = snapshot(self.db.db_path)
+        path = self.root / "mixed.sql"
+        save_backup(self.db, path)
+        raw = path.read_bytes()
+        for content in (raw, b"\xef\xbb\xbf" + raw.replace(b"\n", b"\r\n", 1)):
+            with self.subTest(header=content.splitlines()[0]):
+                path.write_bytes(content)
+                reset_database(self.db)
+                restore_backup(self.db, path)
+                self.assertEqual(snapshot(self.db.db_path), expected)
+
     def test_legacy_sql_missing_auxiliary_ddl_and_duplicate_sequences(self):
         # The old exporter emitted only seven CREATE TABLE statements, then named-column INSERTs.
         names = ["papers", "pdf_files", "paper_files", "patents", "softwares", "tags", "paper_tags"]
         path = self.root / "legacy.sql"
-        with self.db.connection() as conn, path.open("w", encoding="utf-8") as out:
+        self.db.update_paper(1, notes="第一行\r\n第二行\r第三行\n末尾")
+        with self.db.connection() as conn, path.open("w", encoding="utf-8", newline="\n") as out:
             print("-- 数据库备份", file=out)
             for name in names:
                 sql = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()[0]
@@ -75,9 +90,14 @@ class BackupTests(unittest.TestCase):
                     values = ", ".join(conn.execute("SELECT quote(?)", (v,)).fetchone()[0] for v in row)
                     print(f"INSERT INTO {name} ({columns}) VALUES ({values});", file=out)
         expected = snapshot(self.db.db_path)
-        reset_database(self.db)
-        restore_backup(self.db, path)
-        self.assertEqual(snapshot(self.db.db_path), expected)
+        raw = path.read_bytes()
+        for newline in (b"\n", b"\r\n"):
+            with self.subTest(newline=newline):
+                # Simulate the legacy exporter's platform-dependent text mode.
+                path.write_bytes(raw.replace(b"\n", newline))
+                reset_database(self.db)
+                restore_backup(self.db, path)
+                self.assertEqual(snapshot(self.db.db_path), expected)
 
     def test_invalid_truncated_or_unrelated_backup_does_not_modify_database(self):
         before = snapshot(self.db.db_path)

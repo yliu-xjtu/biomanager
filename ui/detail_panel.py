@@ -8,6 +8,7 @@ from typing import Dict
 import logging
 
 from ui.file_opener import open_local_path
+from ui.table_model import format_confidence
 from ui.ocr_worker import finish_ocr, start_ocr
 
 logger = logging.getLogger(__name__)
@@ -415,7 +416,7 @@ class DetailPanel(QWidget):
         self.entry_type_combo.setCurrentText(paper.get('entry_type', 'article'))
         
         self.bibtex_key_edit.setText(paper.get('bibtex_key', '') or '')
-        self.confidence_edit.setText(f"{paper.get('confidence') or 0:.1f}")
+        self.confidence_edit.setText(format_confidence(paper.get('confidence')))
         
         impact_factor = paper.get('impact_factor')
         self.impact_factor_edit.setText(str(impact_factor) if impact_factor is not None else "")
@@ -434,6 +435,18 @@ class DetailPanel(QWidget):
         self.ocr_result.clear()
         self.parsed_data = None
     
+    def sync_attachment(self, row):
+        """绑定或重命名附件后只更新文件信息，不重载用户正在编辑的题录。"""
+        keys = ("file_path", "file_name", "sha256", "parse_status")
+        if not self.current_paper or self.current_paper["id"] != row["id"]:
+            return
+        if any(self.current_paper.get(k) != row.get(k) for k in keys):
+            # 更新对象身份，旧附件尚未返回的 OCR 结果不能套用到新附件上。
+            self.current_paper = {**self.current_paper, **{k: row.get(k) for k in keys}}
+            self.filepath_label.setText(row.get("file_path") or "")
+            self.ocr_result.clear()
+            self.parsed_data = None
+
     def _clear_fields(self):
         self.filepath_label.clear()
         for edit in [self.title_edit, self.authors_edit, self.year_edit, 
