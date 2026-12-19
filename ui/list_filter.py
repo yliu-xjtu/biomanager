@@ -2,9 +2,10 @@
 
 import os
 import re
+from unicodedata import normalize
 
 _FIELDS = (
-    ("year", ("title", "authors", "doi", "venue", "bibtex_key", "file_name")),
+    ("year", ("title", "authors", "doi", "venue", "bibtex_key")),
     ("grant_date", ("title", "patent_number", "inventors", "patentee", "grant_number")),
     ("development_date", ("software_name", "title", "registration_number", "copyright_holder")),
 )
@@ -16,6 +17,13 @@ def _year(value):
         return str(value)
     match = _YEAR.search(str(value or ""))
     return match.group() if match else None
+
+
+def _search_text(item, fields):
+    values = [str(item.get(field) or "") for field in fields]
+    values.extend(item.get("file_names", ()))
+    # 逐个文件名分隔，兼容 Mac 和 Windows 文件名的 Unicode 拼写差异。
+    return normalize("NFC", "\0".join(values).casefold())
 
 
 def _version(db):
@@ -44,15 +52,12 @@ class ListFilter:
         return db is self.db and tab == self.tab and self.version == _version(db)
 
     def matching(self, text, tag, year):
-        keyword = text.strip().casefold()
+        keyword = normalize("NFC", text.strip().casefold())
         if not (keyword or tag or year):
             return self.items
         if keyword and self._text is None:
             # 首次输入时才构造检索文本。分隔符防止关键词跨字段误匹配。
-            self._text = [
-                "\0".join(str(item.get(field) or "") for field in self.fields).casefold()
-                for item in self.items
-            ]
+            self._text = [_search_text(item, self.fields) for item in self.items]
         ids = self.tags.get(tag, set()) if tag else None
         return [
             item for i, item in enumerate(self.items)
