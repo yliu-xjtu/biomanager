@@ -23,29 +23,45 @@ def get_ocr_config():
     try:
         import config
         return config.OCR_API_URL, config.OCR_API_KEY
-    except:
+    except (ImportError, AttributeError):
         return '', ''
 
-def ocr_pdf_page(pdf_path: str, page_num: int = 0) -> str:
-    ocr_url, ocr_key = get_ocr_config()
-    
-    if not ocr_key or not ocr_url:
-        logger.warning("OCR API not configured")
-        return "[OCR Error] OCR 未配置，请在 设置 → 扫描设置 中配置OCR服务"
+def ocr_mode():
+    engines = read_preferences().get("ocr_engines")
+    mode = engines.get("mode") if isinstance(engines, dict) else None
+    if mode in ("local", "cloud"):
+        return mode
+    return "cloud" if all(get_ocr_config()) else "local"
 
+
+def ocr_pdf_page(pdf_path: str, page_num: int = 0, *, cloud_config=None) -> str:
+    """仅手动触发可以使用设置中指定的云端引擎。"""
+    if cloud_config is None:
+        from core.local_ocr import local_ocr_page
+        return local_ocr_page(pdf_path, page_num)
+    url, key = cloud_config
+    if not url or not key:
+        return "[OCR Error] 请配置云端服务或选择本地 OCR。"
     try:
         import fitz
         with fitz.open(pdf_path) as doc:
             if not 0 <= page_num < len(doc):
                 return f"[OCR Error] 页码超出范围 (共 {len(doc)} 页)"
-            page = doc[page_num]
-            pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
-            img_bytes = pix.tobytes()
+            image = doc[page_num].get_pixmap(matrix=fitz.Matrix(2, 2)).tobytes()
+    except Exception as exc:
+        logger.error("OCR 页面读取失败：%s", type(exc).__name__)
+        return "[OCR Error] 无法读取所选文件"
+    return cloud_ocr(image, url, key)
 
+
+def cloud_ocr(img_bytes, url, key):
+    if not url.lower().startswith("https://") or not key:
+        return "[OCR Error] 请使用 HTTPS 服务地址并填写密钥。"
+    try:
         img_base64 = base64.b64encode(img_bytes).decode('ascii')
 
         headers = {
-            "Authorization": f"token {ocr_key}",
+            "Authorization": f"token {key}",
             "Content-Type": "application/json"
         }
 
@@ -57,7 +73,8 @@ def ocr_pdf_page(pdf_path: str, page_num: int = 0) -> str:
         from core.proxy import get_proxies
         proxies = get_proxies()
         response = requests.post(
-            ocr_url,
+            url,
+            allow_redirects=False,
             json=payload,
             headers=headers,
             timeout=60,
@@ -102,6 +119,7 @@ def extract_text_via_ocr(pdf_path: str, page_num: int = 0) -> str:
     return ocr_pdf_page(pdf_path, page_num)
 
 def is_ocr_configured() -> bool:
-    """检查OCR是否已配置"""
-    url, key = get_ocr_config()
-    return bool(url and key)
+    if ocr_mode() == "cloud":
+        return all(get_ocr_config())
+    from core.local_ocr import find_tessdata
+    return find_tessdata() is not None

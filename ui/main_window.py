@@ -14,7 +14,6 @@ from ui.detail_panel import DetailPanel
 from ui.patent_detail_panel import PatentDetailPanel
 from ui.software_detail_panel import SoftwareDetailPanel
 import os
-import subprocess
 import sys
 import logging
 import re
@@ -434,6 +433,9 @@ class MainWindow(QMainWindow):
         check_action = QAction("文献库检查…", self)
         check_action.triggered.connect(self._show_library_maintenance)
         tools_menu.addAction(check_action)
+        extract_action = QAction("从 PDF 重新提取题录…", self)
+        extract_action.triggered.connect(self._review_pdf_metadata)
+        tools_menu.addAction(extract_action)
         format_action = QAction("规范作者和出版物…", self)
         format_action.triggered.connect(self._review_paper_names)
         tools_menu.addAction(format_action)
@@ -1180,6 +1182,15 @@ class MainWindow(QMainWindow):
         self.detail_panel._review_selected("format")
 
     @Slot()
+    def _review_pdf_metadata(self):
+        if not self.db or self._library_busy():
+            return
+        if self.tab_widget.currentIndex() != 0 or not self.detail_panel.selected_papers:
+            self.statusBar().showMessage("请在论文列表中选择一篇或多篇论文，再重新提取题录。")
+            return
+        self.detail_panel._review_selected("pdf")
+
+    @Slot()
     def _show_library_maintenance(self, *, missing_path=None):
         if not self.db or self._library_busy():
             return
@@ -1798,48 +1809,64 @@ class MainWindow(QMainWindow):
 
 
 class PreferencesDialog(QDialog):
+    ocr_tested = Signal(bool)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("扫描设置")
         self.setMinimumWidth(480)
-        self.setMaximumHeight(550)
+        self.ocr_tested.connect(self._ocr_test_result, Qt.QueuedConnection)
         self._setup_ui()
         self._load_settings()
     
     def _setup_ui(self):
-        layout = QVBoxLayout()
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        layout = QVBoxLayout(content)
         layout.setSpacing(8)
-        layout.setContentsMargins(10, 10, 10, 10)
-        
-        ocr_group = QGroupBox("OCR设置")
-        ocr_layout = QFormLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+
+        self.ocr_group = QGroupBox("OCR 文字识别")
+        ocr_layout = self.ocr_layout = QFormLayout(self.ocr_group)
         ocr_layout.setSpacing(6)
-        
-        # PaddleOCR 提示
-        ocr_hint = QLabel('<a href="https://aistudio.baidu.com/paddleocr">申请百度PaddleOCR API</a>')
-        ocr_hint.setOpenExternalLinks(True)
-        ocr_layout.addRow("", ocr_hint)
-        
+        self.ocr_mode_combo = QComboBox()
+        self.ocr_mode_combo.addItem("本地 OCR（无需密钥）", "local")
+        self.ocr_mode_combo.addItem("在线 PaddleOCR", "cloud")
+        ocr_layout.addRow("手动识别方式", self.ocr_mode_combo)
+        self.ocr_hint = QLabel()
+        self.ocr_hint.setWordWrap(True)
+        ocr_layout.addRow(self.ocr_hint)
+
+        self.data_dir = QLineEdit()
+        self.data_dir.setPlaceholderText("可选，留空使用内置中英文语言包")
+        self.data_dir.setClearButtonEnabled(True)
+        self.data_dir.setToolTip("选择包含 chi_sim.traineddata 和 eng.traineddata 的文件夹")
+        self.data_dir_row = QHBoxLayout()
+        self.data_dir_row.addWidget(self.data_dir)
+        browse = QPushButton("选择…")
+        browse.clicked.connect(self._select_ocr_directory)
+        self.data_dir_row.addWidget(browse)
+        ocr_layout.addRow("语言包目录", self.data_dir_row)
+
         self.ocr_url_edit = QLineEdit()
         self.ocr_url_edit.setPlaceholderText("https://xxx.aistudio-app.com/layout-parsing")
-        ocr_layout.addRow("OCR URL:", self.ocr_url_edit)
+        ocr_layout.addRow("服务地址", self.ocr_url_edit)
         
         self.ocr_key_edit = QLineEdit()
         self.ocr_key_edit.setPlaceholderText("API Key")
         self.ocr_key_edit.setEchoMode(QLineEdit.Password)
-        ocr_layout.addRow("API Key:", self.ocr_key_edit)
-        
-        self.tesseract_path = QLineEdit()
-        self.tesseract_path.setPlaceholderText("留空使用系统PATH")
-        ocr_layout.addRow("Tesseract:", self.tesseract_path)
-        
-        self.ocr_test_btn = QPushButton("测试OCR")
-        self.ocr_test_btn.setFixedWidth(80)
+        ocr_layout.addRow("API Key", self.ocr_key_edit)
+
+        self.ocr_mode_combo.currentIndexChanged.connect(self._show_ocr_mode)
+        self.ocr_test_btn = QPushButton("测试 OCR")
         self.ocr_test_btn.clicked.connect(self._test_ocr)
         ocr_layout.addRow("", self.ocr_test_btn)
-        
-        ocr_group.setLayout(ocr_layout)
-        layout.addWidget(ocr_group)
+        layout.addWidget(self.ocr_group)
         
         llm_group = QGroupBox("大模型解析")
         llm_layout = QVBoxLayout()
@@ -1904,6 +1931,7 @@ class PreferencesDialog(QDialog):
         
         exclude_group.setLayout(exclude_layout)
         layout.addWidget(exclude_group)
+        layout.addStretch()
         
         # 底部按钮
         btn_layout = QHBoxLayout()
@@ -1917,10 +1945,25 @@ class PreferencesDialog(QDialog):
         self.cancel_btn.clicked.connect(self.reject)
         btn_layout.addWidget(self.cancel_btn)
         
-        layout.addLayout(btn_layout)
-        self.setLayout(layout)
-        
+        outer.addLayout(btn_layout)
+        area = self.screen().availableGeometry()
+        self.resize(min(540, area.width() - 32), min(570, area.height() - 64))
         self._on_method_changed(0)
+
+    def _select_ocr_directory(self):
+        path = QFileDialog.getExistingDirectory(self, "选择中英文语言包目录", self.data_dir.text())
+        if path:
+            self.data_dir.setText(path)
+
+    def _show_ocr_mode(self):
+        cloud = self.ocr_mode_combo.currentData() == "cloud"
+        self.ocr_layout.setRowVisible(self.data_dir_row, not cloud)
+        self.ocr_layout.setRowVisible(self.ocr_url_edit, cloud)
+        self.ocr_layout.setRowVisible(self.ocr_key_edit, cloud)
+        self.ocr_hint.setText(
+            "手动识别经确认后发送首页图像，测试仅发送示例图片。自动导入时 OCR 仍在本机运行。"
+            if cloud else "在本机识别中文和英文，OCR 不上传页面。自动导入扫描件也会使用本地 OCR。"
+        )
     
     def _on_method_changed(self, index):
         self.llm_settings.setVisible(index == 1)
@@ -1947,12 +1990,27 @@ class PreferencesDialog(QDialog):
             QMessageBox.warning(self, "警告", "请先选择要删除的文件夹")
     
     def _load_settings(self):
+        from core.ocr import ocr_mode
+
         settings = read_preferences()
-        
-        ocr_engines = settings.get('ocr_engines', {})
-        self.ocr_url_edit.setText(ocr_engines.get('current', {}).get('url', ''))
-        self.ocr_key_edit.setText(ocr_engines.get('current', {}).get('key', ''))
-        self.tesseract_path.setText(ocr_engines.get('tesseract', {}).get('path', ''))
+
+        engines = settings.get("ocr_engines")
+        self.engines = engines if isinstance(engines, dict) else {}
+        cloud = self.engines.get("current")
+        local = self.engines.get("tesseract")
+        if isinstance(cloud, dict):
+            if isinstance(cloud.get("url"), str):
+                self.ocr_url_edit.setText(cloud["url"])
+            if isinstance(cloud.get("key"), str):
+                self.ocr_key_edit.setText(cloud["key"])
+        if isinstance(local, dict) and isinstance(local.get("data_dir"), str):
+            self.data_dir.setText(local["data_dir"])
+        if not (self.ocr_url_edit.text() or self.ocr_key_edit.text()) and all(self._cloud_settings()):
+            # 旧版可能只在 config.py 中配置过。避免将其中的密钥复制到 preferences.json。
+            self.ocr_url_edit.setPlaceholderText("留空沿用 config.py 中的地址和密钥")
+            self.ocr_key_edit.setPlaceholderText("已在 config.py 中配置")
+        self.ocr_mode_combo.setCurrentIndex(1 if ocr_mode() == "cloud" else 0)
+        self._show_ocr_mode()
         
         self.parse_method_combo.setCurrentIndex(1 if settings.get('use_llm', False) else 0)
         self.api_url_edit.setText(settings.get('api_url', ''))
@@ -1991,88 +2049,80 @@ class PreferencesDialog(QDialog):
         try:
             from core.proxy import get_proxies
             proxies = get_proxies()
-            response = requests.post(api_url, headers=headers, json=data, timeout=30, proxies=proxies)
+            response = requests.post(api_url, headers=headers, json=data, timeout=30, proxies=proxies,
+                                     allow_redirects=False)
             if response.status_code == 200:
-                result = response.json()
-                content = result.get('choices', [{}])[0].get('message', {}).get('content', '')
-                QMessageBox.information(self, "成功", f"API 连接成功！\n响应: {content[:100]}")
+                QMessageBox.information(self, "成功", "大模型服务连接成功。")
             else:
-                QMessageBox.critical(self, "错误", f"API 调用失败:\n{response.status_code} {response.text[:200]}")
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"连接失败:\n{e}")
-    
+                QMessageBox.critical(self, "错误", f"大模型服务返回 HTTP {response.status_code}，请核对配置。")
+        except Exception:
+            QMessageBox.critical(self, "错误", "无法连接大模型服务，请核对配置和网络。")
+
+    def _cloud_settings(self):
+        url = self.ocr_url_edit.text().strip()
+        key = self.ocr_key_edit.text().strip()
+        if not url and not key:
+            try:
+                from config import OCR_API_KEY, OCR_API_URL
+            except ImportError:
+                return "", ""
+            return OCR_API_URL or "", OCR_API_KEY or ""
+        return url, key
+
     def _test_ocr(self):
-        import requests
-        import base64
-        
-        ocr_url = self.ocr_url_edit.text().strip()
-        ocr_key = self.ocr_key_edit.text().strip()
-        tesseract_path = self.tesseract_path.text().strip()
-        
-        tesseract_version = None
-        if tesseract_path:
-            try:
-                result = subprocess.run([tesseract_path, '--version'], capture_output=True, text=True, timeout=5)
-                if result.returncode == 0:
-                    tesseract_version = result.stdout.split('\n')[0] if result.stdout else 'Unknown'
-            except Exception:
-                pass
-        else:
-            try:
-                result = subprocess.run(['tesseract', '--version'], capture_output=True, text=True, timeout=5)
-                if result.returncode == 0:
-                    tesseract_version = result.stdout.split('\n')[0] if result.stdout else 'Unknown'
-            except Exception:
-                pass
-        
-        if not ocr_url and not tesseract_version:
-            QMessageBox.warning(self, "警告", "请填写OCR URL或正确的Tesseract路径")
+        from PySide6.QtCore import QThreadPool
+
+        cloud = self.ocr_mode_combo.currentData() == "cloud"
+        url, key = self._cloud_settings() if cloud else ("", "")
+        preferred = self.data_dir.text().strip()
+        if cloud and not (url.lower().startswith("https://") and key):
+            QMessageBox.warning(self, "无法测试", "请填写在线 OCR 的 HTTPS 服务地址和 API Key。")
             return
-        
-        if ocr_url and ocr_key:
-            self.ocr_test_btn.setText("测试中...")
-            self.ocr_test_btn.setEnabled(False)
-            QApplication.processEvents()
-            
+
+        def test():
             try:
-                headers = {
-                    "Authorization": f"token {ocr_key}",
-                    "Content-Type": "application/json"
-                }
-                
-                pdf_content = b"%PDF-1.4\n1 0 obj\n<<\n/Type /Catalog\n/Pages 2 0 R\n>>\nendobj\n2 0 obj\n<<\n/Type /Pages\n/Kids [3 0 R]\n/Count 1\n>>\nendobj\n3 0 obj\n<<\n/Type /Page\n/Parent 2 0 R\n/MediaBox [0 0 612 792]\n/Contents 4 0 R\n>>\nendobj\n4 0 obj\n<<\n/Length 44\n>>\nstream\nBT\n/F1 12 Tf\n100 700 Td\n(Test PDF) Tj\nET\nendstream\nendobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000214 00000 n \ntrailer\n<<\n/Size 5\n/Root 1 0 R\n>>\nstartxref\n314\n%%EOF"
-                file_data = base64.b64encode(pdf_content).decode("ascii")
-                
-                payload = {
-                    "file": file_data,
-                    "fileType": 0,
-                    "useDocOrientationClassify": False,
-                    "useDocUnwarping": False,
-                    "useChartRecognition": False,
-                }
-                
-                response = requests.post(ocr_url, json=payload, headers=headers, timeout=30)
-                
-                if response.status_code == 200:
-                    result = response.json()
-                    msg = f"OCR服务连接成功！\n响应: {str(result)[:200]}"
-                    if tesseract_version:
-                        msg += f"\nTesseract可用: {tesseract_version}"
-                    QMessageBox.information(self, "成功", msg)
+                if cloud:
+                    import fitz
+                    from core.ocr import cloud_ocr
+
+                    # 只用生成的测试图走真实接口，避免发送用户的附件或回显响应内容。
+                    with fitz.open() as doc:
+                        page = doc.new_page(width=300, height=100)
+                        page.insert_text((28, 60), "BioManager OCR", fontsize=24)
+                        image = page.get_pixmap(dpi=144).tobytes("png")
+                    text = cloud_ocr(image, url, key).strip()
+                    ok = bool(text) and not text.startswith("[OCR ")
                 else:
-                    QMessageBox.warning(self, "警告", f"OCR服务响应: {response.status_code}\n{response.text[:200]}")
-            except requests.exceptions.ConnectionError:
-                QMessageBox.critical(self, "错误", "无法连接到OCR服务，请检查URL")
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"连接失败: {e}")
-            finally:
-                self.ocr_test_btn.setText("测试OCR服务")
-                self.ocr_test_btn.setEnabled(True)
-        elif tesseract_version:
-            QMessageBox.information(self, "成功", f"Tesseract可用\n版本: {tesseract_version}")
+                    from core.local_ocr import find_tessdata, test_engine
+
+                    directory = find_tessdata(preferred)
+                    ok = bool(directory and test_engine(directory))
+            except Exception:
+                ok = False
+            try:
+                self.ocr_tested.emit(ok)
+            except RuntimeError:
+                pass  # 关闭主窗口后 Qt 可能已经销毁了对话框。
+
+        self.ocr_group.setEnabled(False)
+        self.ocr_test_btn.setText("测试中…")
+        QThreadPool.globalInstance().start(test)
+
+    @Slot(bool)
+    def _ocr_test_result(self, ok):
+        self.ocr_group.setEnabled(True)
+        self.ocr_test_btn.setText("测试 OCR")
+        if not self.isVisible():
+            return
+        cloud = self.ocr_mode_combo.currentData() == "cloud"
+        if ok:
+            message = "在线 OCR 已识别示例图片。" if cloud else "本地 OCR 测试通过，可离线识别中英文。"
+            QMessageBox.information(self, "测试通过", message)
+        elif cloud:
+            QMessageBox.warning(self, "在线测试失败", "请检查服务地址、API Key 和网络连接。")
         else:
-            QMessageBox.warning(self, "警告", "Tesseract不可用，请检查路径设置")
-    
+            QMessageBox.warning(self, "本地测试失败", "请检查语言包目录，或清空目录后使用内置语言包。")
+
     def _save_settings(self):
         # 收集排除文件夹列表
         excluded_folders = []
@@ -2081,16 +2131,21 @@ class PreferencesDialog(QDialog):
             if folder:
                 excluded_folders.append(folder)
         
+        engines = dict(self.engines)
+        engines["mode"] = self.ocr_mode_combo.currentData()
+        for name, fields in (
+            ("current", {"url": self.ocr_url_edit.text().strip(), "key": self.ocr_key_edit.text().strip()}),
+            ("tesseract", {"data_dir": self.data_dir.text().strip()}),
+        ):
+            previous = engines.get(name)
+            engines[name] = {**(previous if isinstance(previous, dict) else {}), **fields}
+        if engines["mode"] == "cloud":
+            url, key = self._cloud_settings()
+            if not (url.lower().startswith("https://") and key):
+                QMessageBox.warning(self, "设置未保存", "请填写 HTTPS 服务地址和 API Key，或选择本地 OCR。")
+                return
         settings = {
-            'ocr_engines': {
-                'current': {
-                    'url': self.ocr_url_edit.text().strip(),
-                    'key': self.ocr_key_edit.text().strip()
-                },
-                'tesseract': {
-                    'path': self.tesseract_path.text().strip()
-                }
-            },
+            'ocr_engines': engines,
             'use_llm': self.parse_method_combo.currentIndex() == 1,
             'api_url': self.api_url_edit.text().strip(),
             'api_key': self.api_key_edit.text().strip(),

@@ -196,13 +196,13 @@ class SettingsTests(unittest.TestCase):
             request.return_value.json.return_value = {
                 "result": {"layoutParsingResults": [{"markdown": {"text": text}}]}
             }
-            self.assertEqual(ocr.ocr_pdf_page(pdf), text)
+            self.assertEqual(ocr.ocr_pdf_page(pdf, cloud_config=ocr.get_ocr_config()), text)
             request.return_value.status_code = 403
             request.return_value.text = f"{text} {url}"
-            self.assertIn("403", ocr.ocr_pdf_page(pdf))
+            self.assertIn("403", ocr.ocr_pdf_page(pdf, cloud_config=ocr.get_ocr_config()))
             self.assertIsNone(llm_parser.parse_with_llm(text))
             request.side_effect = requests.ConnectionError(url)
-            self.assertNotIn(key, ocr.ocr_pdf_page(pdf))
+            self.assertNotIn(key, ocr.ocr_pdf_page(pdf, cloud_config=ocr.get_ocr_config()))
             self.assertIsNone(llm_parser.parse_with_llm(text))
         output = "\n".join(logs.output)
         self.assertIn("403", output)

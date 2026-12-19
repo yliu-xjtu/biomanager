@@ -194,16 +194,6 @@ class SoftwareDetailPanel(QWidget):
             self.status_label.setStyleSheet("color: red;")
             return
         
-        from core.ocr import is_ocr_configured
-        if not is_ocr_configured():
-            self.status_label.setText("OCR未配置，请在设置中配置OCR服务")
-            self.status_label.setStyleSheet("color: red;")
-            QMessageBox.warning(self, "OCR未配置",
-                "请在菜单 设置 → 扫描设置 中配置OCR服务\n\n"
-                "推荐使用百度PaddleOCR:\n"
-                "https://aistudio.baidu.com/paddleocr")
-            return
-        
         start_ocr(self, self.current_software)
 
     @Slot()

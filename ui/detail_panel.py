@@ -7,13 +7,11 @@ from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QSizePolicy
 from typing import Dict
-import logging
+from urllib.parse import urlsplit
 
 from ui.file_opener import open_local_path
 from ui.table_model import format_confidence
 from ui.ocr_worker import finish_ocr, start_ocr
-
-logger = logging.getLogger(__name__)
 
 class AuthorsDialog(QDialog):
     def __init__(self, parent=None, authors_text=""):
@@ -351,7 +349,7 @@ class DetailPanel(QWidget):
         ocr_layout.setSpacing(6)
         
         self.ocr_result = QTextEdit()
-        self.ocr_result.setPlaceholderText("点击\"触发OCR\"自动识别，或手动粘贴文本后点击\"解析文本\"")
+        self.ocr_result.setPlaceholderText("点击“触发OCR”自动识别，或粘贴文本后点击“解析并应用”")
         self.ocr_result.setMaximumHeight(100)
         ocr_layout.addWidget(self.ocr_result)
         
@@ -530,16 +528,6 @@ class DetailPanel(QWidget):
             self.status_label.setStyleSheet("color: red;")
             return
         
-        from core.ocr import is_ocr_configured
-        if not is_ocr_configured():
-            self.status_label.setText("OCR未配置，请在设置中配置OCR服务")
-            self.status_label.setStyleSheet("color: red;")
-            QMessageBox.warning(self, "OCR未配置", 
-                "请在菜单 设置 → 扫描设置 中配置OCR服务\n\n"
-                "推荐使用百度PaddleOCR:\n"
-                "https://aistudio.baidu.com/paddleocr")
-            return
-        
         start_ocr(self, self.current_paper)
 
     @Slot()
@@ -559,18 +547,47 @@ class DetailPanel(QWidget):
             char_count = len(result)
             self.status_label.setText(f"OCR成功，识别 {char_count} 字符")
             self.status_label.setStyleSheet("color: green;")
-            # 自动解析并应用
-            self._parse_manual_text()
+            # 自动回填始终在本机解析，旧版启用大模型的配置也不能触发文字上传。
+            self._parse_ocr_text()
     
     def _parse_manual_text(self):
-        """解析OCR文本并自动应用到表单"""
+        self._parse_ocr_text(manual=True)
+
+    def _confirm_llm(self):
+        from core.llm_parser import load_settings
+
+        settings = load_settings()
+        if not settings.get("use_llm"):
+            return None
+        url, key = settings.get("api_url"), settings.get("api_key")
+        if not isinstance(url, str) or not isinstance(key, str) or not key.strip():
+            return None
+        try:
+            endpoint = urlsplit(url.strip())
+            host = endpoint.hostname
+            if not host or endpoint.scheme != "https" or endpoint.username is not None:
+                return None
+        except ValueError:
+            return None
+        # 用户确认期间配置可能改变，始终使用提示对应的服务。
+        confirmed = {"use_llm": True, "api_url": url.strip(), "api_key": key.strip()}
+        if QMessageBox.question(
+            self, "使用大模型解析",
+            f"是否将文本框中的前 3000 个字符发送到 {host} 解析？选择“否”将仅在本机解析。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes:
+            return confirmed
+        return None
+
+    def _parse_ocr_text(self, *, manual=False):
         text = self.ocr_result.toPlainText().strip()
         if not text:
             self.status_label.setText("请先在文本框中输入或粘贴内容")
             self.status_label.setStyleSheet("color: orange;")
             return
         
-        self.parsed_data = self._extract_from_ocr(text)
+        settings = self._confirm_llm() if manual else None
+        self.parsed_data = self._extract_from_ocr(text, llm_settings=settings)
         
         if self.current_paper and self.parsed_data and any(self.parsed_data.values()):
             # 自动应用解析结果
@@ -615,7 +632,7 @@ class DetailPanel(QWidget):
         self.status_label.setText(f"已补充 {applied} 项，请核对后保存" if applied else "没有可自动补充的空缺字段")
         self.status_label.setStyleSheet("color: green;" if applied else "color: orange;")
 
-    def _extract_from_ocr(self, text: str) -> Dict:
+    def _extract_from_ocr(self, text: str, *, llm_settings=None) -> Dict:
         from core.extractor import (
             extract_doi_from_text, extract_year_from_text, 
             extract_title_from_ocr, extract_authors_from_ocr,
@@ -628,10 +645,9 @@ class DetailPanel(QWidget):
         result = {'title': None, 'authors': None, 'year': None, 'doi': doi,
                   'url': f"https://doi.org/{doi}" if doi else None}
         
-        try:
+        if llm_settings:
             from core.llm_parser import parse_with_llm
-            logger.info(f"[LLM Parsing] Input text length: {len(text)} chars")
-            llm_result = parse_with_llm(text)
+            llm_result = parse_with_llm(text, settings=llm_settings)
             if llm_result:
                 if llm_result.get('title'):
                     result['title'] = llm_result['title']
@@ -642,8 +658,6 @@ class DetailPanel(QWidget):
                 if llm_result.get('venue'):
                     result['venue'] = llm_result['venue']
                 return result
-        except ImportError:
-            pass
         
         title = extract_title_from_ocr(text)
         if title:
@@ -796,7 +810,7 @@ class DetailPanel(QWidget):
             return
         dirty = current["id"] if current and self._form() != self._baseline else None
         try:
-            batch = prepare_batch(self.db, (p["id"] for p in papers))
+            batch = prepare_batch(self.db, (p["id"] for p in papers), pdf_rows=papers if mode == "pdf" else None)
         except Exception as exc:
             QMessageBox.warning(self, "无法读取论文", str(exc))
             return
