@@ -751,6 +751,16 @@ class Database:
             checked = set(changes) | {"file_path", "created_at"}
             if not row or any(row[key] != original.get(key) for key in checked):
                 raise ValueError("证书已被修改或删除，请重新载入后核对。")
+            if kind == "patent":
+                from core.patent_fields import number_key
+
+                for key in ("patent_number", "grant_number"):
+                    proposed = number_key(changes.get(key))
+                    if not proposed or proposed == number_key(row[key]):
+                        continue
+                    other = conn.execute(f"SELECT {key} FROM patents WHERE id <> ?", (record_id,))
+                    if any(number_key(r[0]) == proposed for r in other):
+                        raise ValueError("该编号已关联其他专利，请检查重复记录。")
             if tags is not None:
                 current = [t[0] for t in conn.execute(tags_sql, (record_id,))]
                 if current != list(original_tags):
