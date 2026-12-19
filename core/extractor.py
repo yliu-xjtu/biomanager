@@ -289,24 +289,43 @@ def extract_title_from_text(text: str) -> Optional[str]:
 def _ocr_front(text: str) -> str:
     """去掉扫描件上跨行的会议名、会期以及位于卷期之前的刊头。"""
     lines = list(_article_lines(text))
-    for i, line in enumerate(lines[:4]):
-        if re.search(r"第\s*\d+\s*卷\s*第\s*\d+\s*期", line):
+    for i, line in enumerate(lines[:12]):
+        if re.search(r"第\s*\d+\s*卷\s*第\s*\d+\s*期", "".join(lines[max(0, i - 3):i + 1])):
             lines = lines[i + 1:]
             break
-        if re.match(r"^(?:19|20)\d\d\s+.*\b(?:IEEE|ACM|Conference)\b", line, re.I):
+        if i < 4 and re.match(r"^(?:19|20)\d\d\s+.*\b(?:IEEE|ACM|Conference)\b", line, re.I):
             for j in range(i + 1, min(i + 4, len(lines))):
                 if (re.search(r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z.]*\s+\d", lines[j], re.I)
                         and re.search(YEAR_REGEX, lines[j])):
                     lines = lines[j + 1:]
                     break
             break
-    return "\n".join(line for line in lines if not re.search(
-        r"杂志社|^(?:SCIENTIA SINICA|SCIENCE CHINA PRESS|[®© ]*CrossMark)\b", line, re.I))
+    for i, line in enumerate(lines[:12]):
+        if re.match(r"^SCIENTIA SINICA", line, re.I):
+            for j in range(i + 1, min(i + 4, len(lines))):
+                if re.match(r"^SCIENCE CHINA PRESS", lines[j], re.I):
+                    lines = lines[j + 1:]
+                    break
+            break
+    # 页边水印和脚注常被切成独立的标点、字母或数字，不能把它们接到跨行题名后面。
+    clean = []
+    for line in lines:
+        if sum(c.isalpha() for c in line) < 2 or re.search(
+                r"杂志社|^(?:SCIENTIA SINICA|SCIENCE CHINA PRESS|.{0,3}CrossMark)\b", line, re.I):
+            continue
+        if clean and clean[-1].endswith(("和", "与", "及", "的", "基于")):
+            if re.fullmatch(r"[a-z]{1,2}\.", line):
+                continue
+            if re.fullmatch(r"[\u3400-\u9fff]{3,30}[*†‡]?", line) and not _BODY.match(line):
+                clean[-1] += line
+                continue
+        clean.append(line)
+    return "\n".join(clean)
 
 
 def extract_title_from_ocr(text: str) -> Optional[str]:
     title = extract_title_from_text(_ocr_front(text))
-    return title.rstrip("*†‡") if title else None
+    return re.sub(r"(?<=[\u3400-\u9fff]):\s*(?=[\u3400-\u9fff])", "：", title.rstrip("*†‡")) if title else None
 
 
 def extract_authors_from_text(text: str) -> Optional[str]:
@@ -331,9 +350,15 @@ def extract_authors_from_text(text: str) -> Optional[str]:
 def extract_authors_from_ocr(text: str) -> Optional[str]:
     front = _ocr_front(text)
     authors = extract_authors_from_text(front)
-    if authors and is_chinese_text(authors) and not re.search(r"[、，,;；·\s]|^作者[：:]", authors):
-        # 连在一起的中文长行更可能是下半行题名。
-        if len(authors) > 4 and not re.search(r"^作者\s*[:：]", front, re.M):
+    if authors and not re.search(r"^(?:作者|authors?)\s*[:：]", front, re.I | re.M):
+        # 无署名标记时，排除卷期、题名续行和中英文混杂的脚注碎片。
+        title = extract_title_from_text(front)
+        if re.search(r"\d", authors) or not title:
+            return None
+        if is_chinese_text(authors) and not re.fullmatch(
+                r"[\u3400-\u9fff]{2,4}(?:[、，,;；·\s]+[\u3400-\u9fff]{2,4})*", authors):
+            return None
+        if is_chinese_text(title) and not is_chinese_text(authors):
             return None
     return authors
 

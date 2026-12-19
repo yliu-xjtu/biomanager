@@ -97,10 +97,13 @@ def scan_text(page, text):
     directory = find_tessdata()
     if not directory:
         return ""
-    # 自动导入仅识别首页题录区域，减少两栏正文干扰。手动 OCR 仍可查看完整首页。
+    # 略去页边竖排的出版条码、授权文本和下方双栏正文。手动 OCR 仍可查看完整首页。
     clip = page.rect
-    clip.y1 = clip.y0 + clip.height * 0.45
-    candidate = read_page(page, directory, clip=clip, dpi=190)
+    margin = clip.width * 0.055
+    clip.x0 += margin
+    clip.x1 -= margin
+    clip.y1 = clip.y0 + clip.height * 0.35
+    candidate = read_page(page, directory, clip=clip, dpi=235)
     return candidate if sum(c.isalnum() for c in candidate) > max(meaningful, 12) else ""
 
 

@@ -102,9 +102,13 @@ class OfflineFieldsTests(unittest.TestCase):
 
     def test_scanned_conference_heading_and_chinese_wrapped_title(self):
         text = ("2023 IEEE International Conference on\nUrban Parks (ICUP)\nMay 1-5, 2023, Rome\n"
-                "Spatial Surveys of\nCommunity Gardens*\nA. Example\nAbstract")
+                "Spatial Surveys of\n.\nCommunity Gardens*\nA. Example\nAbstract")
         self.assertEqual(extract_title_from_ocr(text), "Spatial Surveys of Community Gardens")
         self.assertEqual(extract_authors_from_ocr(text), "A. Example")
+        chinese = ("示例刊物: 数据科学\n第19 卷\n第4\n期: 23-31\n"
+                   "城市绿地: 分布规律和\n.\n7.\nsr.\n多年变化\n张某12，EF，李某12\n摘要")
+        self.assertEqual(extract_title_from_ocr(chinese), "城市绿地：分布规律和多年变化")
+        self.assertIsNone(extract_authors_from_ocr(chinese))
         self.assertIsNone(extract_authors_from_ocr("城市绿地长期调查\n不同年份变化规律\n摘要"))
 
     @unittest.skipUnless(find_tessdata(""), "源码环境尚未准备中英文 OCR 语言包")
