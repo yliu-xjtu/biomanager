@@ -7,6 +7,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Also test and package Intel Mac and Windows
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,22 +22,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: macOS-Apple-Silicon
-            runner: macos-15
-            arch: arm64
-            package: BioManager-macOS-arm64.dmg
-          - name: macOS-Intel
-            runner: macos-15-intel
-            arch: x64
-            package: BioManager-macOS-x86_64.dmg
-          - name: Windows-x64
-            runner: windows-2025
-            arch: x64
-            package: BioManager.exe
-    runs-on: ${{ matrix.runner }}
+        # Keep other targets available for releases and explicit full builds.
+        name: >-
+          ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || inputs.all_platforms)
+            && '["macOS-Apple-Silicon","macOS-Intel","Windows-x64"]'
+            || '["macOS-Apple-Silicon"]') }}
+    runs-on: >-
+      ${{ matrix.name == 'macOS-Apple-Silicon' && 'macos-15'
+        || matrix.name == 'macOS-Intel' && 'macos-15-intel' || 'windows-2025' }}
     timeout-minutes: 25
     env:
+      PACKAGE: >-
+        ${{ matrix.name == 'macOS-Apple-Silicon' && 'BioManager-macOS-arm64.dmg'
+          || matrix.name == 'macOS-Intel' && 'BioManager-macOS-x86_64.dmg' || 'BioManager.exe' }}
       PYTHONUTF8: '1'
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -42,7 +44,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-          architecture: ${{ matrix.arch }}
+          architecture: ${{ matrix.name == 'macOS-Apple-Silicon' && 'arm64' || 'x64' }}
           cache: pip
           cache-dependency-path: requirements*.txt
       - name: Install build dependencies
@@ -59,8 +61,8 @@ jobs:
         with:
           name: BioManager-${{ matrix.name }}
           path: |
-            dist/${{ matrix.package }}
-            dist/${{ matrix.package }}.sha256
+            dist/${{ env.PACKAGE }}
+            dist/${{ env.PACKAGE }}.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
