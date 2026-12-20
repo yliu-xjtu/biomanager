@@ -49,7 +49,7 @@ def create_app():
 
 
 def main():
-    from ui.main_window import MainWindow
+    from core.i18n import tr
 
     configure_logging()
     app = create_app()
@@ -63,17 +63,18 @@ def main():
             logger.warning("无法打开上次使用的数据库：%s", exc)
 
     while db is None:
-        dialog = StartupDialog()
+        dialog = StartupDialog(allow_language=True)
         if dialog.exec() != QDialog.Accepted or not dialog.result_path:
             return 0
         try:
             db = Database(dialog.result_path)
         except Exception as exc:
-            QMessageBox.critical(None, "错误", f"无法打开数据库：\n{exc}")
+            QMessageBox.critical(None, tr("错误", "Error"), tr(f"无法打开数据库：\n{exc}", f"Cannot open library\n{exc}"))
             continue
         save_last_db_path(db.db_path)
         is_new_db = dialog.is_new_db
 
+    from ui.main_window import MainWindow
     window = MainWindow(db, db.db_path)
     window.show()
     if is_new_db:

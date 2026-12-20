@@ -4,6 +4,7 @@ from pathlib import Path
 
 from core.doi import normalize_doi
 from core.duplicates import DuplicatePair, pair_for_ids
+from core.i18n import tr
 from core.names import same_authors
 from db.maintenance import (
     LibraryFile,
@@ -67,17 +68,17 @@ def _links(conn, paper_id):
         WHERE pf.paper_id = ? ORDER BY pf.pdf_file_id
     """, (paper_id,))))
     if any(name is None for _, name in tags) or any(path is None for _, path, _ in files):
-        raise ValueError("记录含有指向不存在数据的关联，请先检查数据库。")
+        raise ValueError(tr("记录含有指向不存在数据的关联，请先检查数据库。", "This record contains broken links. Check the database first."))
     return PaperLinks(tags, files)
 
 
 def _compare(conn, library, pair):
     a, b = pair.left["id"], pair.right["id"]
     if a == b:
-        raise ValueError("不能将一条记录与自身合并。")
+        raise ValueError(tr("不能将一条记录与自身合并。", "Choose two different records to merge."))
     current = pair_for_ids(conn, a, b)
     if current is None or current != pair:
-        raise ValueError("论文已变更或不再匹配，请重新检查。")
+        raise ValueError(tr("论文已变更或不再匹配，请重新检查。", "The papers changed or no longer match. Check again."))
     # 去掉旧 DOI 的空白和前缀，让之后的导入能命中这条记录。第三条占用该键时保留原写法。
     doi = normalize_doi(current.left["doi"]) or normalize_doi(current.right["doi"])
     if doi and conn.execute("SELECT 1 FROM papers WHERE doi = ? AND id NOT IN (?, ?)",
@@ -97,11 +98,11 @@ def merged_fields(comparison: Comparison, keep_id: int, choices: dict[str, int])
     pair = comparison.pair
     papers = {p["id"]: p for p in (pair.left, pair.right)}
     if pair.doi_conflict:
-        raise ValueError("两条 DOI 不同，请先核实并更正 DOI。")
+        raise ValueError(tr("两条 DOI 不同，请先核实并更正 DOI。", "The DOIs differ. Verify and correct them first."))
     if keep_id not in papers or not set(choices).issubset(comparison.conflicts):
-        raise ValueError("主记录或字段选择无效。")
+        raise ValueError(tr("主记录或字段选择无效。", "Invalid record or field selection."))
     if any(value not in papers for value in choices.values()):
-        raise ValueError("字段来源无效。")
+        raise ValueError(tr("字段来源无效。", "Invalid field source."))
     keep = papers[keep_id]
     other = pair.right if keep_id == pair.left["id"] else pair.left
     values = {}
@@ -141,7 +142,7 @@ def apply_merge(db, comparison: Comparison, keep_id: int, choices: dict[str, int
     with maintenance_transaction(db) as conn:
         current = _compare(conn, library_file(db), comparison.pair)
         if current != comparison:
-            raise ValueError("数据库、标签或附件已变更，请重新检查。")
+            raise ValueError(tr("数据库、标签或附件已变更，请重新检查。", "The database, tags or attachments changed. Check again."))
         values = merged_fields(current, keep_id, choices)
         a, b = current.pair.left["id"], current.pair.right["id"]
         remove_id = b if keep_id == a else a
@@ -159,5 +160,5 @@ def apply_merge(db, comparison: Comparison, keep_id: int, choices: dict[str, int
                      (*values.values(), keep_id))
         links = _links(conn, keep_id)
         if set(links.files) != set(current.files) or set(links.tags) != set(current.tags):
-            raise ValueError("合并后的关联校验未通过，操作已回滚。")
+            raise ValueError(tr("合并后的关联校验未通过，操作已回滚。", "Link verification failed. The merge was rolled back."))
     return backup

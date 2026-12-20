@@ -23,8 +23,34 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.i18n import tr
 from core.ideas import STAGES, Idea, IdeaStore, local_path, web_link
 from ui.favorites import MAC, _launch, local_paths
+
+
+def _error(exc):
+    message = str(exc)
+    return tr(message, {
+        "文字中含有无效字符。": "The text contains invalid characters.",
+        "请检查想法标题或状态。": "Check the title and stage.",
+        "请添加本机文件、文件夹或 HTTP(S) 网页链接。": "Add a local file, folder or HTTP(S) link.",
+        "研究想法文件是符号链接，请检查配置目录。": "Check the settings folder. research_ideas.json is a symbolic link.",
+        "请检查 research_ideas.json 的内容。原文件已保留。": "Check research_ideas.json. The original file is unchanged.",
+        "想法已不存在，请刷新。": "This idea no longer exists. Refresh the list.",
+        "研究想法正在保存或配置目录不可写，请稍后重试。": "Ideas are busy or the folder is read-only. Try again later.",
+        "研究想法已在其他窗口变更。请复制要保留的文字，放弃本次编辑后刷新。":
+            "Ideas changed in another window. Copy any text you want to keep before discarding changes and refreshing.",
+    }.get(message, message))
+
+
+def _stage_label(stage):
+    return tr(stage, {"待验证": "To verify", "进行中": "In progress", "已搁置": "On hold"}.get(stage, stage))
+
+
+def _label(idea):
+    if not (idea.title.strip() or idea.note.strip() or idea.analysis.strip() or idea.sources):
+        return tr("未命名想法", "Untitled idea")
+    return idea.label()
 
 
 class IdeasPage(QWidget):
@@ -42,10 +68,11 @@ class IdeasPage(QWidget):
         split.addWidget(left)
         left_layout = QVBoxLayout(left)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索想法、素材、分析…")
+        self.search.setPlaceholderText(tr("搜索想法…", "Search ideas…"))
+        self.search.setToolTip(tr("搜索标题、笔记、素材、阶段和分析", "Search titles, notes, sources, stages and analysis"))
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._filter)
-        self.new_button = QPushButton("新想法")
+        self.new_button = QPushButton(tr("新想法", "New idea"))
         self.new_button.clicked.connect(self._new)
         top = QHBoxLayout()
         top.addWidget(self.search, 1)
@@ -57,6 +84,12 @@ class IdeasPage(QWidget):
         left_layout.addWidget(self.list)
         self.count = QLabel()
         left_layout.addWidget(self.count)
+        saving = QLabel(tr("笔记自动保存到本机。素材只保存路径或链接。",
+                           "Notes save locally as you type. Sources are saved as paths or links."))
+        saving.setWordWrap(True)
+        saving.setToolTip(tr("可在“设置 → 高级功能 → 保存与备份”中导出。素材原件需单独备份。",
+                             "Export via Settings → Advanced Features → Saving and backup. Back up originals separately."))
+        left_layout.addWidget(saving)
 
         self.editor = QWidget()
         split.addWidget(self.editor)
@@ -66,17 +99,19 @@ class IdeasPage(QWidget):
         title_row = QHBoxLayout()
         self.title = QLineEdit()
         self.title.setMaxLength(2147483647)
-        self.title.setPlaceholderText("想法标题（可留空）")
+        self.title.setPlaceholderText(tr("想法标题（可留空）", "Idea title (optional)"))
         font = self.title.font()
         font.setBold(True)
         self.title.setFont(font)
         self.stage = QComboBox()
-        self.stage.addItems(STAGES)
+        for stage in STAGES:
+            self.stage.addItem(_stage_label(stage), stage)
         title_row.addWidget(self.title, 1)
         title_row.addWidget(self.stage)
         right.addLayout(title_row)
         self.note = QPlainTextEdit()
-        self.note.setPlaceholderText("随手记下问题、思路或素材摘录，编辑后自动保存。")
+        self.note.setPlaceholderText(tr("随手记下问题、思路或素材摘录，编辑后自动保存。",
+                                        "Jot down a question, an idea or an excerpt. Changes save automatically."))
         self.note.setTabChangesFocus(True)
         self.title.returnPressed.connect(self.note.setFocus)
         for control in (self.search, self.title, self.note):
@@ -90,18 +125,19 @@ class IdeasPage(QWidget):
         self.materials_label = QLabel()
         bar.addWidget(self.materials_label)
         bar.addStretch()
-        self.add_button = QPushButton("添加素材")
+        self.add_button = QPushButton(tr("添加素材", "Add source"))
         menu = QMenu(self.add_button)
-        menu.addAction("本机文件…", self._choose_files)
-        menu.addAction("本机文件夹…", self._choose_folder)
-        menu.addAction("网页链接…", self._add_link)
+        menu.addAction(tr("本机文件…", "Local files…"), self._choose_files)
+        menu.addAction(tr("本机文件夹…", "Local folder…"), self._choose_folder)
+        menu.addAction(tr("网页链接…", "Web link…"), self._add_link)
         self.add_button.setMenu(menu)
-        self.excerpt = QPushButton("摘录…")
-        self.excerpt.setToolTip("从选中的 PDF、TXT 或 Markdown 文档摘录文字到笔记")
+        self.excerpt = QPushButton(tr("摘录…", "Excerpt…"))
+        self.excerpt.setToolTip(tr("从选中的 PDF、TXT 或 Markdown 文档摘录文字到笔记",
+                                   "Insert text from the selected PDF, TXT or Markdown file into the note"))
         self.excerpt.clicked.connect(self._excerpt)
-        self.reveal = QPushButton("在 Finder 中显示" if MAC else "打开所在目录")
+        self.reveal = QPushButton(tr("在 Finder 中显示", "Show in Finder") if MAC else tr("打开所在目录", "Open containing folder"))
         self.reveal.clicked.connect(lambda: self._open(reveal=True))
-        self.unlink = QPushButton("移除关联")
+        self.unlink = QPushButton(tr("移除关联", "Unlink"))
         self.unlink.clicked.connect(self._unlink)
         for button in (self.add_button, self.excerpt, self.reveal, self.unlink):
             bar.addWidget(button)
@@ -114,14 +150,14 @@ class IdeasPage(QWidget):
         right.addWidget(self.materials, 1)
 
         bottom = QHBoxLayout()
-        self.delete = QPushButton("删除想法…")
+        self.delete = QPushButton(tr("删除想法…", "Delete idea…"))
         self.delete.clicked.connect(self._delete)
         self.analyse = QPushButton()
         self.analyse.clicked.connect(self._analyse)
         self.status = QLabel()
         self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
-        self.discard = QPushButton("放弃更改…")
+        self.discard = QPushButton(tr("放弃更改…", "Discard changes…"))
         self.discard.clicked.connect(self._discard)
         bottom.addWidget(self.delete)
         bottom.addWidget(self.status, 1)
@@ -141,7 +177,8 @@ class IdeasPage(QWidget):
             self.search.setEnabled(False)
             self.list.setEnabled(False)
             self.editor.setEnabled(False)
-            self.status.setText(f"无法加载。{exc} 请检查后刷新。")
+            self.status.setText(tr(f"无法加载。{exc} 请检查后刷新。",
+                                   f"Could not load ideas. {_error(exc)} Check the file and refresh."))
             self.discard.hide()
             return False
         self.new_button.setEnabled(True)
@@ -166,21 +203,26 @@ class IdeasPage(QWidget):
             self.list.clear()
             selected = None
             for idea in self.store.entries.values():
-                if idea.matches(self._query):
+                # Search displayed stage names without changing the stored value.
+                stage = _stage_label(idea.stage).casefold()
+                remaining = " ".join(word for word in self._query.split() if word.casefold() not in stage)
+                if idea.matches(remaining):
                     item = QListWidgetItem(self.list)
                     self._row(item, idea)
                     if idea.id == preferred:
                         selected = item
             self.list.setCurrentItem(selected or self.list.item(0))
         item = self.list.currentItem()
-        self.count.setText(f"共 {self.list.count()} 条想法")
+        self.count.setText(tr(f"共 {self.list.count()} 条想法", f"Ideas ({self.list.count()})"))
         self._load(self.store.entries[item.data(Qt.UserRole)] if item else None)
 
     @staticmethod
     def _row(item, idea):
         item.setData(Qt.UserRole, idea.id)
-        item.setText(f"{idea.label()}\n{idea.stage}  ·  {len(idea.sources)} 份素材")
-        item.setToolTip("<qt>" + escape(idea.label()) + "</qt>")
+        title = _label(idea)
+        count = tr(f"{len(idea.sources)} 份素材", f"Sources ({len(idea.sources)})")
+        item.setText(f"{title}\n{_stage_label(idea.stage)}  ·  {count}")
+        item.setToolTip("<qt>" + escape(title) + "</qt>")
 
     def _new(self):
         if self.finish_edit():
@@ -206,11 +248,11 @@ class IdeasPage(QWidget):
         self._active = idea or (None if self._query.strip() else Idea())
         self.editor.setEnabled(self._active is not None)
         self.discard.hide()
-        self.status.setText("没有匹配项，试试清空搜索。" if not self._active else "")
+        self.status.setText(tr("没有匹配项，试试清空搜索。", "No matches. Try clearing the search.") if not self._active else "")
         with QSignalBlocker(self.title), QSignalBlocker(self.note), QSignalBlocker(self.stage):
             self.title.setText(idea.title if idea else "")
             self.note.setPlainText(idea.note if idea else "")
-            self.stage.setCurrentText(idea.stage if idea else STAGES[0])
+            self.stage.setCurrentIndex(self.stage.findData(idea.stage if idea else STAGES[0]))
         self._show_materials()
         self._buttons()
 
@@ -219,11 +261,11 @@ class IdeasPage(QWidget):
         self.delete.setEnabled(bool(active and active.id in self.store.entries))
         self.analyse.setEnabled(bool(active and (active.analysis or self.title.text().strip()
                                                  or self.note.toPlainText().strip())))
-        self.analyse.setText("查看分析…" if active and active.analysis else "分析想法…")
+        self.analyse.setText(tr("查看分析…", "View analysis…") if active and active.analysis else tr("分析想法…", "Analyze idea…"))
 
     def _changed(self):
         self._timer.start()
-        self.status.setText("编辑中…")
+        self.status.setText(tr("编辑中…", "Editing…"))
         self._buttons()
 
     def finish_edit(self):
@@ -232,7 +274,7 @@ class IdeasPage(QWidget):
             return True
         try:
             idea = replace(self._active, title=self.title.text(), note=self.note.toPlainText(),
-                           stage=self.stage.currentText())
+                           stage=self.stage.currentData())
             if idea.id not in self.store.entries and not (idea.title.strip() or idea.note.strip()
                                                            or idea.sources or idea.analysis):
                 self.status.clear()
@@ -240,7 +282,7 @@ class IdeasPage(QWidget):
                 return True
             self.store.save(idea)
         except (OSError, ValueError) as exc:
-            self.status.setText(f"未保存。{exc}")
+            self.status.setText(tr(f"未保存。{exc}", f"Unsaved. {_error(exc)}"))
             self.discard.show()
             return False
         self._active = idea
@@ -251,11 +293,11 @@ class IdeasPage(QWidget):
                 item = QListWidgetItem()
                 self.list.insertItem(0, item)
                 self.list.setCurrentItem(item)
-                self.count.setText(f"共 {self.list.count()} 条想法")
+                self.count.setText(tr(f"共 {self.list.count()} 条想法", f"Ideas ({self.list.count()})"))
             self._row(item, idea)
         self._buttons()
         self.discard.hide()
-        self.status.setText("已保存到本机")
+        self.status.setText(tr("已保存到本机", "Saved locally"))
         return True
 
     def hideEvent(self, event):
@@ -263,7 +305,8 @@ class IdeasPage(QWidget):
         super().hideEvent(event)
 
     def _discard(self):
-        if QMessageBox.question(self, "放弃更改", "放弃尚未保存的修改并重新加载本机记录？",
+        if QMessageBox.question(self, tr("放弃更改", "Discard changes"),
+                                tr("放弃尚未保存的修改并重新加载本机记录？", "Discard unsaved edits and reload the local copy?"),
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             self._active = None
             self.reload()
@@ -271,13 +314,15 @@ class IdeasPage(QWidget):
     def _delete(self):
         if not self.finish_edit():
             return
-        if QMessageBox.question(self, "删除想法", "删除这条想法、笔记和分析？原始素材会保留。",
+        if QMessageBox.question(self, tr("删除想法", "Delete idea"),
+                                tr("删除这条想法、笔记和分析？原始素材会保留。",
+                                   "Delete this idea, its notes and analysis? The original sources will be kept."),
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
             self.store.remove(self._active.id)
         except (OSError, ValueError) as exc:
-            self.status.setText(f"删除失败。{exc}")
+            self.status.setText(tr(f"删除失败。{exc}", f"Could not delete idea. {_error(exc)}"))
             return
         self._populate()
 
@@ -292,26 +337,30 @@ class IdeasPage(QWidget):
                 self.finish_edit()
 
     def _choose_files(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "添加素材")
+        files, _ = QFileDialog.getOpenFileNames(self, tr("添加素材", "Add source"))
         self._add_sources(files)
 
     def _choose_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "添加文件夹")
+        folder = QFileDialog.getExistingDirectory(self, tr("添加文件夹", "Add folder"))
         if folder:
             self._add_sources([folder])
 
     def _add_link(self):
-        value, ok = QInputDialog.getText(self, "添加网页", "网页链接（http 或 https）")
+        value, ok = QInputDialog.getText(self, tr("添加网页", "Add web page"),
+                                         tr("网页链接（http 或 https）", "Web address (HTTP or HTTPS)"))
         if ok:
             if web_link(value.strip()):
                 self._add_sources([value.strip()])
             else:
-                QMessageBox.warning(self, "无效链接", "请输入完整的 HTTP(S) 网页地址，不要包含用户名或密码。")
+                QMessageBox.warning(self, tr("无效链接", "Invalid link"),
+                                    tr("请输入完整的 HTTP(S) 网页地址，不要包含用户名或密码。",
+                                       "Enter a complete HTTP(S) address without a username or password."))
 
     def _show_materials(self):
         sources = self._active.sources if self._active else ()
         self.materials.clear()
-        self.materials_label.setText(f"素材（{len(sources)}）" if sources else "素材 · 可拖入文件或文件夹")
+        self.materials_label.setText(tr(f"素材（{len(sources)}）", f"Sources ({len(sources)})")
+                                     if sources else tr("素材 · 可拖入文件或文件夹", "Drop files or folders"))
         for source in sources:
             item = QListWidgetItem(source, self.materials)
             item.setToolTip("<qt>" + escape(source) + "</qt>")
@@ -337,13 +386,15 @@ class IdeasPage(QWidget):
     def add_from_library(self, paths):
         """只关联选中的本机附件，不把文献库的其余字段复制到想法中。"""
         if not self.store or not self.search.isEnabled():
-            QMessageBox.warning(self, "无法关联", "请先检查研究想法页的加载提示。")
+            QMessageBox.warning(self, tr("无法关联", "Could not link sources"),
+                                tr("请先检查研究想法页的加载提示。", "Check the message on the Research ideas tab first."))
             return False
         if not self.finish_edit():
             return True  # 打开页面查看未保存的草稿
         entries = list(self.store.entries.values())
-        choices = ["新建想法"] + [f"{i}. {idea.label()[:55]}" for i, idea in enumerate(entries, 1)]
-        choice, ok = QInputDialog.getItem(self, "关联到研究想法", f"将 {len(paths)} 份附件加入", choices, 0, False)
+        choices = [tr("新建想法", "New idea")] + [f"{i}. {_label(idea)[:55]}" for i, idea in enumerate(entries, 1)]
+        choice, ok = QInputDialog.getItem(self, tr("关联到研究想法", "Link to research idea"), tr(f"将 {len(paths)} 份附件加入",
+                                        f"Add attachments ({len(paths)}) to"), choices, 0, False)
         if not ok:
             return False
         index = choices.index(choice)
@@ -362,7 +413,7 @@ class IdeasPage(QWidget):
             sources = tuple(dict.fromkeys((*self._active.sources, *paths)))
             self._active = replace(self._active, sources=sources)
         except ValueError as exc:
-            QMessageBox.warning(self, "无法添加素材", str(exc))
+            QMessageBox.warning(self, tr("无法添加素材", "Could not add source"), _error(exc))
             return
         self._show_materials()
         self.materials.setCurrentRow(len(sources) - 1)
@@ -388,7 +439,8 @@ class IdeasPage(QWidget):
         else:
             opened = False
         if not opened:
-            QMessageBox.warning(self, "无法打开素材", "请检查原件是否已移动，或系统是否已设置默认打开程序。")
+            QMessageBox.warning(self, tr("无法打开素材", "Could not open source"), tr("请检查原件是否已移动，或系统是否已设置默认打开程序。",
+                                        "Check whether the original has moved and a default application is set."))
 
     def _accept_files(self, event):
         if self._active and self.editor.isEnabled() and event.possibleActions() & Qt.CopyAction:

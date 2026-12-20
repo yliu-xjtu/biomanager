@@ -43,6 +43,24 @@ def _many(values):
     return (values,) if isinstance(values, (str, os.PathLike)) else values
 
 
+def parse_favorites(data, kind):
+    rows = data.get(kind, [])
+    if not isinstance(rows, list):
+        raise TypeError
+    entries = [Entry(**row) for row in rows]
+    ids, paths = set(), set()
+    for item in entries:
+        _label(item.id)
+        _label(item.name)
+        _label(item.group, empty=True)
+        key = _key(_absolute(item.path))
+        if item.id in ids or key in paths:
+            raise ValueError
+        ids.add(item.id)
+        paths.add(key)
+    return entries
+
+
 class Favorites:
     def __init__(self, kind):
         if kind not in ("folders", "files"):
@@ -65,21 +83,7 @@ class Favorites:
             raise ValueError("常用项配置文件是符号链接，请检查配置目录。")
         try:
             data = settings._read_file(self._path)
-            rows = data.get(self.kind, [])
-            if not isinstance(rows, list):
-                raise TypeError
-            entries = [Entry(**row) for row in rows]
-            ids, paths = set(), set()
-            for item in entries:
-                _label(item.id)
-                _label(item.name)
-                _label(item.group, empty=True)
-                key = _key(_absolute(item.path))
-                if item.id in ids or key in paths:
-                    raise ValueError
-                ids.add(item.id)
-                paths.add(key)
-            return data, entries
+            return data, parse_favorites(data, self.kind)
         except FileNotFoundError:
             return {}, []
         except (ValueError, TypeError, RecursionError) as exc:

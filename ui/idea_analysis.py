@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from core.i18n import tr
 from core.llm_parser import load_settings
 from core.model_review import LIMIT, configuration, request_json
 from ui.metadata_dialog import _button, _label
@@ -61,47 +62,53 @@ class IdeaAnalysisDialog(QDialog):
         super().__init__(parent)
         self.config = configuration(load_settings())
         self.job = None
-        self.setWindowTitle("研究想法 · 分析")
+        self.setWindowTitle(tr("研究想法 · 分析", "Research idea · Analysis"))
         area = self.screen().availableGeometry()
         self.resize(min(720, area.width() - 32), min(620, area.height() - 64))
         layout = QVBoxLayout(self)
         if self.config:
             service = f"{self.config['llm_model']} · {self.config['host']}"
-            hint = (f"点击“发送并分析”会将下框文字发给 {service}，可能计费。"
-                    "请先删去敏感内容，改动仅本次有效。不会读取或上传关联素材。")
+            hint = tr(f"点击“发送并分析”会将下框文字发给 {service}，可能计费。"
+                      "请先删去敏感内容，改动仅本次有效。不会读取或上传关联素材。",
+                      f"“Send and analyze” sends the text below to {service}. Charges may apply. "
+                      "Remove sensitive details first. Edits only affect this request. "
+                      "Linked sources are neither read nor uploaded. Suggestions are in Chinese.")
         else:
-            hint = "可直接记录分析。需要模型建议时，请在“设置 → 扫描设置”中启用并配置大模型。"
+            hint = tr("可直接记录分析。需要模型建议时，请在“设置 → 扫描设置”中启用并配置大模型。",
+                      "Write your own analysis below. For suggestions, set up a model in Settings → Scan Settings.")
         layout.addWidget(_label(hint))
         self.preview = QPlainTextEdit()
         self.preview.setPlainText(f"{title}\n\n{note}".strip())
         self.preview.setReadOnly(not self.config)
         self.preview.setTabChangesFocus(True)
-        self.preview.setAccessibleName("待发送文字" if self.config else "研究想法")
+        self.preview.setAccessibleName(tr("待发送文字", "Text to send") if self.config else tr("研究想法", "Research idea"))
         layout.addWidget(self.preview, 2)
         actions = QHBoxLayout()
         self.count = _label()
-        self.send = _button("发送并分析", self._start)
+        self.send = _button(tr("发送并分析", "Send and analyze"), self._start)
         actions.addWidget(self.count, 1)
         actions.addWidget(self.send)
         if not self.config:
             self.send.hide()
             self.count.hide()
         layout.addLayout(actions)
-        layout.addWidget(_label("分析记录 · 可直接编辑"))
+        layout.addWidget(_label(tr("分析记录 · 可直接编辑", "Analysis · Editable")))
         self.result_edit = QPlainTextEdit()
-        self.result_edit.setAccessibleName("分析记录")
+        self.result_edit.setAccessibleName(tr("分析记录", "Analysis"))
         self.result_edit.setPlainText(previous)
         self.result_edit.setTabChangesFocus(True)
-        self.result_edit.setPlaceholderText("想验证什么假设？和已有方法相比有什么不同？\n先做什么小实验？哪些结果可能推翻假设？")
+        self.result_edit.setPlaceholderText(tr(
+            "想验证什么假设？和已有方法相比有什么不同？\n先做什么小实验？哪些结果可能推翻假设？",
+            "What hypothesis are you testing? What differs from earlier work?\nWhat small experiment could disprove it?"))
         layout.addWidget(self.result_edit, 3)
         self.status = _label()
         layout.addWidget(self.status)
         bottom = QHBoxLayout()
-        self.copy = _button("复制分析", self._copy)
+        self.copy = _button(tr("复制分析", "Copy analysis"), self._copy)
         bottom.addWidget(self.copy)
         bottom.addStretch()
-        bottom.addWidget(_button("取消", self.reject))
-        self.save = _button("保存分析", self.accept)
+        bottom.addWidget(_button(tr("取消", "Cancel"), self.reject))
+        self.save = _button(tr("保存分析", "Save analysis"), self.accept)
         bottom.addWidget(self.save)
         layout.addLayout(bottom)
         self.preview.textChanged.connect(self._update)
@@ -110,14 +117,15 @@ class IdeaAnalysisDialog(QDialog):
 
     def _update(self):
         size = len(self.preview.toPlainText().strip())
-        self.count.setText(f"{size} / {LIMIT} 字符" + ("，请缩短上方文字" if size > LIMIT else ""))
+        warning = tr("，请缩短上方文字", ". Shorten the text above.") if size > LIMIT else ""
+        self.count.setText(tr(f"{size} / {LIMIT} 字符", f"{size} / {LIMIT} characters") + warning)
         self.send.setEnabled(bool(self.config) and self.job is None and 0 < size <= LIMIT)
         self.copy.setEnabled(bool(self.result_edit.toPlainText().strip()))
         self.save.setEnabled(self.job is None)
 
     def _copy(self):
         QApplication.clipboard().setText(self.result_edit.toPlainText())
-        self.status.setText("已复制分析。")
+        self.status.setText(tr("已复制分析。", "Analysis copied."))
 
     def _start(self):
         if not self.send.isEnabled():
@@ -125,7 +133,8 @@ class IdeaAnalysisDialog(QDialog):
         self.job = _Job(self.preview.toPlainText().strip(), self.config)
         self.preview.setReadOnly(True)
         self.result_edit.setReadOnly(True)
-        self.status.setText("分析中… 取消将忽略本次结果，已发送的请求无法撤回。")
+        self.status.setText(tr("分析中… 取消将忽略本次结果，已发送的请求无法撤回。",
+                               "Analyzing… Cancel to ignore the result. A sent request cannot be recalled."))
         self._update()
         self.job.completed.connect(self._complete, Qt.QueuedConnection)
         QThreadPool.globalInstance().start(self.job.run)
@@ -143,9 +152,11 @@ class IdeaAnalysisDialog(QDialog):
             cursor.insertText(result)
             self.result_edit.moveCursor(QTextCursor.Start)
             self.result_edit.setFocus()
-            self.status.setText("模型建议需核实。可撤销替换，保存分析后才会更新原记录。")
+            self.status.setText(tr("模型建议需核实。可撤销替换，保存分析后才会更新原记录。",
+                                   "Check the suggestions. You can undo changes. Save to update your analysis."))
         else:
-            self.status.setText("未获得完整建议，原分析已保留。请检查模型配置和网络后重试。")
+            self.status.setText(tr("未获得完整建议，原分析已保留。请检查模型配置和网络后重试。",
+                                   "No complete answer. Analysis unchanged. Check model settings and connection."))
         self._update()
 
     def done(self, result):

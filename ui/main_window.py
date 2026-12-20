@@ -6,6 +6,7 @@ from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut, QIcon
 from core.paths import attachment_path
 from core.import_services import DetectedCertificate, ImportSession, Services
 from core.settings import read_preferences, write_preferences
+from core.i18n import label as field_label, language, tr
 from ui.file_opener import open_local_path
 from ui.favorites import FavoritesPage, LABELS as FAVORITE_LABELS, local_paths
 from ui.list_filter import ListFilter
@@ -94,12 +95,14 @@ class _CertificateImports:
         lines = []
         if self.duplicates:
             examples = "、".join(self.duplicates[:3])
-            lines.append(f"已跳过 {len(self.duplicates)} 份编号重复的证书，请核对库中已有记录（{examples}）。"
-                         "原记录和附件均已保留。")
+            lines.append(tr(f"已跳过 {len(self.duplicates)} 份编号重复的证书，请核对库中已有记录（{examples}）。"
+                         "原记录和附件均已保留。",
+                            f"Skipped {len(self.duplicates)} certificates with duplicate numbers ({examples}). Existing records and attachments were kept."))
         if self.missing:
             names = "、".join(os.path.basename(p).replace("<", "＜") for p in sorted(self.missing)[:3])
-            lines.append(f"{len(self.missing)} 项专利缺少专利号（{names}）。"
-                         "请选择对应记录，点击“专利详情 → 补识专利号”，核对后保存。")
+            lines.append(tr(f"{len(self.missing)} 项专利缺少专利号（{names}）。"
+                         "请选择对应记录，点击“专利详情 → 补识专利号”，核对后保存。",
+                            f"{len(self.missing)} patents have no number ({names}). Open Patent details, extract the patent number, then verify and save it."))
         return "\n" + "\n".join(lines) if lines else ""
 
 
@@ -129,7 +132,7 @@ class ScanThread(QThread):
         try:
             files = self.dropped if self.dropped is not None else scan_directory(self.root_dir)
             registered = registered_paths(self.db)
-            action = "导入" if self.dropped is not None else "扫描"
+            action = tr("导入", 'Import') if self.dropped is not None else tr("扫描", 'Scan')
             for i, path in enumerate(files, 1):
                 if self.isInterruptionRequested():
                     self.cancelled = True
@@ -149,10 +152,11 @@ class ScanThread(QThread):
             self.cancelled = self.cancelled or self.isInterruptionRequested()
             if not self.cancelled:
                 self.progress.emit(100)
-                self.status.emit(f"{action}完成，新增/更新 {len(updated)} 项")
+                self.status.emit(tr(f"{action}完成，新增/更新 {len(updated)} 项",
+                                    f"{action} complete. Added or updated {len(updated)} items."))
         except Exception as exc:
             self.errors.append(str(exc))
-            self.status.emit(f"扫描错误: {exc}")
+            self.status.emit(tr(f"扫描错误: {exc}", f"Scan error — {exc}"))
         finally:
             self.session.cancelled = lambda: True
             self.session.status = lambda msg: None
@@ -227,7 +231,8 @@ def _save_preferences(parent, settings):
     try:
         write_preferences(settings)
     except (OSError, ValueError) as exc:
-        QMessageBox.warning(parent, "设置未保存", f"无法写入偏好设置，请检查配置文件和目录权限。\n{exc}")
+        QMessageBox.warning(parent, tr("设置未保存", 'Settings not saved'), tr(f"无法写入偏好设置，请检查配置文件和目录权限。\n{exc}",
+                                          f"Could not save preferences. Check the configuration file and folder permissions.\n{exc}"))
         return False
     return True
 
@@ -269,7 +274,7 @@ class MainWindow(QMainWindow):
     
     def _setup_ui(self):
         db_name = os.path.basename(self.db_path)
-        self.setWindowTitle(f"本地 PDF 文献管理器 - {db_name}")
+        self.setWindowTitle(tr(f"本地 PDF 文献管理器 - {db_name}", f"BioManager — {db_name}"))
         # 使用逻辑像素和当前屏幕可用区域，给标题栏、菜单栏和 Dock 留出空间。
         available = self.screen().availableGeometry()
         self.resize(min(1400, available.width() - 32), min(900, available.height() - 64))
@@ -281,61 +286,63 @@ class MainWindow(QMainWindow):
         
         toolbar = QHBoxLayout()
         toolbar.setSpacing(4)
-        self.btn_scan = QPushButton("扫描文件夹")
+        self.btn_scan = QPushButton(tr("扫描文件夹", 'Scan folder'))
         toolbar.addWidget(self.btn_scan)
-        self.btn_stop_scan = QPushButton("停止扫描")
-        self.btn_stop_scan.setToolTip("处理完当前文件后停止，保留已导入内容")
+        self.btn_stop_scan = QPushButton(tr("停止扫描", 'Stop scan'))
+        self.btn_stop_scan.setToolTip(tr("处理完当前文件后停止，保留已导入内容", 'Stop after this file and keep items already imported'))
         self.btn_stop_scan.clicked.connect(self._stop_scan)
         self.btn_stop_scan.hide()
         toolbar.addWidget(self.btn_stop_scan)
-        self.btn_smart = QPushButton("智能识别")
+        self.btn_smart = QPushButton(tr("智能识别", 'Smart review'))
         self.btn_smart.clicked.connect(self._smart_review)
         toolbar.addWidget(self.btn_smart)
         
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("搜索论文、DOI、引用键或文件名…")
+        self.search_edit.setPlaceholderText(tr("搜索论文、DOI、引用键或文件名…", 'Search papers, DOI, citation key or file…'))
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMinimumWidth(96)
-        self.search_edit.setToolTip('空格组合关键词，例如“作者 2025 刊名”。用双引号匹配连续短语。')
+        self.search_edit.setToolTip(tr('空格组合关键词，例如“作者 2025 刊名”。用双引号匹配连续短语。',
+                                       'Separate keywords with spaces, e.g. “author 2025 journal”. Enclose exact phrases in double quotes.'))
         toolbar.addWidget(self.search_edit, 1)
         
         self.tag_filter = QComboBox()
-        self.tag_filter.addItem("全部标签")
+        self.tag_filter.addItem(tr("全部标签", 'All tags'))
         self.tag_filter.setMaximumWidth(180)
         self.tag_filter.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         toolbar.addWidget(self.tag_filter)
         
         # 年份筛选
         self.year_filter = QComboBox()
-        self.year_filter.addItem("全部年份")
-        self.year_filter.setToolTip("按年份筛选")
+        self.year_filter.addItem(tr("全部年份", 'All years'))
+        self.year_filter.setToolTip(tr("按年份筛选", 'Filter by year'))
         toolbar.addWidget(self.year_filter)
         
         self.state_filter = QComboBox()
-        self.state_filter.addItem("全部状态")
-        for box, label in ((self.tag_filter, "全部标签"), (self.year_filter, "全部年份"),
-                           (self.state_filter, "未关联附件")):
+        self.state_filter.addItem(tr("全部状态", 'All statuses'))
+        for box, label in ((self.tag_filter, tr("全部标签", 'All tags')), (self.year_filter, tr("全部年份", 'All years')),
+                           (self.state_filter, tr("未关联附件", 'No attachment'))):
             width = self.fontMetrics().horizontalAdvance(label) + 19
             box.setStyleSheet(f"QComboBox {{ min-width: {width}px; padding-right: 8px; }}")
-        self.state_filter.setToolTip("筛选星标、作者身份、待核对或信息不全的记录")
+        self.state_filter.setToolTip(tr("筛选星标、作者身份、待核对或信息不全的记录", 'Filter by stars, author role, review status or missing details'))
         toolbar.addWidget(self.state_filter)
-        self.btn_reset = QPushButton("重置")
-        self.btn_reset.setToolTip("清空本页所有筛选条件")
+        self.btn_reset = QPushButton(tr("重置", 'Reset'))
+        self.btn_reset.setToolTip(tr("清空本页所有筛选条件", 'Clear filters on this tab'))
         self.btn_reset.clicked.connect(self._reset_filters)
         toolbar.addWidget(self.btn_reset)
-        self.btn_details = QPushButton("收起详情")
+        self.btn_details = QPushButton(tr("收起详情", 'Hide details'))
         self.btn_details.clicked.connect(self._toggle_detail)
         toolbar.addWidget(self.btn_details)
 
         # 排序按钮
-        self.btn_move_up = QPushButton("上移")
-        self.btn_move_up.setFixedWidth(50)
-        self.btn_move_up.setToolTip(f"将选中项上移 ({_key_text(_move_key('Up'))})")
+        self.btn_move_up = QPushButton(tr("上移", 'Up'))
+        self.btn_move_up.setFixedWidth(max(50, self.fontMetrics().horizontalAdvance(tr('下移', 'Down')) + 24))
+        self.btn_move_up.setToolTip(tr(f"将选中项上移 ({_key_text(_move_key('Up'))})", f"Move up ({_key_text(_move_key('Up'))})"))
         self.btn_move_up.clicked.connect(self._move_item_up)
         
-        self.btn_move_down = QPushButton("下移")
-        self.btn_move_down.setFixedWidth(50)
-        self.btn_move_down.setToolTip(f"将选中项下移 ({_key_text(_move_key('Down'))})")
+        self.btn_move_down = QPushButton(tr("下移", 'Down'))
+        self.btn_move_down.setFixedWidth(self.btn_move_up.width())
+        self.btn_move_down.setToolTip(tr(f"将选中项下移 ({_key_text(_move_key('Down'))})",
+                                         f"Move down ({_key_text(_move_key('Down'))})"))
         self.btn_move_down.clicked.connect(self._move_item_down)
         
         self.progress_bar = QProgressBar()
@@ -349,7 +356,7 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.btn_import_review)
         self.deadline_button = QPushButton()
         self.deadline_button.hide()
-        self.deadline_button.setToolTip("查看已逾期和从今天起 7 天内到期的待办")
+        self.deadline_button.setToolTip(tr("查看已逾期和从今天起 7 天内到期的待办", 'Show overdue tasks and those due in the next 7 days'))
         self.deadline_button.clicked.connect(self._show_deadlines)
         self.statusBar().addPermanentWidget(self.deadline_button)
         
@@ -413,9 +420,9 @@ class MainWindow(QMainWindow):
         software_layout.addWidget(self.software_table_view)
         
         self.tab_widget = QTabWidget()
-        self.tab_widget.addTab(paper_container, "论文")
-        self.tab_widget.addTab(patent_container, "专利")
-        self.tab_widget.addTab(software_container, "软著")
+        self.tab_widget.addTab(paper_container, tr("论文", 'Papers'))
+        self.tab_widget.addTab(patent_container, tr("专利", 'Patents'))
+        self.tab_widget.addTab(software_container, tr("软著", 'Software'))
         
         self.stacked_detail = QStackedWidget()
         self.stacked_detail.addWidget(self.detail_panel)
@@ -438,15 +445,15 @@ class MainWindow(QMainWindow):
         actions.setSpacing(5)
         self.list_count = QLabel()
         self.statusBar().addPermanentWidget(self.list_count)
-        self.btn_preview = QPushButton("预览")
-        self.btn_preview.setToolTip("按空格快速预览附件")
+        self.btn_preview = QPushButton(tr("预览", 'Preview'))
+        self.btn_preview.setToolTip(tr("按空格快速预览附件", 'Press Space to preview an attachment'))
         self.btn_preview.clicked.connect(self._preview)
-        self.btn_star = QPushButton("☆ 星标")
+        self.btn_star = QPushButton(tr("☆ 星标", '☆ Star'))
         self.btn_star.clicked.connect(self._toggle_star)
-        self.btn_tags = QPushButton("批量标签")
+        self.btn_tags = QPushButton(tr("批量标签", 'Edit tags'))
         self.btn_tags.clicked.connect(self._batch_tags)
-        self.btn_report = QPushButton("成果清单…")
-        self.btn_report.setToolTip("按年份和类别统计，导出 Excel")
+        self.btn_report = QPushButton(tr("成果清单…", 'Output list…'))
+        self.btn_report.setToolTip(tr("按年份和类别统计，导出 Excel", 'Summarize by year and type, then export to Excel'))
         self.btn_report.clicked.connect(self._report)
         for button in (self.btn_preview, self.btn_star, self.btn_tags, self.btn_move_up, self.btn_move_down,
                        self.btn_report):
@@ -467,77 +474,88 @@ class MainWindow(QMainWindow):
     def _setup_menu(self):
         menubar = self.menuBar()
         
-        file_menu = menubar.addMenu("文件")
+        file_menu = menubar.addMenu(tr("文件", 'File'))
         
-        open_db_action = QAction("打开数据库...", self)
+        open_db_action = QAction(tr("打开数据库...", 'Open Library…'), self)
         open_db_action.setShortcut(QKeySequence("Ctrl+O"))
         open_db_action.triggered.connect(self._open_database)
         file_menu.addAction(open_db_action)
         
-        new_db_action = QAction("新建数据库...", self)
+        new_db_action = QAction(tr("新建数据库...", 'New Library…'), self)
         new_db_action.setShortcut(QKeySequence("Ctrl+N"))
         new_db_action.triggered.connect(self._new_database)
         file_menu.addAction(new_db_action)
         
-        close_db_action = QAction("关闭当前数据库", self)
+        close_db_action = QAction(tr("关闭当前数据库", 'Close Library'), self)
         close_db_action.setShortcut(QKeySequence("Ctrl+W"))
         close_db_action.triggered.connect(self._close_database)
         file_menu.addAction(close_db_action)
         
-        refresh_db_action = QAction("刷新数据库", self)
+        refresh_db_action = QAction(tr("刷新数据库", 'Refresh Library'), self)
         refresh_db_action.setShortcuts([QKeySequence("Ctrl+R"), QKeySequence("F5")]
                                        if IS_MACOS else [QKeySequence("F5")])
         self.refresh_action = refresh_db_action
         refresh_db_action.triggered.connect(self._refresh_current_page)
         file_menu.addAction(refresh_db_action)
         
-        library_menu = file_menu.addMenu("文献库维护")
-        library_menu.addAction("文献库检查…", self._show_library_maintenance)
-        library_menu.addAction("备份数据库...", self._backup_database)
-        library_menu.addAction("恢复数据库...", self._restore_database)
-        library_menu.addAction("打开数据库所在文件夹", self._open_database_folder)
+        library_menu = file_menu.addMenu(tr("文献库维护", 'Library Maintenance'))
+        library_menu.addAction(tr("文献库检查…", 'Check Library…'), self._show_library_maintenance)
+        library_menu.addAction(tr("备份数据库...", 'Back Up Database…'), self._backup_database)
+        library_menu.addAction(tr("恢复数据库...", 'Restore Database…'), self._restore_database)
+        library_menu.addAction(tr("打开数据库所在文件夹", 'Show Library Folder'), self._open_database_folder)
         library_menu.addSeparator()
-        library_menu.addAction("建立全文索引...", self._build_fulltext_index)
-        library_menu.addAction("重建数据库", self._rebuild_database)
+        library_menu.addAction(tr("建立全文索引...", 'Build Full-Text Index…'), self._build_fulltext_index)
+        library_menu.addAction(tr("重建数据库", 'Rebuild Library'), self._rebuild_database)
         file_menu.addSeparator()
         
-        add_paper_action = QAction("添加论文...", self)
+        add_paper_action = QAction(tr("添加论文...", 'Add Paper…'), self)
         add_paper_action.setShortcut(QKeySequence("Ctrl+P"))
         add_paper_action.triggered.connect(self._show_add_paper_dialog)
         file_menu.addAction(add_paper_action)
         
-        delete_action = QAction("删除选中项目", self)
+        delete_action = QAction(tr("删除选中项目", 'Delete Selected Items'), self)
         delete_action.triggered.connect(self._delete_selected_items)
         file_menu.addAction(delete_action)
         
-        tools_menu = menubar.addMenu("工具")
-        self.smart_action = tools_menu.addAction("题录核对…", self._smart_review)
-        self.publication_action = tools_menu.addAction("检查出版信息更新…", self._check_publications)
-        self.impact_action = tools_menu.addAction("更新影响因子…", self._update_impact)
-        self.format_action = tools_menu.addAction("规范作者和出版物…", self._review_paper_names)
+        tools_menu = menubar.addMenu(tr("工具", 'Tools'))
+        self.smart_action = tools_menu.addAction(tr("题录核对…", 'Review Metadata…'), self._smart_review)
+        self.publication_action = tools_menu.addAction(tr("检查出版信息更新…", 'Check for Publication Updates…'), self._check_publications)
+        self.impact_action = tools_menu.addAction(tr("更新影响因子…", 'Update Impact Factors…'), self._update_impact)
+        self.format_action = tools_menu.addAction(tr("规范作者和出版物…", 'Normalize Authors and Publications…'), self._review_paper_names)
         tools_menu.addSeparator()
-        self.tags_action = tools_menu.addAction("批量标签…", self._batch_tags)
+        self.tags_action = tools_menu.addAction(tr("批量标签…", 'Edit Tags in Bulk…'), self._batch_tags)
         self.tags_action.setShortcut(QKeySequence("Ctrl+Shift+T"))
-        self.preview_action = tools_menu.addAction("快速预览附件", self._preview)
-        fulltext_search_action = tools_menu.addAction("全文搜索...", self._show_fulltext_search)
+        self.preview_action = tools_menu.addAction(tr("快速预览附件", 'Preview Attachment'), self._preview)
+        fulltext_search_action = tools_menu.addAction(tr("全文搜索...", 'Full-Text Search…'), self._show_fulltext_search)
         fulltext_search_action.setShortcut("Ctrl+Shift+F")
         tools_menu.addSeparator()
-        view_menu = tools_menu.addMenu("查看")
-        view_menu.addAction("论文详情...", self._show_paper_detail_view)
-        view_menu.addAction("期刊影响因子...", self._show_journal_impact_factors)
-        stats_menu = tools_menu.addMenu("统计报表")
-        stats_menu.addAction("年度发文统计...", self._show_yearly_stats)
-        stats_menu.addAction("期刊分布统计...", self._show_journal_distribution)
-        stats_menu.addAction("类型分布统计...", self._show_type_distribution)
+        view_menu = tools_menu.addMenu(tr("查看", 'View'))
+        view_menu.addAction(tr("论文详情...", 'Paper Details…'), self._show_paper_detail_view)
+        view_menu.addAction(tr("期刊影响因子...", 'Journal Impact Factors…'), self._show_journal_impact_factors)
+        stats_menu = tools_menu.addMenu(tr("统计报表", 'Statistics'))
+        stats_menu.addAction(tr("年度发文统计...", 'Papers by Year…'), self._show_yearly_stats)
+        stats_menu.addAction(tr("期刊分布统计...", 'Journals…'), self._show_journal_distribution)
+        stats_menu.addAction(tr("类型分布统计...", 'Output Types…'), self._show_type_distribution)
 
-        settings_menu = menubar.addMenu("设置")
-        settings_menu.addAction("本人署名与通讯作者…", self._authorship)
-        style_menu = settings_menu.addMenu("作者姓名显示")
+        settings_menu = menubar.addMenu(tr("设置", 'Settings'))
+        language_menu = settings_menu.addMenu("界面语言 / Language")
+        self.language_options = QActionGroup(self)
+        self._pending_language = language()
+        for code, name in (("zh", "简体中文"), ("en", "English")):
+            option = language_menu.addAction(name)
+            option.setData(code)
+            option.setCheckable(True)
+            option.setChecked(code == self._pending_language)
+            self.language_options.addAction(option)
+        self.language_options.triggered.connect(self._set_language)
+        settings_menu.addSeparator()
+        settings_menu.addAction(tr("本人署名与通讯作者…", 'My authorship and correspondence…'), self._authorship)
+        style_menu = settings_menu.addMenu(tr("作者姓名显示", 'Author Name Display'))
         self.author_styles = QActionGroup(self)
         saved_style = read_preferences().get("author_style")
         style = saved_style if saved_style in ("given", "family") else "original"
         self.paper_model.set_author_style(style)
-        for key, label in (("original", "保留原样"), ("given", "名 姓（Yang Liu）"), ("family", "姓, 名（Liu, Yang）")):
+        for key, label in (("original", tr("保留原样", 'As entered')), ("given", tr("名 姓（Yang Liu）", 'Given name first (Yang Liu)')), ("family", tr("姓, 名（Liu, Yang）", 'Surname first (Liu, Yang)'))):
             action = style_menu.addAction(label)
             action.setCheckable(True)
             action.setData(key)
@@ -545,21 +563,21 @@ class MainWindow(QMainWindow):
             action.setChecked(key == style)
         self.author_styles.triggered.connect(self._set_author_style)
         
-        scan_prefs_action = QAction("扫描设置...", self)
+        scan_prefs_action = QAction(tr("扫描设置...", 'Scan Settings…'), self)
         if IS_MACOS:
             scan_prefs_action.setShortcut(QKeySequence("Ctrl+,"))
         scan_prefs_action.triggered.connect(self._show_preferences)
         settings_menu.addAction(scan_prefs_action)
         
-        literature_prefs_action = QAction("文献设置...", self)
+        literature_prefs_action = QAction(tr("文献设置...", 'Literature Settings…'), self)
         literature_prefs_action.triggered.connect(self._show_literature_settings)
         settings_menu.addAction(literature_prefs_action)
         
-        proxy_action = QAction("代理设置...", self)
+        proxy_action = QAction(tr("代理设置...", 'Proxy Settings…'), self)
         proxy_action.triggered.connect(self._show_proxy_settings)
         settings_menu.addAction(proxy_action)
 
-        advanced = settings_menu.addMenu("高级功能")
+        advanced = settings_menu.addMenu(tr("高级功能", 'Advanced Features'))
         self.favorite_actions = {}
         prefs = read_preferences()
         for number, (kind, label) in enumerate(FAVORITE_LABELS.items(), start=4):
@@ -571,63 +589,66 @@ class MainWindow(QMainWindow):
             if action.isChecked():
                 self._set_favorite_tab(kind, True, persist=False)
             QShortcut(QKeySequence(f"Ctrl+{number}"), self, lambda key=kind: self._focus_favorites(key))
-        self.projects_action = advanced.addAction("项目台账")
+        self.projects_action = advanced.addAction(tr("项目台账", 'Projects'))
         self.projects_action.setCheckable(True)
         self.projects_action.setChecked(prefs.get("show_projects") is True)
         self.projects_action.triggered.connect(self._set_projects)
         if self.projects_action.isChecked():
             self._set_projects(True, persist=False)
         QShortcut(QKeySequence("Ctrl+6"), self, self._show_projects)
-        self.directions_action = advanced.addAction("研究方向")
+        self.directions_action = advanced.addAction(tr("研究方向", 'Research groups'))
         self.directions_action.setCheckable(True)
         self.directions_action.setChecked(prefs.get("show_directions") is True)
         self.directions_action.triggered.connect(self._set_directions)
         if self.directions_action.isChecked():
             self._set_directions(True, persist=False)
         QShortcut(QKeySequence("Ctrl+7"), self, self._show_directions)
-        self.ideas_action = advanced.addAction("研究想法")
+        self.ideas_action = advanced.addAction(tr("研究想法", 'Research ideas'))
         self.ideas_action.setCheckable(True)
         self.ideas_action.setChecked(prefs.get("show_ideas") is True)
         self.ideas_action.triggered.connect(self._set_ideas)
         if self.ideas_action.isChecked():
             self._set_ideas(True, persist=False)
         QShortcut(QKeySequence("Ctrl+8"), self, self._show_ideas)
+        from ui.advanced_backup import show_advanced_backup
+        advanced.addSeparator()
+        advanced.addAction(tr("保存与备份…", "Saving and backup…"), lambda: show_advanced_backup(self))
         
         settings_menu.addSeparator()
         
-        self.dark_mode_action = QAction("深色模式", self)
+        self.dark_mode_action = QAction(tr("深色模式", 'Dark Mode'), self)
         self.dark_mode_action.setCheckable(True)
         self.dark_mode_action.triggered.connect(self._toggle_dark_mode)
         settings_menu.addAction(self.dark_mode_action)
         
         file_menu.addSeparator()
         
-        report = file_menu.addAction("成果清单与年度汇总…", self._report)
+        report = file_menu.addAction(tr("成果清单与年度汇总…", 'Outputs and Annual Summary…'), self._report)
         report.setShortcut(QKeySequence("Ctrl+Shift+E"))
-        export_menu = file_menu.addMenu("导出题录和清单")
-        export_bibtex = QAction("导出 BibTeX", self)
+        export_menu = file_menu.addMenu(tr("导出题录和清单", 'Export Metadata and Lists'))
+        export_bibtex = QAction(tr("导出 BibTeX", 'Export BibTeX'), self)
         export_bibtex.triggered.connect(lambda: self._export('bibtex'))
         export_menu.addAction(export_bibtex)
         
-        export_ris = QAction("导出 RIS (EndNote/Zotero)", self)
+        export_ris = QAction(tr("导出 RIS (EndNote/Zotero)", 'Export RIS (EndNote/Zotero)'), self)
         export_ris.triggered.connect(lambda: self._export('ris'))
         export_menu.addAction(export_ris)
         
-        export_gbt = QAction("导出 GB/T 7714", self)
+        export_gbt = QAction(tr("导出 GB/T 7714", 'Export GB/T 7714'), self)
         export_gbt.triggered.connect(lambda: self._export('gbt'))
         export_menu.addAction(export_gbt)
         
-        copy_gbt = QAction("复制 GB/T 7714", self)
+        copy_gbt = QAction(tr("复制 GB/T 7714", 'Copy GB/T 7714'), self)
         copy_gbt.triggered.connect(lambda: self._export('gbt_copy'))
         export_menu.addAction(copy_gbt)
         
         export_menu.addSeparator()
         
-        export_patents_csv = QAction("导出专利 CSV", self)
+        export_patents_csv = QAction(tr("导出专利 CSV", 'Export Patents to CSV'), self)
         export_patents_csv.triggered.connect(lambda: self._export('patents_csv'))
         export_menu.addAction(export_patents_csv)
         
-        export_softwares_csv = QAction("导出软著 CSV", self)
+        export_softwares_csv = QAction(tr("导出软著 CSV", 'Export Software to CSV'), self)
         export_softwares_csv.triggered.connect(lambda: self._export('softwares_csv'))
         export_menu.addAction(export_softwares_csv)
         self.record_actions = (delete_action, report, export_bibtex, export_ris, export_gbt, copy_gbt,
@@ -635,60 +656,61 @@ class MainWindow(QMainWindow):
         
         file_menu.addSeparator()
         
-        exit_action = QAction("退出", self)
+        exit_action = QAction(tr("退出", 'Quit'), self)
         exit_action.setMenuRole(QAction.QuitRole)
         exit_action.setShortcut(QKeySequence("Ctrl+Q"))
         exit_action.triggered.connect(self.close)
         file_menu.addAction(exit_action)
         
-        help_menu = menubar.addMenu("帮助")
+        help_menu = menubar.addMenu(tr("帮助", 'Help'))
         
-        shortcuts_action = QAction("快捷键列表...", self)
+        shortcuts_action = QAction(tr("快捷键列表...", 'Keyboard Shortcuts…'), self)
         shortcuts_action.triggered.connect(self._show_shortcuts)
         help_menu.addAction(shortcuts_action)
     
     def _show_shortcuts(self):
         shortcuts = [
-            ("Ctrl+O", "打开数据库"),
-            ("Ctrl+N", "新建数据库"),
-            ("Ctrl+W", "关闭数据库"),
-            ("Ctrl+P", "添加论文"),
-            ("F5", "刷新数据库"),
-            ("Ctrl+F", "搜索框聚焦"),
-            ("Ctrl+Shift+F", "全文搜索"),
-            ("Space", "快速预览附件，再按空格关闭"),
-            ("Ctrl+Shift+T", "批量标签"),
-            ("Ctrl+Shift+E", "成果清单与年度汇总"),
-            ("Ctrl+Shift+R", "清空本页所有筛选"),
-            ("Ctrl+I", "收起或显示详情"),
-            ("Return", "打开 PDF 或证书（也可双击）"),
-            ("Ctrl+E", "打开附件所在文件夹"),
-            ("Delete", "在列表中删除选中项目"),
-            ("Ctrl+C", "按列表顺序复制选中项的引用"),
-            ("Ctrl+Shift+C", "按列表顺序复制选中项名称"),
-            ("Esc", "清空搜索框"),
-            ("Ctrl+S", "保存当前详情"),
-            (_move_key("Up"), "上移选中项"),
-            (_move_key("Down"), "下移选中项"),
-            ("Ctrl+Q", "退出程序"),
+            ("Ctrl+O", tr("打开数据库", 'Open Library')),
+            ("Ctrl+N", tr("新建数据库", 'New Library')),
+            ("Ctrl+W", tr("关闭数据库", 'Close Library')),
+            ("Ctrl+P", tr("添加论文", 'Add Paper')),
+            ("F5", tr("刷新数据库", 'Refresh Library')),
+            ("Ctrl+F", tr("搜索框聚焦", 'Focus search')),
+            ("Ctrl+Shift+F", tr("全文搜索", 'Full-text search')),
+            ("Space", tr("快速预览附件，再按空格关闭", 'Preview an attachment or close preview')),
+            ("Ctrl+Shift+T", tr("批量标签", 'Edit tags')),
+            ("Ctrl+Shift+E", tr("成果清单与年度汇总", 'Outputs and annual summary')),
+            ("Ctrl+Shift+R", tr("清空本页所有筛选", 'Clear filters on this tab')),
+            ("Ctrl+I", tr("收起或显示详情", 'Show or hide details')),
+            ("Return", tr("打开 PDF 或证书（也可双击）", 'Open PDF or certificate (or double-click)')),
+            ("Ctrl+E", tr("打开附件所在文件夹", 'Show enclosing folder')),
+            ("Delete", tr("在列表中删除选中项目", 'Delete selected items')),
+            ("Ctrl+C", tr("按列表顺序复制选中项的引用", 'Copy citations in list order')),
+            ("Ctrl+Shift+C", tr("按列表顺序复制选中项名称", 'Copy names in list order')),
+            ("Esc", tr("清空搜索框", 'Clear search')),
+            ("Ctrl+S", tr("保存当前详情", 'Save details')),
+            (_move_key("Up"), tr("上移选中项", 'Move selection up')),
+            (_move_key("Down"), tr("下移选中项", 'Move selection down')),
+            ("Ctrl+Q", tr("退出程序", 'Quit')),
         ]
         if IS_MACOS:
-            shortcuts.extend([("Ctrl+R", "刷新数据库"), ("Ctrl+,", "打开扫描设置"),
-                              ("Ctrl+Backspace", "在列表中删除选中项目")])
+            shortcuts.extend([("Ctrl+R", tr("刷新数据库", 'Refresh Library')), ("Ctrl+,", tr("打开扫描设置", 'Open scan settings')),
+                              ("Ctrl+Backspace", tr("在列表中删除选中项目", 'Delete selected items'))])
         lines = [f"{_key_text(key)}    {desc}" for key, desc in shortcuts]
-        lines.append(" / ".join(_key_text(f"Ctrl+{i}") for i in (1, 2, 3)) + "    切换论文、专利、软著")
+        lines.append(" / ".join(_key_text(f"Ctrl+{i}") for i in (1, 2, 3)) + tr("    切换论文、专利、软著", '    Switch between papers, patents and software'))
         if self._favorite_pages:
             for i, key in enumerate(FAVORITE_LABELS, 4):
                 if key in self._favorite_pages:
                     lines.append(f"{_key_text(f'Ctrl+{i}')}    {FAVORITE_LABELS[key]}")
-            lines.append(f"常用页    {_key_text('Ctrl+C')} 复制路径，{_key_text('Ctrl+E')} 定位，F2 编辑")
+            lines.append(tr(f"常用页    {_key_text('Ctrl+C')} 复制路径，{_key_text('Ctrl+E')} 定位，F2 编辑",
+                            f"Favorites    {_key_text('Ctrl+C')} Copy path, {_key_text('Ctrl+E')} Reveal, F2 Edit"))
         if self.project_page:
-            lines.append(f"{_key_text('Ctrl+6')}    项目台账")
+            lines.append(tr(f"{_key_text('Ctrl+6')}    项目台账", f"{_key_text('Ctrl+6')}    Projects"))
         if self.directions_page:
-            lines.append(f"{_key_text('Ctrl+7')}    研究方向")
+            lines.append(tr(f"{_key_text('Ctrl+7')}    研究方向", f"{_key_text('Ctrl+7')}    Research groups"))
         if self.ideas_page:
-            lines.append(f"{_key_text('Ctrl+8')}    研究想法")
-        QMessageBox.information(self, "快捷键", "\n".join(lines))
+            lines.append(tr(f"{_key_text('Ctrl+8')}    研究想法", f"{_key_text('Ctrl+8')}    Research ideas"))
+        QMessageBox.information(self, tr("快捷键", 'Keyboard Shortcuts'), "\n".join(lines))
 
     def _connect_signals(self):
         self.btn_scan.clicked.connect(self._start_scan)
@@ -757,7 +779,7 @@ class MainWindow(QMainWindow):
         if enabled:
             if self.ideas_page is None:
                 self.ideas_page = IdeasPage(self.tab_widget)
-                self.tab_widget.addTab(self.ideas_page, "研究想法")
+                self.tab_widget.addTab(self.ideas_page, tr("研究想法", 'Research ideas'))
             if persist:
                 self._show_ideas()
         elif self.ideas_page:
@@ -781,7 +803,7 @@ class MainWindow(QMainWindow):
             if self.directions_page is None:
                 self.directions_page = DirectionsPage(self.tab_widget)
                 index = self.tab_widget.indexOf(self.ideas_page) if self.ideas_page else -1
-                self.tab_widget.insertTab(index, self.directions_page, "研究方向")
+                self.tab_widget.insertTab(index, self.directions_page, tr("研究方向", 'Research groups'))
             if persist:
                 self._show_directions()
         elif self.directions_page:
@@ -807,7 +829,7 @@ class MainWindow(QMainWindow):
             page.report_requested.connect(lambda project: self._report(project=project))
             after = self.directions_page or self.ideas_page
             index = self.tab_widget.indexOf(after) if after else -1
-            self.tab_widget.insertTab(index, page, "项目台账")
+            self.tab_widget.insertTab(index, page, tr("项目台账", 'Projects'))
             page.bind(self.db)
             if persist:
                 self._show_projects()
@@ -835,7 +857,8 @@ class MainWindow(QMainWindow):
             self.project_page.show_deadlines()
 
     def _update_deadlines(self, overdue, week):
-        self.deadline_button.setText(f"全部项目  ·  逾期 {overdue}  ·  7 日内到期 {week}")
+        self.deadline_button.setText(tr(f"全部项目  ·  逾期 {overdue}  ·  7 日内到期 {week}",
+                                        f"All projects  ·  {overdue} overdue  ·  {week} due in 7 days"))
         self.deadline_button.setVisible(self.project_page is not None and overdue + week > 0)
 
     def _set_favorite_tab(self, kind, enabled, *, persist=True):
@@ -896,7 +919,7 @@ class MainWindow(QMainWindow):
             page.add_paths(paths)
         elif not self.db or not self.root_dir:
             event.ignore()
-            QMessageBox.warning(self, "警告", "请先打开或创建数据库")
+            QMessageBox.warning(self, tr("警告", 'Warning'), tr("请先打开或创建数据库", 'Open or create a library first'))
         else:
             self._process_dropped_files(paths)
 
@@ -941,32 +964,32 @@ class MainWindow(QMainWindow):
         table = (self.paper_table_view, self.patent_table_view, self.software_table_view)[tab]
         model = table.model()
         if not model.is_manual_order():
-            self.statusBar().showMessage("请先点击“序号”列恢复手动顺序")
+            self.statusBar().showMessage(tr("请先点击“序号”列恢复手动顺序", 'Click the No. column to restore manual order first'))
             return
         selected = table.selectionModel().selectedRows()
         if len(selected) != 1:
-            self.statusBar().showMessage("请选择一条记录移动")
+            self.statusBar().showMessage(tr("请选择一条记录移动", 'Select one record to move'))
             return
         row = selected[0].row()
         if not 0 <= row + offset < model.rowCount():
             return
         if not self._list_filter.is_current(self.db, tab):
             self._refresh_list(tab)
-            self.statusBar().showMessage("列表已更新，请重新选择要移动的记录")
+            self.statusBar().showMessage(tr("列表已更新，请重新选择要移动的记录", 'The list has changed. Select the record again.'))
             return
         item_id = model._data[row]["id"]
         move = self.db.move_item_up if offset < 0 else self.db.move_item_down
         try:
             moved = move(("papers", "patents", "softwares")[tab], item_id, model._data)
         except Exception as exc:
-            QMessageBox.warning(self, "无法移动", str(exc))
+            QMessageBox.warning(self, tr("无法移动", 'Cannot move'), str(exc))
             return
         self._refresh_list(tab)
         if moved:
             for row, item in enumerate(model._data):
                 if item["id"] == item_id:
                     table.selectRow(row)
-                    self.statusBar().showMessage("已上移" if offset < 0 else "已下移", 2000)
+                    self.statusBar().showMessage(tr("已上移", 'Moved up') if offset < 0 else tr("已下移", 'Moved down'), 2000)
                     break
 
     def _open_attachment(self, record, *, folder=False):
@@ -1003,14 +1026,14 @@ class MainWindow(QMainWindow):
         self.btn_scan.setVisible(self.scan_thread is None)
         self.btn_stop_scan.setVisible(self.scan_thread is not None)
         self.btn_stop_scan.setEnabled(self.scan_thread is not None)
-        self.btn_scan.setToolTip("扫描文件夹，跳过已导入的文件" if self.db else "请先打开或创建数据库")
+        self.btn_scan.setToolTip(tr("扫描文件夹，跳过已导入的文件", 'Scan a folder and skip files already imported') if self.db else tr("请先打开或创建数据库", 'Open or create a library first'))
 
     def _scan_in_progress(self):
         if getattr(self, "index_dialog", None) is not None:
-            self.statusBar().showMessage("正在建立全文索引，请等待完成或取消后再操作")
+            self.statusBar().showMessage(tr("正在建立全文索引，请等待完成或取消后再操作", 'Please wait for indexing to finish or cancel it.'))
             return True
         if self.scan_thread is not None:
-            self.statusBar().showMessage("正在扫描，请等待扫描完成后再操作")
+            self.statusBar().showMessage(tr("正在扫描，请等待扫描完成后再操作", 'Please wait for the scan to finish.'))
             return True
         return False
 
@@ -1020,7 +1043,7 @@ class MainWindow(QMainWindow):
         for panel in (self.detail_panel, self.patent_detail_panel, self.software_detail_panel):
             thread = getattr(panel, "ocr_thread", None)
             if getattr(panel, "ocr_in_progress", False) or (thread is not None and thread.isRunning()):
-                self.statusBar().showMessage("正在识别，请等待识别完成后再操作")
+                self.statusBar().showMessage(tr("正在识别，请等待识别完成后再操作", 'Please wait for recognition to finish.'))
                 return True
         return False
 
@@ -1055,10 +1078,10 @@ class MainWindow(QMainWindow):
         ideas = self.ideas_page is not None and self.tab_widget.currentWidget() is self.ideas_page
         for action in (self.publication_action, self.impact_action, self.format_action):
             action.setEnabled(index == 0)
-        self.smart_action.setText("智能识别专利…" if index == 1 else "题录核对…")
+        self.smart_action.setText(tr("智能识别专利…", 'Review Patents…') if index == 1 else tr("题录核对…", 'Review Metadata…'))
         self.clear_search_shortcut.setEnabled(not directions)
-        label = self.tab_widget.tabText(index) if projects or directions or ideas else "数据库" if library else "常用项"
-        self.refresh_action.setText("刷新" + label)
+        label = self.tab_widget.tabText(index) if projects or directions or ideas else tr("数据库", 'Library') if library else tr("常用项", 'Favorites')
+        self.refresh_action.setText(tr("刷新", "Refresh ") + label)
         for widget in (self.library_toolbar, self.library_actions, self.list_count):
             widget.setVisible(library)
         self.detail_scroll.setVisible(library and not self._details_collapsed)
@@ -1074,7 +1097,7 @@ class MainWindow(QMainWindow):
             return
         self.stacked_detail.setCurrentIndex(index)
         self.detail_scroll.verticalScrollBar().setValue(0)
-        placeholders = ["搜索论文、DOI、引用键或文件名…", "搜索专利、发明人或专利号…", "搜索软著、权利人或登记号…"]
+        placeholders = [tr("搜索论文、DOI、引用键或文件名…", 'Search papers, DOI, citation key or file…'), tr("搜索专利、发明人或专利号…", 'Search patent, inventor or number…'), tr("搜索软著、权利人或登记号…", 'Search software, owner or number…')]
         self.search_edit.setPlaceholderText(placeholders[index])
         self._refresh_list(index, restore_filters=True)
 
@@ -1095,9 +1118,10 @@ class MainWindow(QMainWindow):
         if not edited:
             return True
         return QMessageBox.question(
-            self, "有未保存的修改",
-            f"{'、'.join(edited)} 的修改尚未保存。要放弃修改并继续吗？\n"
+            self, tr("有未保存的修改", 'Unsaved changes'),
+            tr(f"{'、'.join(edited)} 的修改尚未保存。要放弃修改并继续吗？\n"
             f"取消后可返回详情，按 {_key_text('Ctrl+S')} 保存。",
+               f"Discard changes to {', '.join(edited)} and continue?\nCancel to return and press {_key_text('Ctrl+S')} to save."),
             QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
         ) == QMessageBox.Discard
 
@@ -1152,9 +1176,9 @@ class MainWindow(QMainWindow):
         source = self._list_filter
         with QSignalBlocker(self.search_edit):
             self.search_edit.setText(text)
-        for combo, value, default in ((self.tag_filter, tag, "全部标签"),
-                                      (self.year_filter, year, "全部年份"),
-                                      (self.state_filter, state, "全部状态")):
+        for combo, value, default in ((self.tag_filter, tag, tr("全部标签", 'All tags')),
+                                      (self.year_filter, year, tr("全部年份", 'All years')),
+                                      (self.state_filter, state, tr("全部状态", 'All statuses'))):
             with QSignalBlocker(combo):
                 if reload_options:
                     combo.clear()
@@ -1164,12 +1188,15 @@ class MainWindow(QMainWindow):
                     elif combo is self.year_filter:
                         combo.addItems(sorted(set(source.years) - {None}, reverse=True))
                     else:
-                        combo.addItems(statuses(source.tab))
-                combo.setCurrentIndex(max(0, combo.findText(value)) if value else 0)
+                        for key in statuses(source.tab):
+                            combo.addItem(field_label(key), key)
+                find = combo.findData if combo is self.state_filter else combo.findText
+                combo.setCurrentIndex(max(0, find(value)) if value else 0)
 
     def _filter_values(self):
         return (self.search_edit.text(), *(box.currentText() if box.currentIndex() > 0 else None
-                                         for box in (self.tag_filter, self.year_filter, self.state_filter)))
+                                         for box in (self.tag_filter, self.year_filter)),
+                self.state_filter.currentData())
 
     def _reset_filters(self):
         page = self._tool_page()
@@ -1218,8 +1245,10 @@ class MainWindow(QMainWindow):
                 filters = self._filters.get(tab, EMPTY_FILTER) if not reload_rows else EMPTY_FILTER
                 self._set_filters(filters)
                 if not reload_rows:
-                    message = (f"筛选将隐藏正在编辑的记录，请先按 {_key_text('Ctrl+S')} 保存或撤销修改"
-                               if edited else "筛选将隐藏手动编辑的 OCR 文本，请先复制或应用内容，再清空文本框。")
+                    message = (tr(f"筛选将隐藏正在编辑的记录，请先按 {_key_text('Ctrl+S')} 保存或撤销修改",
+                                  f"This filter would hide your draft. Press {_key_text('Ctrl+S')} to save or undo your edits first.")
+                               if edited else tr("筛选将隐藏手动编辑的 OCR 文本，请先复制或应用内容，再清空文本框。",
+                                          'This filter would hide edited OCR text. Copy or apply it first, then clear the text box.'))
                     self.statusBar().showMessage(message)
                     return
                 items = self._list_filter.items
@@ -1247,22 +1276,25 @@ class MainWindow(QMainWindow):
         if tab != 2:
             reasons = self._list_filter.review_reasons()
             count = sum(row["id"] in reasons for row in items)
-            label = "题录核对" if tab == 0 else "智能识别"
+            label = tr("题录核对", 'Review metadata') if tab == 0 else tr("智能识别", 'Smart review')
             self.btn_smart.setText(f"{label} ({count})")
-            self.btn_smart.setToolTip("核对当前选区或筛选结果，可选智能识别、PDF、联网或大模型"
-                                      if tab == 0 else "批量补齐证书中可核实的发明人和专利号")
+            self.btn_smart.setToolTip(tr("核对当前选区或筛选结果，可选智能识别、PDF、联网或大模型",
+                                         'Check selection or filtered results using smart review, local PDF text, online records or a language model')
+                                      if tab == 0 else tr("批量补齐证书中可核实的发明人和专利号", 'Check certificates for missing inventors and patent numbers'))
         unit = ("篇", "项", "个")[tab]
         self._selection_status()
         if filters[3] in ("第一作者", "通讯作者") and not items:
-            self.statusBar().showMessage("暂无匹配。可在“设置 → 本人署名与通讯作者”填写署名或检查首页。", 8000)
+            self.statusBar().showMessage(tr("暂无匹配。可在“设置 → 本人署名与通讯作者”填写署名或检查首页。",
+                                          'No matches. Enter your names or check first pages in Settings → My authorship and correspondence.'), 8000)
         else:
-            self.statusBar().showMessage(f"筛选结果: {len(items)} / {len(self._list_filter.items)} {unit}", 4000)
+            self.statusBar().showMessage(tr(f"筛选结果: {len(items)} / {len(self._list_filter.items)} {unit}",
+                                          f"Showing {len(items)} of {len(self._list_filter.items)}"), 4000)
 
     @Slot()
     def _start_scan(self):
         if self._scan_in_progress() or not self.db:
             return
-        directory = QFileDialog.getExistingDirectory(self, "选择包含 PDF 的文件夹", self.root_dir)
+        directory = QFileDialog.getExistingDirectory(self, tr("选择包含 PDF 的文件夹", 'Select a folder containing PDFs'), self.root_dir)
         if directory:
             self._scan_directory(directory)
 
@@ -1282,7 +1314,7 @@ class MainWindow(QMainWindow):
             return
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
-        self.statusBar().showMessage("扫描中...")
+        self.statusBar().showMessage(tr("扫描中...", 'Scanning…'))
         self.scan_thread = ScanThread(self.db, directory, dropped=dropped, tab=tab)
         self._update_scan_button_state()
         self.scan_thread.progress.connect(self.progress_bar.setValue)
@@ -1294,7 +1326,7 @@ class MainWindow(QMainWindow):
         if self.scan_thread is not None:
             self.scan_thread.requestInterruption()
             self.btn_stop_scan.setEnabled(False)
-            self.statusBar().showMessage("正在停止，当前文件处理完成后将保留已导入内容")
+            self.statusBar().showMessage(tr("正在停止，当前文件处理完成后将保留已导入内容", 'Stopping after the current file. Imported items will be kept.'))
 
     def _rebuild_database(self):
         from db.backup import reset_database
@@ -1302,8 +1334,9 @@ class MainWindow(QMainWindow):
         if not self.db or self._library_busy():
             return
         reply = QMessageBox.question(
-            self, "重建数据库",
-            "将先在原目录自动备份，再清空当前库并重新扫描。\n项目、任务、手工修改、标签、笔记和无附件条目需要从备份恢复。\n确定继续吗？",
+            self, tr("重建数据库", 'Rebuild Library'),
+            tr("将先在原目录自动备份，再清空当前库并重新扫描。\n项目、任务、手工修改、标签、笔记和无附件条目需要从备份恢复。\n确定继续吗？",
+               'A backup will be made in the same folder before clearing and rescanning the library.\nTo recover projects, tasks, manual changes, tags, notes or records without files, restore that backup.\nContinue?'),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if reply != QMessageBox.Yes or not self._confirm_discard():
@@ -1311,10 +1344,11 @@ class MainWindow(QMainWindow):
         try:
             previous = reset_database(self.db)
             self._reload_library()
-            QMessageBox.information(self, "重建数据库", f"原库已备份到：\n{previous}\n即将开始重新扫描。")
+            QMessageBox.information(self, tr("重建数据库", 'Rebuild Library'), tr(f"原库已备份到：\n{previous}\n即将开始重新扫描。",
+                                          f"Previous library backed up to\n{previous}\nStarting a new scan."))
             self._refresh_database()
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"重建数据库失败：\n{e}")
+            QMessageBox.critical(self, tr("错误", 'Error'), tr(f"重建数据库失败：\n{e}", f"Could not rebuild library\n{e}"))
 
     @Slot(list)
     def _on_scan_finished(self, updated):
@@ -1328,11 +1362,12 @@ class MainWindow(QMainWindow):
         self.refresh_patents()
         self.refresh_softwares()
         counts = [sum(u.get("type") == kind for u in updated) for kind in ("paper", "patent", "software")]
-        action = "扫描" if worker.dropped is None else "导入"
-        state = action + ("已停止" if worker.cancelled else "完成")
-        msg = f"{state}，新增或更新 {counts[0]} 个论文附件、{counts[1]} 项专利、{counts[2]} 项软著"
+        action = tr("扫描", 'Scan') if worker.dropped is None else tr("导入", 'Import')
+        state = action + (tr("已停止", ' stopped') if worker.cancelled else tr("完成", ' complete'))
+        msg = tr(f"{state}，新增或更新 {counts[0]} 个论文附件、{counts[1]} 项专利、{counts[2]} 项软著",
+                 f"{state}. Added or updated {counts[0]} paper attachments, {counts[1]} patents and {counts[2]} software records")
         if worker.skipped:
-            msg += f"，跳过 {worker.skipped} 项"
+            msg += tr(f"，跳过 {worker.skipped} 项", f", skipped {worker.skipped}")
         session = worker.session
         if session.options.enabled and (any(counts[:2]) or any(session.calls.values())):
             msg += "  ·  " + session.summary()
@@ -1341,18 +1376,18 @@ class MainWindow(QMainWindow):
         self._update_import_review()
         self.statusBar().showMessage(msg)
         if worker.errors:
-            msg += f"，失败 {len(worker.errors)} 项\n" + "\n".join(worker.errors[:5])
+            msg += tr(f"，失败 {len(worker.errors)} 项\n", f", failed {len(worker.errors)}\n") + "\n".join(worker.errors[:5])
         notice = worker.certificates.notice()
         msg += notice
         if worker.errors or worker.certificates.duplicates:
-            QMessageBox.warning(self, action + "结果", msg)
+            QMessageBox.warning(self, action + tr("结果", ' results'), msg)
         elif notice and not worker.cancelled:
-            QMessageBox.information(self, "完成", msg)
+            QMessageBox.information(self, tr("完成", ' complete'), msg)
         elif batch and not worker.cancelled and (session.options.model or session.options.ocr or session.options.index):
             self._review_import(batch=batch, summary=msg)
 
     def _update_import_review(self):
-        self.btn_import_review.setText(f"导入待核对 ({len(self._import_pending)})")
+        self.btn_import_review.setText(tr(f"导入待核对 ({len(self._import_pending)})", f"Review imports ({len(self._import_pending)})"))
         self.btn_import_review.setVisible(bool(self._import_pending))
 
     def _review_import(self, *, batch=None, summary=""):
@@ -1373,9 +1408,9 @@ class MainWindow(QMainWindow):
                 items.append(item)
         self._update_import_review()
         if not items:
-            self.statusBar().showMessage("请先保存或撤销当前修改。" if self._import_pending else "记录已有变化，已清除旧建议。")
+            self.statusBar().showMessage(tr("请先保存或撤销当前修改。", 'Save or undo your changes first.') if self._import_pending else tr("记录已有变化，已清除旧建议。", 'Records changed. Old suggestions were cleared.'))
             return
-        dialog = ImportReviewDialog(self, self.db, items, summary or f"有 {len(items)} 项导入结果待核对")
+        dialog = ImportReviewDialog(self, self.db, items, summary or tr(f"有 {len(items)} 项导入结果待核对", f"Imports to review — {len(items)}"))
         try:
             dialog.exec()
             if dialog.updated:
@@ -1389,7 +1424,8 @@ class MainWindow(QMainWindow):
                     if current and (kind, current["id"]) in dialog.updated:
                         model = (self.paper_model, self.patent_model)[tab]
                         load(next((r for r in model._data if r["id"] == current["id"]), None))
-                self.statusBar().showMessage(f"已备份并更新 {len(dialog.updated)} 项。")
+                self.statusBar().showMessage(tr(f"已备份并更新 {len(dialog.updated)} 项。",
+                                          f"Backed up the library and updated {len(dialog.updated)} records."))
             if dialog.review_item:
                 self._open_import_item(dialog.review_item)
         finally:
@@ -1399,7 +1435,7 @@ class MainWindow(QMainWindow):
         tab = 0 if item.kind == "paper" else 1
         panel, current, _ = self._editor(tab)
         if current and panel._form() != panel._baseline:
-            self.statusBar().showMessage("请先保存或撤销当前修改，再打开详情。")
+            self.statusBar().showMessage(tr("请先保存或撤销当前修改，再打开详情。", 'Save or undo changes before opening details.'))
             return
         self._filters.pop(tab, None)
         if self.tab_widget.currentIndex() == tab:
@@ -1422,8 +1458,8 @@ class MainWindow(QMainWindow):
             return
         default_name = datetime.now().strftime("literature_backup_%Y%m%d_%H%M%S")
         path, selected = QFileDialog.getSaveFileName(
-            self, "备份数据库", os.path.join(self.root_dir, default_name),
-            "SQLite 备份 (*.db);;SQL 备份 (*.sql)",
+            self, tr("备份数据库", 'Back Up Database'), os.path.join(self.root_dir, default_name),
+            tr("SQLite 备份 (*.db);;SQL 备份 (*.sql)", 'SQLite backup (*.db);;SQL backup (*.sql)'),
         )
         if not path:
             return
@@ -1431,9 +1467,10 @@ class MainWindow(QMainWindow):
             path += ".sql" if "*.sql" in selected else ".db"
         try:
             save_backup(self.db, path)
-            QMessageBox.information(self, "备份完成", f"数据库已备份到：\n{path}\n请另行备份 PDF 和证书原件。")
+            QMessageBox.information(self, tr("备份完成", 'Backup complete'), tr(f"数据库已备份到：\n{path}\n请另行备份 PDF 和证书原件。",
+                                          f"Database backed up to\n{path}\nBack up PDFs and original certificates separately."))
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"备份失败：\n{e}")
+            QMessageBox.critical(self, tr("错误", 'Error'), tr(f"备份失败：\n{e}", f"Backup failed\n{e}"))
 
     def _restore_database(self):
         from db.backup import restore_backup
@@ -1441,13 +1478,14 @@ class MainWindow(QMainWindow):
         if not self.db or self._library_busy():
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "恢复数据库", self.root_dir, "BioManager 备份 (*.db *.sql)"
+            self, tr("恢复数据库", 'Restore Database'), self.root_dir, tr("BioManager 备份 (*.db *.sql)", 'BioManager backup (*.db *.sql)')
         )
         if not path:
             return
         reply = QMessageBox.question(
-            self, "确认恢复",
-            f"将从以下文件恢复数据库：\n{path}\n\n校验通过后会自动备份当前库并替换数据，原始附件不受影响。确定继续吗？",
+            self, tr("确认恢复", 'Confirm restore'),
+            tr(f"将从以下文件恢复数据库：\n{path}\n\n校验通过后会自动备份当前库并替换数据，原始附件不受影响。确定继续吗？",
+               f"Restore the database from\n{path}\n\nAfter validation, the current library will be backed up and replaced. Original files will be kept. Continue?"),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if reply != QMessageBox.Yes or not self._confirm_discard():
@@ -1455,22 +1493,24 @@ class MainWindow(QMainWindow):
         try:
             def confirm_cleanup(count):
                 return QMessageBox.question(
-                    self, "备份中存在失效关联",
-                    f"旧库中有 {count} 条关联或全文索引找不到对应记录。\n"
+                    self, tr("备份中存在失效关联", 'Broken links in backup'),
+                    tr(f"旧库中有 {count} 条关联或全文索引找不到对应记录。\n"
                     "是否仅在恢复副本中跳过这些无效行？原备份将保持不变。",
+                       f"{count} links or index entries have no matching records. Skip them in the restored copy only? The backup will be kept intact."),
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
                 ) == QMessageBox.Yes
 
             previous = restore_backup(self.db, path, confirm_cleanup=confirm_cleanup)
             self._reload_library()
-            QMessageBox.information(self, "恢复完成", f"数据库已恢复。恢复前的副本保存在：\n{previous}")
+            QMessageBox.information(self, tr("恢复完成", 'Restore complete'), tr(f"数据库已恢复。恢复前的副本保存在：\n{previous}",
+                                          f"Database restored. Previous copy saved to\n{previous}"))
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"恢复失败：\n{e}")
+            QMessageBox.critical(self, tr("错误", 'Error'), tr(f"恢复失败：\n{e}", f"Restore failed\n{e}"))
 
     def _open_database_folder(self):
         """打开数据库所在文件夹"""
         if not self.db:
-            QMessageBox.warning(self, "警告", "请先打开或创建数据库")
+            QMessageBox.warning(self, tr("警告", 'Warning'), tr("请先打开或创建数据库", 'Open or create a library first'))
             return
         
         open_local_path(self, self.db.db_path, containing_folder=True)
@@ -1482,7 +1522,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def _review_paper_names(self):
         if self.tab_widget.currentIndex() != 0:
-            self.statusBar().showMessage("请在论文列表中选择需要规范的条目")
+            self.statusBar().showMessage(tr("请在论文列表中选择需要规范的条目", 'Select the papers to normalize first.'))
             return
         self.detail_panel._review_selected("format")
 
@@ -1493,12 +1533,14 @@ class MainWindow(QMainWindow):
             return
         if not self._list_filter or not self._list_filter.is_current(self.db, tab):
             self._refresh_list(tab)
-            self.statusBar().showMessage("文献库已变更，已刷新列表。请重新选择核对范围。")
+            self.statusBar().showMessage(tr("文献库已变更，已刷新列表。请重新选择核对范围。",
+                                          'The library changed and the list was refreshed. Select a review scope again.'))
             return
         reasons = self._list_filter.review_reasons()
         rows = (self.paper_model if tab == 0 else self.patent_model)._data
         if not rows or (tab == 1 and not any(row["id"] in reasons for row in rows)):
-            QMessageBox.information(self, "智能识别", "当前筛选范围未发现明显疑点。仍可在详情中手动核对。")
+            QMessageBox.information(self, tr("智能识别", 'Smart review'), tr("当前筛选范围未发现明显疑点。仍可在详情中手动核对。",
+                                          'No issues found in this view. You can still review individual records in Details.'))
             return
         if tab == 1:
             self._smart_patent(rows, reasons)
@@ -1526,7 +1568,7 @@ class MainWindow(QMainWindow):
         dirty = current["id"] if current and panel._form() != panel._baseline else None
         candidates = [row for row in rows if row["id"] in reasons and row["id"] != dirty]
         if not candidates:
-            self.statusBar().showMessage("请先保存或撤销当前修改，再核对证书。")
+            self.statusBar().showMessage(tr("请先保存或撤销当前修改，再核对证书。", 'Save or undo current changes before reviewing certificates.'))
             return
         dialog = PatentBatchDialog(self, self.db, candidates)
         try:
@@ -1535,7 +1577,8 @@ class MainWindow(QMainWindow):
                 if current and current["id"] in dialog.updated_ids and current is panel.current_patent:
                     panel.load_patent(self.db.get_patent_by_id(current["id"]))
                 self.refresh_patents()
-                self.statusBar().showMessage(f"已备份并更新 {len(dialog.updated_ids)} 项专利。")
+                self.statusBar().showMessage(tr(f"已备份并更新 {len(dialog.updated_ids)} 项专利。",
+                                          f"Backed up the library and updated {len(dialog.updated_ids)} patents."))
             if dialog.review_id is not None:
                 for index, row in enumerate(self.patent_model._data):
                     if row["id"] == dialog.review_id:
@@ -1610,24 +1653,24 @@ class MainWindow(QMainWindow):
             self.db = db
             self.db_path = path
             self.root_dir = os.path.dirname(os.path.abspath(path))
-            self.setWindowTitle(f"本地 PDF 文献管理器 - {os.path.basename(path)}")
+            self.setWindowTitle(tr(f"本地 PDF 文献管理器 - {os.path.basename(path)}", f"BioManager — {os.path.basename(path)}"))
             self.detail_panel.set_database(db, self._get_abs_path)
             self.patent_detail_panel.set_database(db, self._get_abs_path, self.patent_model)
             self.software_detail_panel.set_database(db, self._get_abs_path, self.software_model)
             self._update_scan_button_state()
             self._reload_library()
             save_last_db_path(path)
-            self.statusBar().showMessage(f"已打开：{path}")
+            self.statusBar().showMessage(tr(f"已打开：{path}", f"Opened {path}"))
             if create:
                 self._refresh_database()
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"无法打开数据库：\n{e}")
+            QMessageBox.critical(self, tr("错误", 'Error'), tr(f"无法打开数据库：\n{e}", f"Could not open library\n{e}"))
 
     def _open_database(self):
         if self._library_busy():
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择数据库文件", self.root_dir, "SQLite Database (*.db);;All Files (*)"
+            self, tr("选择数据库文件", 'Select a database'), self.root_dir, "SQLite Database (*.db);;All Files (*)"
         )
         if path:
             self._switch_database(path)
@@ -1637,7 +1680,7 @@ class MainWindow(QMainWindow):
 
         if self._library_busy():
             return
-        directory = QFileDialog.getExistingDirectory(self, "选择文献文件夹（将创建新数据库）", self.root_dir)
+        directory = QFileDialog.getExistingDirectory(self, tr("选择文献文件夹（将创建新数据库）", 'Select a folder for the new library'), self.root_dir)
         if not directory:
             return
         path = os.path.join(directory, DEFAULT_DB_NAME)
@@ -1652,7 +1695,7 @@ class MainWindow(QMainWindow):
         if self._library_busy():
             return
         reply = QMessageBox.question(
-            self, "关闭数据库", "是否关闭当前数据库？",
+            self, tr("关闭数据库", 'Close Library'), tr("是否关闭当前数据库？", 'Close the current library?'),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
@@ -1696,10 +1739,10 @@ class MainWindow(QMainWindow):
         n = len(selection)
         starred = bool(n) and all(row.get("starred") for row in selection)
         self.btn_star.setEnabled(bool(n))
-        self.btn_star.setText("★ 取消星标" if starred else "☆ 星标")
-        self.btn_star.setToolTip("取消所选成果的星标" if starred else "将所选成果标为星标，可从“全部状态”筛选")
+        self.btn_star.setText(tr("★ 取消星标", '★ Unstar') if starred else tr("☆ 星标", '☆ Star'))
+        self.btn_star.setToolTip(tr("取消所选成果的星标", 'Remove stars from selection') if starred else tr("将所选成果标为星标，可从“全部状态”筛选", 'Star the selection and find it under All statuses'))
         count = table.model().rowCount()
-        text = f"已选 {n} / {count} 项" if n else f"共 {count} 项"
+        text = tr(f"已选 {n} / {count} 项", f"Selected {n} of {count}") if n else tr(f"共 {count} 项", f"Total {count}")
         self.list_count.setText(text)
         self.list_count.setToolTip(text)
         for widget in (self.btn_preview, self.btn_tags, self.preview_action, self.tags_action):
@@ -1717,10 +1760,11 @@ class MainWindow(QMainWindow):
         try:
             count = set_starred(self.db, tab, rows, enabled)
         except (ValueError, OSError, sqlite3.Error) as exc:
-            QMessageBox.warning(self, "星标未保存", str(exc))
+            QMessageBox.warning(self, tr("星标未保存", 'Could not update stars'), str(exc))
             return
         self._refresh_list(tab)
-        self.statusBar().showMessage(f"已为 {count} 项成果{'添加' if enabled else '取消'}星标", 3000)
+        self.statusBar().showMessage(tr(f"已为 {count} 项成果{'添加' if enabled else '取消'}星标",
+                                        f"{'Starred' if enabled else 'Unstarred'} {count} items"), 3000)
 
     def _authorship(self):
         from core.authorship import Profile
@@ -1728,10 +1772,12 @@ class MainWindow(QMainWindow):
         if self._library_busy():
             return
         configured = bool(Profile.load().aliases)
-        rows = []
-        if self.db and self.tab_widget.currentIndex() == 0:
-            rows = selected_rows(self.paper_table_view) or self.paper_model._data
-        dialog = AuthorshipDialog(self, self.db_path, rows)
+        rows = self.db.get_all_papers() if self.db else []
+        on_papers = self.db and self.tab_widget.currentIndex() == 0
+        dialog = AuthorshipDialog(
+            self, self.db_path, rows, filtered=self.paper_model._data if on_papers else None,
+            selected=selected_rows(self.paper_table_view) if on_papers else None,
+        )
         dialog.exec()
         if dialog.changed:
             if not configured and Profile.load().aliases:
@@ -1739,16 +1785,31 @@ class MainWindow(QMainWindow):
             self.refresh_table()
         dialog.deleteLater()
 
+    def _set_language(self, action):
+        code = action.data()
+        if code == self._pending_language:
+            return
+        if not _save_preferences(self, {"language": code}):
+            for option in self.language_options.actions():
+                option.setChecked(option.data() == self._pending_language)
+            return
+        self._pending_language = code
+        if code != language():
+            QMessageBox.information(self, "界面语言 / Language",
+                                    "保存当前工作并重新打开 BioManager 后生效。\n"
+                                    "Save your work and reopen BioManager to apply the change.")
+
     def _set_author_style(self, action):
         try:
             write_preferences({"author_style": action.data()})
         except (OSError, ValueError):
             for option in self.author_styles.actions():
                 option.setChecked(option.data() == self.paper_model.author_style)
-            self.statusBar().showMessage("无法保存姓名显示设置，已保留原来的格式。")
+            self.statusBar().showMessage(tr("无法保存姓名显示设置，已保留原来的格式。", 'Could not save the display preference. Previous name format kept.'))
             return
         self.paper_model.set_author_style(action.data())
-        self.statusBar().showMessage("已更新作者显示格式，原始署名和引用格式保持不变。")
+        self.statusBar().showMessage(tr("已更新作者显示格式，原始署名和引用格式保持不变。",
+                                        'Name display updated. Original names and citations are unchanged.'))
 
     def _update_impact(self, *, papers=None):
         if self.tab_widget.currentIndex() == 0 and self.db and not self._library_busy():
@@ -1766,7 +1827,7 @@ class MainWindow(QMainWindow):
         visible = self.detail_scroll.isHidden()
         self._details_collapsed = not visible
         self.detail_scroll.setVisible(visible)
-        self.btn_details.setText("收起详情" if visible else "显示详情")
+        self.btn_details.setText(tr("收起详情", 'Hide details') if visible else tr("显示详情", 'Show details'))
 
     @Slot()
     def _preview(self, *, row=None):
@@ -1778,7 +1839,7 @@ class MainWindow(QMainWindow):
         if row is None:
             rows = table.selectionModel().selectedRows()
             if not rows:
-                self.statusBar().showMessage("请先选择一条记录")
+                self.statusBar().showMessage(tr("请先选择一条记录", 'Select a record first'))
                 return
             current = table.currentIndex().row()
             row = current if any(i.row() == current for i in rows) else rows[0].row()
@@ -1802,7 +1863,7 @@ class MainWindow(QMainWindow):
         panel, current, _ = self._editor(tab)
         if (current and panel._form() != panel._baseline
                 and any(r["id"] == current["id"] for r in records)):
-            self.statusBar().showMessage("当前记录有草稿，请先保存或撤销修改。")
+            self.statusBar().showMessage(tr("当前记录有草稿，请先保存或撤销修改。", 'This record has a draft. Save or undo the changes first.'))
             return
         dialog = BatchTagsDialog(self, self.db, tab, records)
         try:
@@ -1811,8 +1872,9 @@ class MainWindow(QMainWindow):
             dialog.exec()
             if dialog.changed_ids:
                 self._refresh_list(tab)
-                backup = f"  ·  备份 {dialog.backup.name}" if dialog.backup else ""
-                self.statusBar().showMessage(f"已更新 {len(dialog.changed_ids)} 项标签" + backup)
+                backup = tr(f"  ·  备份 {dialog.backup.name}", f"  ·  Backup {dialog.backup.name}") if dialog.backup else ""
+                self.statusBar().showMessage(tr(f"已更新 {len(dialog.changed_ids)} 项标签",
+                                          f"Updated tags on {len(dialog.changed_ids)} records") + backup)
         finally:
             dialog.deleteLater()
 
@@ -1826,7 +1888,7 @@ class MainWindow(QMainWindow):
             return
         if not project and not self._list_filter.is_current(self.db, tab):
             self._refresh_list(tab)
-            self.statusBar().showMessage("列表已变化，请核对导出范围后重试。")
+            self.statusBar().showMessage(tr("列表已变化，请核对导出范围后重试。", 'List changed. Check export scope and retry.'))
             return
         dirty = any(row and panel._form() != panel._baseline
                     for panel, row, _ in (self._editor(i) for i in range(3)))
@@ -1838,12 +1900,13 @@ class MainWindow(QMainWindow):
                 table = self.tables[tab]
                 dialog = AchievementReport(self, self.db, tab, table.model()._data, selected_rows(table), dirty)
         except (KeyError, OSError, sqlite3.Error, ValueError):
-            QMessageBox.warning(self, "无法生成清单", "文献库已变化或暂时无法读取，请刷新列表后重试。")
+            QMessageBox.warning(self, tr("无法生成清单", 'Could not generate the list'), tr("文献库已变化或暂时无法读取，请刷新列表后重试。", 'The library changed or is unavailable. Refresh and try again.'))
             return
         try:
             dialog.exec()
             if dialog.output:
-                self.statusBar().showMessage(f"已导出 {dialog.total} 项成果到 {dialog.output}")
+                self.statusBar().showMessage(tr(f"已导出 {dialog.total} 项成果到 {dialog.output}",
+                                          f"Exported {dialog.total} records to {dialog.output}"))
         finally:
             dialog.deleteLater()
 
@@ -1860,7 +1923,7 @@ class MainWindow(QMainWindow):
         if self._scan_in_progress():
             return
         if not self.db:
-            QMessageBox.warning(self, "警告", "请先打开或创建数据库")
+            QMessageBox.warning(self, tr("警告", 'Warning'), tr("请先打开或创建数据库", 'Open or create a library first'))
             return
         
         from ui.add_paper_dialog import AddPaperDialog
@@ -1871,11 +1934,13 @@ class MainWindow(QMainWindow):
     def _on_paper_added(self, paper_data):
         """论文添加成功回调"""
         self.refresh_table()
-        self.statusBar().showMessage(f"已添加论文: {paper_data.get('title', '')[:50]}...")
+        self.statusBar().showMessage(tr(f"已添加论文: {paper_data.get('title', '')[:50]}...",
+                                        f"Added paper — {paper_data.get('title', '')[:50]}…"))
     
     def _show_preferences(self):
         if self.scan_thread is not None:
-            self.statusBar().showMessage("请先停止当前导入或等待完成，再更改识别设置。")
+            self.statusBar().showMessage(tr("请先停止当前导入或等待完成，再更改识别设置。",
+                                          'Stop the import or wait for it to finish before changing recognition settings.'))
             return
         dialog = PreferencesDialog(self)
         dialog.exec()
@@ -1929,55 +1994,55 @@ class MainWindow(QMainWindow):
             if current and current["id"] != record["id"]:
                 return  # 用户保留了另一条记录的草稿
         menu = QMenu(self)
-        menu.addAction("打开文件", lambda: self._open_attachment(record))
-        menu.addAction("打开所在文件夹", lambda: self._open_attachment(record, folder=True))
-        menu.addAction("快速预览", lambda: self._preview(row=index.row()))
+        menu.addAction(tr("打开文件", 'Open File'), lambda: self._open_attachment(record))
+        menu.addAction(tr("打开所在文件夹", 'Show Enclosing Folder'), lambda: self._open_attachment(record, folder=True))
+        menu.addAction(tr("快速预览", 'Quick Preview'), lambda: self._preview(row=index.row()))
         if self.ideas_page:
-            menu.addAction("关联附件到研究想法…", lambda: self._link_idea_materials(table_view))
+            menu.addAction(tr("关联附件到研究想法…", 'Link Attachment to Research Idea…'), lambda: self._link_idea_materials(table_view))
         if self._favorite_pages and record.get("file_path"):
             path = self._get_abs_path(record["file_path"])
             if path:
                 for kind, destination in (("files", path), ("folders", os.path.dirname(path))):
                     page = self._favorite_pages.get(kind)
                     if page:
-                        menu.addAction("加入" + FAVORITE_LABELS[kind],
+                        menu.addAction(tr("加入", 'Add to ') + FAVORITE_LABELS[kind],
                                        lambda checked=False, p=page, value=destination: self._pin_path(p, value))
         menu.addSeparator()
-        menu.addAction("取消星标" if all(r.get("starred") for r in selected_rows(table_view)) else "添加星标",
+        menu.addAction(tr("取消星标", 'Unstar') if all(r.get("starred") for r in selected_rows(table_view)) else tr("添加星标", 'Star'),
                        self._toggle_star)
-        menu.addAction("复制标题", self._copy_titles)
-        menu.addAction("复制引用 (GB/T 7714)", self._copy_selected_citation)
+        menu.addAction(tr("复制标题", 'Copy Title'), self._copy_titles)
+        menu.addAction(tr("复制引用 (GB/T 7714)", 'Copy Citation (GB/T 7714)'), self._copy_selected_citation)
         if item_type == "paper":
-            copies = menu.addMenu("更多复制")
-            for label, mode in (("IEEE 引用", "ieee_copy"), ("BibTeX 条目", "bibtex_copy"),
-                                (r"LaTeX \cite{}", "cite_copy"), ("DOI 链接", "doi_copy"),
-                                ("PDF 文件", "pdf_copy")):
+            copies = menu.addMenu(tr("更多复制", 'Copy As'))
+            for label, mode in ((tr("IEEE 引用", 'IEEE Citation'), "ieee_copy"), (tr("BibTeX 条目", 'BibTeX Entry'), "bibtex_copy"),
+                                (r"LaTeX \cite{}", "cite_copy"), (tr("DOI 链接", 'DOI Link'), "doi_copy"),
+                                (tr("PDF 文件", 'PDF File'), "pdf_copy")):
                 copies.addAction(label, lambda checked=False, key=mode: self._export(key))
-        menu.addAction("批量标签…", self._batch_tags)
+        menu.addAction(tr("批量标签…", 'Edit Tags in Bulk…'), self._batch_tags)
         if self.project_page:
             projects = [p for p in self.project_page.projects.values() if p.tag and not p.archived]
             if projects:
-                link = menu.addMenu("关联项目成果")
+                link = menu.addMenu(tr("关联项目成果", 'Link to Project'))
                 for project in sorted(projects, key=lambda p: p.name.casefold()):
                     link.addAction(project.name.replace("&", "&&"),
                                    lambda checked=False, p=project: self._batch_tags(project=p))
-        menu.addAction("成果清单…", self._report)
+        menu.addAction(tr("成果清单…", 'Output list…'), self._report)
         if item_type == "paper":
             menu.addSeparator()
-            menu.addAction("题录核对…", self._smart_review)
-            menu.addAction("本人署名与通讯作者…", self._authorship)
-            menu.addAction("检查出版信息更新…", self._check_publications)
-            menu.addAction("更新影响因子…", self._update_impact)
-            menu.addAction("管理 PDF 附件…", lambda: self._manage_paper_files(record["id"]))
-            menu.addAction("添加 PDF 附件…", lambda: self._context_bind_pdf(table_view, model, paper=record))
-            menu.addAction("重命名当前 PDF…", lambda: self._context_rename_pdf(table_view, model, paper=record))
-            tags = menu.addMenu("快速添加标签")
-            tags.addAction("新标签…", lambda: self._context_add_tag(table_view, model))
+            menu.addAction(tr("题录核对…", 'Review Metadata…'), self._smart_review)
+            menu.addAction(tr("本人署名与通讯作者…", 'My authorship and correspondence…'), self._authorship)
+            menu.addAction(tr("检查出版信息更新…", 'Check for Publication Updates…'), self._check_publications)
+            menu.addAction(tr("更新影响因子…", 'Update Impact Factors…'), self._update_impact)
+            menu.addAction(tr("管理 PDF 附件…", 'Manage PDF Attachments…'), lambda: self._manage_paper_files(record["id"]))
+            menu.addAction(tr("添加 PDF 附件…", 'Add PDF Attachment…'), lambda: self._context_bind_pdf(table_view, model, paper=record))
+            menu.addAction(tr("重命名当前 PDF…", 'Rename Current PDF…'), lambda: self._context_rename_pdf(table_view, model, paper=record))
+            tags = menu.addMenu(tr("快速添加标签", 'Add Tag'))
+            tags.addAction(tr("新标签…", 'New Tag…'), lambda: self._context_add_tag(table_view, model))
             for tag in self.db.get_all_tags()[:10]:
                 action = tags.addAction(tag["name"].replace("&", "&&"))
                 action.triggered.connect(lambda checked, t=tag: self._context_add_tag(table_view, model, t))
         menu.addSeparator()
-        menu.addAction("删除", self._delete_selected_items)
+        menu.addAction(tr("删除", 'Delete'), self._delete_selected_items)
         # 右键菜单运行在嵌套事件循环中。数据重置后不沿用旧行号。
         model.modelAboutToBeReset.connect(menu.close)
         try:
@@ -2000,7 +2065,7 @@ class MainWindow(QMainWindow):
             except (OSError, ValueError):
                 continue
         if not paths:
-            self.statusBar().showMessage("请先选择有可用本地附件的成果。", 4000)
+            self.statusBar().showMessage(tr("请先选择有可用本地附件的成果。", 'Select a record with a local attachment first.'), 4000)
         elif self.ideas_page.add_from_library(list(paths)):
             self._show_ideas()
 
@@ -2014,7 +2079,7 @@ class MainWindow(QMainWindow):
                   for r in selected_rows(table_view)]
         if titles:
             QApplication.clipboard().setText("\n".join(t or "" for t in titles))
-            self.statusBar().showMessage(f"已复制 {len(titles)} 项名称")
+            self.statusBar().showMessage(tr(f"已复制 {len(titles)} 项名称", f"Copied {len(titles)} names"))
 
     def _context_copy_citation(self, table_view, model):
         self._copy_selected_citation()
@@ -2028,7 +2093,7 @@ class MainWindow(QMainWindow):
         try:
             dialog = PaperFilesDialog(self.db, paper_id, self, keyword=self.search_edit.text())
         except Exception as exc:
-            QMessageBox.warning(self, "无法打开 PDF 附件", str(exc))
+            QMessageBox.warning(self, tr("无法打开 PDF 附件", 'Could not open PDF attachment'), str(exc))
             return
         dialog.exec()
         if dialog.changed:
@@ -2053,12 +2118,12 @@ class MainWindow(QMainWindow):
         try:
             snapshot = list_paper_files(self.db, paper["id"])
         except Exception as exc:
-            QMessageBox.warning(self, "无法读取 PDF 附件", str(exc))
+            QMessageBox.warning(self, tr("无法读取 PDF 附件", 'Could not read PDF attachment'), str(exc))
             return
         path = bind_file(self, self.db, snapshot)
         if path:
             self.refresh_table()
-            self.statusBar().showMessage(f"已添加 PDF 附件：{path}")
+            self.statusBar().showMessage(tr(f"已添加 PDF 附件：{path}", f"Added PDF attachment — {path}"))
 
     def _context_rename_pdf(self, table_view, model, *, paper=None):
         """右键菜单始终操作用户实际点击的论文。"""
@@ -2073,12 +2138,12 @@ class MainWindow(QMainWindow):
         # 获取当前PDF路径
         rel_path = paper.get('file_path') or paper.get('rel_path')
         if not rel_path:
-            QMessageBox.warning(self, "提示", "该论文没有关联的PDF文件")
+            QMessageBox.warning(self, tr("提示", 'Information'), tr("该论文没有关联的PDF文件", 'This paper has no linked PDF'))
             return
         
         abs_path = self._get_abs_path(rel_path)
         if not abs_path or not os.path.exists(abs_path):
-            QMessageBox.warning(self, "错误", f"PDF文件不存在:\n{rel_path}")
+            QMessageBox.warning(self, tr("错误", 'Error'), tr(f"PDF文件不存在:\n{rel_path}", f"PDF not found\n{rel_path}"))
             return
         
         # 获取当前文件名
@@ -2087,8 +2152,8 @@ class MainWindow(QMainWindow):
         
         # 弹出重命名对话框
         new_name, ok = QInputDialog.getText(
-            self, "重命名PDF文件",
-            "输入新的文件名（不含扩展名）:",
+            self, tr("重命名PDF文件", 'Rename PDF'),
+            tr("输入新的文件名（不含扩展名）:", 'Enter the new file name without the extension'),
             text=current_name
         )
         
@@ -2109,7 +2174,7 @@ class MainWindow(QMainWindow):
         
         # 检查新文件名是否已存在
         if os.path.exists(new_abs_path):
-            QMessageBox.warning(self, "错误", f"文件已存在:\n{new_filename}")
+            QMessageBox.warning(self, tr("错误", 'Error'), tr(f"文件已存在:\n{new_filename}", f"File already exists\n{new_filename}"))
             return
         
         try:
@@ -2118,7 +2183,8 @@ class MainWindow(QMainWindow):
             registered = registered_paths(self.db)
             new_rel_path = library_path(new_abs_path, self.root_dir, registered)
             if new_rel_path in registered:
-                QMessageBox.warning(self, "无法重命名", "新路径已登记为其他附件，请换一个文件名。")
+                QMessageBox.warning(self, tr("无法重命名", 'Cannot rename'), tr("新路径已登记为其他附件，请换一个文件名。",
+                                          'This path is already linked to another attachment. Choose a different name.'))
                 return
             os.rename(abs_path, new_abs_path)
             try:
@@ -2130,11 +2196,11 @@ class MainWindow(QMainWindow):
             # 刷新表格
             self.refresh_table()
             
-            self.statusBar().showMessage(f"已重命名: {new_filename}")
+            self.statusBar().showMessage(tr(f"已重命名: {new_filename}", f"Renamed to {new_filename}"))
             
         except Exception as e:
             logger.error(f"Failed to rename PDF: {e}")
-            QMessageBox.critical(self, "错误", f"重命名失败: {e}")
+            QMessageBox.critical(self, tr("错误", 'Error'), tr(f"重命名失败: {e}", f"Could not rename file — {e}"))
     
     def _refresh_paper_tags(self):
         self.refresh_table()
@@ -2148,28 +2214,28 @@ class MainWindow(QMainWindow):
         panel = self.detail_panel
         if (panel.current_paper and panel.tag_edit.text() != panel._baseline["tags"]
                 and any(r["id"] == panel.current_paper["id"] for r in records)):
-            self.statusBar().showMessage("标签有未保存的修改，请先保存或撤销。")
+            self.statusBar().showMessage(tr("标签有未保存的修改，请先保存或撤销。", 'Save or undo tag changes first.'))
             return
         try:
             selection = prepare_tags(self.db, 0, records)
             if tag is None:
-                name, ok = QInputDialog.getText(self, "添加标签", "输入标签名称")
+                name, ok = QInputDialog.getText(self, tr("添加标签", 'Add Tag'), tr("输入标签名称", 'Enter tag name'))
                 if not ok or not name.strip():
                     return
                 name = name.strip()
             else:
                 name = tag["name"]
                 if selection.tags.get(name) != tag["id"]:
-                    raise ValueError("标签已变化，请重新选择。")
+                    raise ValueError(tr("标签已变化，请重新选择。", 'Tags changed. Select again.'))
             if {r["id"] for r in selected_rows(table_view)} != selection.records.keys():
-                raise ValueError("选中范围已变化，请重新选择。")
+                raise ValueError(tr("选中范围已变化，请重新选择。", 'Selection changed. Select again.'))
             changed, backup = apply_tags(self.db, selection, [name])
         except (ValueError, OSError, sqlite3.Error) as exc:
-            QMessageBox.warning(self, "未添加标签", str(exc))
+            QMessageBox.warning(self, tr("未添加标签", 'No tag added'), str(exc))
             return
         self._refresh_paper_tags()
-        note = f"  ·  备份 {backup.name}" if backup else ""
-        self.statusBar().showMessage(f"已更新 {len(changed)} 项标签" + note)
+        note = tr(f"  ·  备份 {backup.name}", f"  ·  Backup {backup.name}") if backup else ""
+        self.statusBar().showMessage(tr(f"已更新 {len(changed)} 项标签", f"Updated tags on {len(changed)} records") + note)
 
     def _show_journal_impact_factors(self):
         dialog = JournalImpactDialog(self)
@@ -2178,12 +2244,12 @@ class MainWindow(QMainWindow):
     def _show_paper_detail_view(self):
         """显示论文详情对话框"""
         if not self.db:
-            QMessageBox.warning(self, "警告", "请先打开数据库")
+            QMessageBox.warning(self, tr("警告", 'Warning'), tr("请先打开数据库", 'Open a library first'))
             return
         
         papers = self.paper_model._data
         if not papers:
-            QMessageBox.information(self, "提示", "没有论文数据")
+            QMessageBox.information(self, tr("提示", 'Information'), tr("没有论文数据", 'No papers'))
             return
         
         dialog = PaperDetailViewDialog(self.db, papers, self.root_dir, self)
@@ -2230,9 +2296,9 @@ class _ConfigurationDialog(QDialog):
         self._saved_config = self._configuration()
         self.config_notice = QLabel(notice)
         self.config_notice.setWordWrap(True)
-        self.save_btn = QPushButton("保存配置")
+        self.save_btn = QPushButton(tr("保存配置", "Save Settings"))
         self.save_btn.clicked.connect(self._save_settings)
-        self.cancel_btn = QPushButton("关闭")
+        self.cancel_btn = QPushButton(tr("关闭", "Close"))
         self.cancel_btn.setAutoDefault(False)
         # 用户明确选择“放弃更改”时直接关闭，不再二次确认。
         self.cancel_btn.clicked.connect(lambda: self.done(QDialog.Rejected))
@@ -2252,13 +2318,13 @@ class _ConfigurationDialog(QDialog):
         changed = self._configuration() != self._saved_config
         self.config_notice.setVisible(changed)
         self.save_btn.setVisible(changed)
-        self.cancel_btn.setText("放弃更改" if changed else "关闭")
+        self.cancel_btn.setText(tr("放弃更改", "Discard Changes") if changed else tr("关闭", "Close"))
 
     def reject(self):
         # Esc 和标题栏关闭都经过此处。关闭按钮则已明确显示执行的操作。
         if self._configuration() != self._saved_config:
             action = QMessageBox.question(
-                self, "保存配置", self.config_notice.text() + "关闭前要保存吗？",
+                self, tr("保存配置", "Save Settings"), self.config_notice.text() + tr("关闭前要保存吗？", " Save before closing?"),
                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
             )
             if action == QMessageBox.Save:
@@ -2274,7 +2340,7 @@ class PreferencesDialog(_ConfigurationDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("扫描设置")
+        self.setWindowTitle(tr("扫描设置", "Scan Settings"))
         self.ocr_tested.connect(self._ocr_test_result, Qt.QueuedConnection)
         self._setup_ui()
         self._load_settings()
@@ -2285,7 +2351,7 @@ class PreferencesDialog(_ConfigurationDialog):
         for field in fields:
             signal = field.currentIndexChanged if isinstance(field, QComboBox) else field.textChanged
             signal.connect(self._refresh_import_services)
-        self._add_config_actions(self.layout(), "识别配置尚未保存。", fields)
+        self._add_config_actions(self.layout(), tr("识别配置尚未保存。", "Recognition settings have unsaved changes."), fields)
         self.smart_import.toggled.connect(self._refresh_import_services)
         for option in (self.smart_import, self.import_ocr, self.import_model, self.import_index):
             option.toggled.connect(self._update_config_actions)
@@ -2305,36 +2371,41 @@ class PreferencesDialog(_ConfigurationDialog):
         outer.addWidget(scroll)
         layout.addWidget(self._import_settings())
 
-        self.ocr_group = QGroupBox("OCR 文字识别")
+        self.ocr_group = QGroupBox(tr("OCR 文字识别", "Optical character recognition (OCR)"))
         ocr_layout = self.ocr_layout = QFormLayout(self.ocr_group)
         # macOS 表单默认只给输入框建议宽度，长地址在宽窗口下也会被截断。
         ocr_layout.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         ocr_layout.setSpacing(6)
         self.ocr_mode_combo = QComboBox()
-        self.ocr_mode_combo.addItem("本地 OCR（无需密钥）", "local")
-        self.ocr_mode_combo.addItem("在线 PaddleOCR", "cloud")
-        ocr_layout.addRow("手动识别方式", self.ocr_mode_combo)
+        self.ocr_mode_combo.addItem(tr("本地 OCR（无需密钥）", "Local OCR (no key needed)"), "local")
+        self.ocr_mode_combo.addItem(tr("在线 PaddleOCR", "Online PaddleOCR"), "cloud")
+        ocr_layout.addRow(tr("手动识别方式", "Manual OCR"), self.ocr_mode_combo)
         self.ocr_hint = QLabel()
         self.ocr_hint.setWordWrap(True)
         ocr_layout.addRow(self.ocr_hint)
 
         self.data_dir = QLineEdit()
-        self.data_dir.setPlaceholderText("可选，留空使用内置中英文语言包")
+        self.data_dir.setPlaceholderText(tr("可选，留空使用内置中英文语言包", "Leave blank to use built-in Chinese and English"))
         self.data_dir.setClearButtonEnabled(True)
-        self.data_dir.setToolTip("选择包含 chi_sim.traineddata 和 eng.traineddata 的文件夹")
+        self.data_dir.setToolTip(
+            tr(
+                "选择包含 chi_sim.traineddata 和 eng.traineddata 的文件夹",
+                "Choose a folder containing chi_sim.traineddata and eng.traineddata",
+            )
+        )
         self.data_dir_row = QHBoxLayout()
         self.data_dir_row.addWidget(self.data_dir)
-        browse = QPushButton("选择…")
+        browse = QPushButton(tr("选择…", "Browse…"))
         browse.clicked.connect(self._select_ocr_directory)
         self.data_dir_row.addWidget(browse)
-        ocr_layout.addRow("语言包目录", self.data_dir_row)
+        ocr_layout.addRow(tr("语言包目录", "Language data"), self.data_dir_row)
 
         from core.ocr import JOB_MODELS
         self.ocr_model_combo = QComboBox()
         for model in JOB_MODELS:
             self.ocr_model_combo.addItem(model, model)
-        self.ocr_model_combo.setPlaceholderText("请选择 OCR 模型")
-        ocr_layout.addRow("OCR 模型", self.ocr_model_combo)
+        self.ocr_model_combo.setPlaceholderText(tr("请选择 OCR 模型", "Choose an OCR model"))
+        ocr_layout.addRow(tr("OCR 模型", "OCR model"), self.ocr_model_combo)
         self.ocr_url_edit = QLineEdit()
         ocr_layout.addRow("API_URL", self.ocr_url_edit)
         
@@ -2349,9 +2420,9 @@ class PreferencesDialog(_ConfigurationDialog):
         self.ocr_url_edit.editingFinished.connect(self._normalize_job_url)
         # 手工改地址时不要将原服务的密钥发给新主机。
         self.ocr_url_edit.textEdited.connect(self.ocr_key_edit.clear)
-        self.ocr_test_btn = QPushButton("测试 OCR")
+        self.ocr_test_btn = QPushButton(tr("测试 OCR", "Test OCR"))
         self.ocr_test_btn.clicked.connect(self._test_ocr)
-        self.ocr_examples_btn = QPushButton("获取令牌 ↗")
+        self.ocr_examples_btn = QPushButton(tr("获取令牌 ↗", "Get token ↗"))
         self.ocr_examples_btn.clicked.connect(self._open_paddle_examples)
         self.ocr_switch_btn = QPushButton()
         self.ocr_switch_btn.clicked.connect(self._switch_ocr_api)
@@ -2363,14 +2434,14 @@ class PreferencesDialog(_ConfigurationDialog):
         ocr_layout.addRow("", ocr_actions)
         layout.addWidget(self.ocr_group)
         
-        llm_group = QGroupBox("大模型解析")
+        llm_group = QGroupBox(tr("大模型解析", "Language model"))
         llm_layout = QVBoxLayout()
         llm_layout.setSpacing(6)
         
         method_row = QHBoxLayout()
-        method_row.addWidget(QLabel("解析方式:"))
+        method_row.addWidget(QLabel(tr("解析方式:", "Parsing method")))
         self.parse_method_combo = QComboBox()
-        self.parse_method_combo.addItems(["程序解析", "大模型解析"])
+        self.parse_method_combo.addItems([tr("程序解析", "Built-in parser"), tr("大模型解析", "Language model")])
         self.parse_method_combo.currentIndexChanged.connect(self._on_method_changed)
         method_row.addWidget(self.parse_method_combo)
         method_row.addStretch()
@@ -2380,8 +2451,11 @@ class PreferencesDialog(_ConfigurationDialog):
         llm_form = QFormLayout()
         llm_form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         llm_form.setSpacing(6)
-        model_hint = QLabel("可在“工具”中核对论文题录，或在专利详情中核对 OCR 文字。"
-                            "如需导入时自动调用，请在上方勾选大模型。")
+        model_hint = QLabel(tr(
+            "可在“工具”中核对论文题录，或在专利详情中核对 OCR 文字。如需导入时自动调用，请在上方勾选大模型。",
+            "Review paper metadata in Tools or check OCR text in patent details. "
+            "To use this model on import, enable the language model above."
+        ))
         model_hint.setWordWrap(True)
         llm_form.addRow(model_hint)
         
@@ -2390,7 +2464,7 @@ class PreferencesDialog(_ConfigurationDialog):
         self.api_url_edit.setPlaceholderText(DEFAULT_URL)
         self.model_name = QLineEdit()
         self.model_name.setPlaceholderText(DEFAULT_MODEL)
-        llm_form.addRow("模型名称", self.model_name)
+        llm_form.addRow(tr("模型名称", "Model name"), self.model_name)
         llm_form.addRow("API URL:", self.api_url_edit)
         
         self.api_key_edit = QLineEdit()
@@ -2398,8 +2472,8 @@ class PreferencesDialog(_ConfigurationDialog):
         self.api_key_edit.setEchoMode(QLineEdit.Password)
         llm_form.addRow("API Key:", self.api_key_edit)
         
-        self.test_btn = QPushButton("测试")
-        self.test_btn.setFixedWidth(60)
+        self.test_btn = QPushButton(tr("测试", "Test"))
+        self.test_btn.setMinimumWidth(60)
         self.test_btn.clicked.connect(self._test_api)
         llm_form.addRow("", self.test_btn)
         
@@ -2410,10 +2484,12 @@ class PreferencesDialog(_ConfigurationDialog):
         layout.addWidget(llm_group)
         
         # 扫描排除文件夹设置
-        exclude_group = QGroupBox("扫描排除文件夹")
+        exclude_group = QGroupBox(tr("扫描排除文件夹", "Folders to skip when scanning"))
         exclude_layout = QVBoxLayout()
         exclude_layout.setSpacing(4)
-        self.exclude_notice = QLabel("添加或移除后立即保存，下次扫描生效。")
+        self.exclude_notice = QLabel(
+            tr("添加或移除后立即保存，下次扫描生效。", "Changes are saved immediately and apply to the next scan.")
+        )
         self.exclude_notice.setWordWrap(True)
         exclude_layout.addWidget(self.exclude_notice)
         
@@ -2423,13 +2499,13 @@ class PreferencesDialog(_ConfigurationDialog):
         exclude_layout.addWidget(self.exclude_list)
         
         exclude_btn_layout = QHBoxLayout()
-        self.add_exclude_btn = QPushButton("添加")
-        self.add_exclude_btn.setFixedWidth(60)
+        self.add_exclude_btn = QPushButton(tr("添加", "Add"))
+        self.add_exclude_btn.setMinimumWidth(60)
         self.add_exclude_btn.clicked.connect(self._add_exclude_folder)
         exclude_btn_layout.addWidget(self.add_exclude_btn)
         
-        self.remove_exclude_btn = QPushButton("移除")
-        self.remove_exclude_btn.setFixedWidth(60)
+        self.remove_exclude_btn = QPushButton(tr("移除", "Remove"))
+        self.remove_exclude_btn.setMinimumWidth(60)
         self.remove_exclude_btn.setEnabled(False)
         self.exclude_list.currentRowChanged.connect(lambda row: self.remove_exclude_btn.setEnabled(row >= 0))
         self.remove_exclude_btn.clicked.connect(self._remove_exclude_folder)
@@ -2448,28 +2524,43 @@ class PreferencesDialog(_ConfigurationDialog):
         self._on_method_changed(0)
 
     def _import_settings(self):
-        from PySide6.QtWidgets import QCheckBox
+        from PySide6.QtWidgets import QCheckBox, QSizePolicy
         from core.model_review import LIMIT
 
-        group = QGroupBox("导入时智能识别")
-        form = QFormLayout(group)
-        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        group = QGroupBox(tr("导入时智能识别", "Smart recognition on import"))
+        form = QVBoxLayout(group)
         form.setSpacing(6)
-        self.smart_import = QCheckBox("扫描或拖入新论文、专利时自动纠错，只提示疑点")
-        form.addRow(self.smart_import)
-        self.import_ocr = QCheckBox("PaddleOCR · 发送首页图片")
-        self.import_model = QCheckBox("大模型 · 发送首页或 OCR 文字")
+        self.smart_import = QCheckBox(
+            tr(
+                "扫描或拖入新论文、专利时自动纠错，只提示疑点",
+                "Auto-correct new papers and patents. Flag uncertain details.",
+            )
+        )
+        form.addWidget(self.smart_import)
+        self.import_ocr = QCheckBox(tr("PaddleOCR · 发送首页图片", "PaddleOCR · Send the first page as an image"))
+        self.import_model = QCheckBox(tr("大模型 · 发送首页或 OCR 文字", "Language model · Send first-page text or OCR results"))
         self.ocr_target, self.model_target = QLabel(), QLabel()
         for option, target in ((self.import_ocr, self.ocr_target), (self.import_model, self.model_target)):
             target.setTextFormat(Qt.PlainText)
             target.setWordWrap(True)
-            form.addRow(option, target)
-        self.import_index = QCheckBox("用 DOI 补查 Crossref / OpenAlex（仅发送 DOI）")
-        form.addRow(self.import_index)
-        notice = QLabel("优先在本机识别，原有扫描的题录检索范围不变。勾选服务并保存后，导入时会按需自动发送，"
-                        f"取消勾选可关闭。图片或文字（最多 {LIMIT} 字符）可能含姓名、邮箱和摘要，服务可能收费。")
+            target.setIndent(24)
+            target.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            target.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            form.addWidget(option)
+            form.addWidget(target)
+        self.import_index = QCheckBox(
+            tr("用 DOI 补查 Crossref / OpenAlex（仅发送 DOI）", "Check Crossref and OpenAlex (DOI only)")
+        )
+        form.addWidget(self.import_index)
+        notice = QLabel(tr(
+            "优先在本机识别，原有扫描的题录检索范围不变。勾选服务并保存后，导入时会按需自动发送，"
+            f"取消勾选可关闭。图片或文字（最多 {LIMIT} 字符）可能含姓名、邮箱和摘要，服务可能收费。",
+            "Local recognition runs first. Existing metadata lookup settings still apply. "
+            "After saving, selected services receive data as needed on import. Clear a checkbox to opt out. "
+            f"Images or text (up to {LIMIT} characters) may include names, emails and abstracts. Charges may apply."
+        ))
         notice.setWordWrap(True)
-        form.addRow(notice)
+        form.addWidget(notice)
         self._import_targets = {}
         return group
 
@@ -2492,8 +2583,20 @@ class PreferencesDialog(_ConfigurationDialog):
             "api_key": self.api_key_edit.text(), "llm_model": self.model_name.text().strip(),
         })
         for key, option, label, url, missing in (
-            ("ocr", self.import_ocr, self.ocr_target, ocr[0] if ocr_ready else "", "请先配置在线 PaddleOCR"),
-            ("model", self.import_model, self.model_target, model["api_url"] if model else "", "请先配置大模型"),
+            (
+                "ocr",
+                self.import_ocr,
+                self.ocr_target,
+                ocr[0] if ocr_ready else "",
+                tr("请先配置在线 PaddleOCR", "Set up online PaddleOCR below first."),
+            ),
+            (
+                "model",
+                self.import_model,
+                self.model_target,
+                model["api_url"] if model else "",
+                tr("请先配置大模型", "Set up a language model below first."),
+            ),
         ):
             identity = target_id(url) if enabled and url else ""
             if not identity or self._import_targets.get(key) != identity:
@@ -2504,7 +2607,9 @@ class PreferencesDialog(_ConfigurationDialog):
             option.setAccessibleDescription(label.text())
 
     def _select_ocr_directory(self):
-        path = QFileDialog.getExistingDirectory(self, "选择中英文语言包目录", self.data_dir.text())
+        path = QFileDialog.getExistingDirectory(
+            self, tr("选择中英文语言包目录", "Choose Chinese and English Language Data"), self.data_dir.text()
+        )
         if path:
             self.data_dir.setText(path)
 
@@ -2546,25 +2651,54 @@ class PreferencesDialog(_ConfigurationDialog):
         self.ocr_url_edit.setReadOnly(self.ocr_url_edit.text() == JOB_URL)
         self.ocr_layout.setRowVisible(self.ocr_key_edit, cloud)
         if self.ocr_defaults and not self.ocr_url_edit.text():
-            self.ocr_url_edit.setPlaceholderText("留空沿用 config.py 中的地址和密钥")
-            self.ocr_key_edit.setPlaceholderText("已在 config.py 中配置")
+            self.ocr_url_edit.setPlaceholderText(
+                tr("留空沿用 config.py 中的地址和密钥", "Leave blank to use the URL and key from config.py")
+            )
+            self.ocr_key_edit.setPlaceholderText(tr("已在 config.py 中配置", "Configured in config.py"))
         else:
-            self.ocr_url_edit.setPlaceholderText("复制完整 API_URL，结尾为 /ocr 或 /layout-parsing")
+            self.ocr_url_edit.setPlaceholderText(
+                tr(
+                    "复制完整 API_URL，结尾为 /ocr 或 /layout-parsing",
+                    "Paste the full API_URL ending in /ocr or /layout-parsing",
+                )
+            )
             self.ocr_key_edit.setPlaceholderText(
-                "AI Studio TOKEN，无需输入 bearer 前缀" if jobs else "与该地址配套的 TOKEN，无需输入 token 前缀"
+                tr("AI Studio TOKEN，无需输入 bearer 前缀", "AI Studio TOKEN without the bearer prefix")
+                if jobs
+                else tr("与该地址配套的 TOKEN，无需输入 token 前缀", "Matching TOKEN without the token prefix")
             )
         self.ocr_examples_btn.setVisible(cloud)
         self.ocr_switch_btn.setVisible(cloud)
-        self.ocr_switch_btn.setText("改用同步接口" if jobs else "改用百度异步接口")
-        if not cloud:
-            self.ocr_hint.setText("在本机识别中文和英文，OCR 不上传页面。自动导入扫描件也会使用本地 OCR。")
-            return
-        hint = ("复杂版面可选 PaddleOCR-VL，证书文字可选 PP-OCRv6，分栏文档可选 PP-StructureV3。"
-                if jobs else "同步接口的模型由服务端指定。点击“改用百度异步接口”可选模型。")
-        self.ocr_hint.setText(
-            hint + "\n测试只发送示例图。点击在线 OCR 会发送附件首页图片，可能消耗额度。导入时自动发送需在上方单独勾选。"
+        self.ocr_switch_btn.setText(
+            tr("改用同步接口", "Use sync API") if jobs else tr("改用百度异步接口", "Use Baidu async API")
         )
-    
+        if not cloud:
+            self.ocr_hint.setText(
+                tr(
+                    "在本机识别中文和英文，OCR 不上传页面。自动导入扫描件也会使用本地 OCR。",
+                    "Local OCR reads Chinese and English without uploading pages. It also runs when importing scans.",
+                )
+            )
+            return
+        hint = (
+            tr(
+                "复杂版面可选 PaddleOCR-VL，证书文字可选 PP-OCRv6，分栏文档可选 PP-StructureV3。",
+                "Try PaddleOCR-VL for complex layouts, PP-OCRv6 for certificates or PP-StructureV3 for multiple columns.",
+            )
+            if jobs
+            else tr(
+                "同步接口的模型由服务端指定。点击“改用百度异步接口”可选模型。",
+                "The sync API uses the server’s model. Switch to the Baidu async API to choose one.",
+            )
+        )
+        self.ocr_hint.setText(
+            hint
+            + tr(
+                "\n测试只发送示例图。点击在线 OCR 会发送附件首页图片，可能消耗额度。导入时自动发送需在上方单独勾选。",
+                "\nTesting sends a sample image only. Online OCR sends an image of the first page and may use your quota. Enable automatic uploads separately above.",
+            )
+        )
+
     def _on_method_changed(self, index):
         self.llm_settings.setVisible(index == 1)
 
@@ -2574,16 +2708,21 @@ class PreferencesDialog(_ConfigurationDialog):
     def _save_exclusions(self, names):
         # 写入失败时列表和当前选择都保持不变。独立保存，不带上正在输入的密钥。
         if not _save_preferences(self, {"excluded_folders": names}):
-            self.exclude_notice.setText("保存失败，排除列表保持不变。")
+            self.exclude_notice.setText(tr("保存失败，排除列表保持不变。", "Could not save. The folder list is unchanged."))
             return False
         self._saved_exclusions = names
-        self.exclude_notice.setText("排除列表已保存，下次扫描生效。")
+        self.exclude_notice.setText(tr("排除列表已保存，下次扫描生效。", "Folder list saved. Changes apply to the next scan."))
         return True
     
     def _add_exclude_folder(self):
         """添加排除文件夹"""
         folder, ok = QInputDialog.getText(
-            self, "添加排除文件夹", "请输入相对于根目录的文件夹路径，例如 archive 或 backup/old。"
+            self,
+            tr("添加排除文件夹", "Exclude Folder"),
+            tr(
+                "请输入相对于根目录的文件夹路径，例如 archive 或 backup/old。",
+                "Enter a path relative to the scan folder, such as archive or backup/old.",
+            ),
         )
         if ok and folder.strip():
             folder = folder.strip().replace('\\', '/')
@@ -2665,7 +2804,11 @@ class PreferencesDialog(_ConfigurationDialog):
         config = configuration(dict(use_llm=True, api_url=api_url, api_key=api_key,
                                     llm_model=self.model_name.text().strip()))
         if not config or not api_url:
-            QMessageBox.warning(self, "警告", "请填写有效的 HTTPS 服务地址和 Key")
+            QMessageBox.warning(
+                self,
+                tr("警告", "Warning"),
+                tr("请填写有效的 HTTPS 服务地址和 Key", "Enter a valid HTTPS service URL and key."),
+            )
             return
         
         test_prompt = "Hello"
@@ -2686,11 +2829,27 @@ class PreferencesDialog(_ConfigurationDialog):
             response = requests.post(api_url, headers=headers, json=data, timeout=30, proxies=proxies,
                                      allow_redirects=False)
             if response.status_code == 200:
-                QMessageBox.information(self, "成功", "大模型服务连接成功。")
+                QMessageBox.information(
+                    self, tr("成功", "Success"), tr("大模型服务连接成功。", "Connected to the language model service.")
+                )
             else:
-                QMessageBox.critical(self, "错误", f"大模型服务返回 HTTP {response.status_code}，请核对配置。")
+                QMessageBox.critical(
+                    self,
+                    tr("错误", "Error"),
+                    tr(
+                        f"大模型服务返回 HTTP {response.status_code}，请核对配置。",
+                        f"The language model service returned HTTP {response.status_code}. Check your settings.",
+                    ),
+                )
         except Exception:
-            QMessageBox.critical(self, "错误", "无法连接大模型服务，请核对配置和网络。")
+            QMessageBox.critical(
+                self,
+                tr("错误", "Error"),
+                tr(
+                    "无法连接大模型服务，请核对配置和网络。",
+                    "Could not connect to the model service. Check your settings and network.",
+                ),
+            )
 
     def _cloud_settings(self):
         from core.ocr import JOB_URL, is_job_url
@@ -2705,14 +2864,14 @@ class PreferencesDialog(_ConfigurationDialog):
 
     def _test_ocr(self):
         from PySide6.QtCore import QThreadPool
-        from core.ocr import cloud_config_error, safe_test_failure
+        from core.ocr import cloud_config_error, display_ocr_message, safe_test_failure
 
         cloud = self.ocr_mode_combo.currentData() == "cloud"
         config = self._cloud_settings() if cloud else ()
         preferred = self.data_dir.text().strip()
         error = cloud_config_error(*config) if cloud else ""
         if error:
-            QMessageBox.warning(self, "无法测试", error)
+            QMessageBox.warning(self, tr("无法测试", "Cannot run test"), display_ocr_message(error))
             return
 
         def test():
@@ -2730,9 +2889,12 @@ class PreferencesDialog(_ConfigurationDialog):
                     text = cloud_ocr(image, *config).strip()
                     ok = bool(text) and not text.startswith("[OCR ")
                     if ok and len(config) == 3:
-                        message = f"{config[2]} 已完成异步任务并返回示例图文字。"
+                        message = tr(
+                            f"{config[2]} 已完成异步任务并返回示例图文字。",
+                            f"{config[2]} finished the job and returned text from the sample image.",
+                        )
                     elif not ok:
-                        message = safe_test_failure(text)
+                        message = display_ocr_message(safe_test_failure(text))
                 else:
                     from core.local_ocr import find_tessdata, test_engine
 
@@ -2746,23 +2908,38 @@ class PreferencesDialog(_ConfigurationDialog):
                 pass  # 关闭主窗口后 Qt 可能已经销毁了对话框。
 
         self.ocr_group.setEnabled(False)
-        self.ocr_test_btn.setText("等待任务…" if len(config) == 3 else "测试中…")
+        self.ocr_test_btn.setText(tr("等待任务…", "Waiting for job…") if len(config) == 3 else tr("测试中…", "Testing…"))
         QThreadPool.globalInstance().start(test)
 
     @Slot(bool, str)
     def _ocr_test_result(self, ok, reason):
         self.ocr_group.setEnabled(True)
-        self.ocr_test_btn.setText("测试 OCR")
+        self.ocr_test_btn.setText(tr("测试 OCR", "Test OCR"))
         if not self.isVisible():
             return
         cloud = self.ocr_mode_combo.currentData() == "cloud"
         if ok:
-            message = "在线 OCR 已识别示例图片。" if cloud else "本地 OCR 测试通过，可离线识别中英文。"
-            QMessageBox.information(self, "测试通过", reason or message)
+            message = (
+                tr("在线 OCR 已识别示例图片。", "Online OCR read the sample image.")
+                if cloud
+                else tr("本地 OCR 测试通过，可离线识别中英文。", "Local OCR can read Chinese and English offline.")
+            )
+            QMessageBox.information(self, tr("测试通过", "Test passed"), reason or message)
         elif cloud:
-            QMessageBox.warning(self, "在线测试失败", reason or "请检查服务地址、TOKEN 和网络连接。")
+            QMessageBox.warning(
+                self,
+                tr("在线测试失败", "Online test failed"),
+                reason or tr("请检查服务地址、TOKEN 和网络连接。", "Check the service URL, TOKEN and network."),
+            )
         else:
-            QMessageBox.warning(self, "本地测试失败", "请检查语言包目录，或清空目录后使用内置语言包。")
+            QMessageBox.warning(
+                self,
+                tr("本地测试失败", "Local test failed"),
+                tr(
+                    "请检查语言包目录，或清空目录后使用内置语言包。",
+                    "Check the language data folder or clear the field to use built-in data.",
+                ),
+            )
 
     def _configuration(self):
         engines = dict(self.engines)
@@ -2794,10 +2971,10 @@ class PreferencesDialog(_ConfigurationDialog):
         self._normalize_job_url()
         settings = self._configuration()
         if settings["ocr_engines"]["mode"] == "cloud":
-            from core.ocr import cloud_config_error
+            from core.ocr import cloud_config_error, display_ocr_message
             error = cloud_config_error(*self._cloud_settings())
             if error:
-                QMessageBox.warning(self, "设置未保存", error)
+                QMessageBox.warning(self, tr("设置未保存", "Settings not saved"), display_ocr_message(error))
                 return
         # 兼容直接填充列表的调用方。正常按钮已单独保存，不覆盖其他窗口的排除设置。
         if self._exclusions() != self._saved_exclusions:
@@ -2812,7 +2989,7 @@ class LiteratureSettingsDialog(QDialog):
     """文献设置对话框"""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("文献设置")
+        self.setWindowTitle(tr("文献设置", "Literature Settings"))
         self.setMinimumWidth(min(400, self.screen().availableGeometry().width() - 32))
         self._setup_ui()
         self._load_settings()
@@ -2823,24 +3000,24 @@ class LiteratureSettingsDialog(QDialog):
         layout.setSpacing(15)
         
         # BibKey生成模式设置
-        bibkey_group = QGroupBox("BibKey 生成设置")
+        bibkey_group = QGroupBox(tr("BibKey 生成设置", "Citation keys (BibKey)"))
         bibkey_layout = QFormLayout()
         bibkey_layout.setSpacing(10)
         
         self.bibkey_mode_combo = QComboBox()
-        self.bibkey_mode_combo.addItem("简短（作者、年份）", "short")
-        self.bibkey_mode_combo.addItem("中等（作者、年份、首个关键词）", "medium")
-        self.bibkey_mode_combo.addItem("完整（作者、年份、前三个关键词）", "long")
-        bibkey_layout.addRow("生成模式", self.bibkey_mode_combo)
+        self.bibkey_mode_combo.addItem(tr("简短（作者、年份）", "Short (author, year)"), "short")
+        self.bibkey_mode_combo.addItem(tr("中等（作者、年份、首个关键词）", "Medium (author, year, first keyword)"), "medium")
+        self.bibkey_mode_combo.addItem(tr("完整（作者、年份、前三个关键词）", "Full (author, year, first three keywords)"), "long")
+        bibkey_layout.addRow(tr("生成模式", "Format"), self.bibkey_mode_combo)
         
         bibkey_group.setLayout(bibkey_layout)
         layout.addWidget(bibkey_group)
         
         btn_layout = QHBoxLayout()
-        self.bibkey_status = QLabel("更改后自动保存。")
+        self.bibkey_status = QLabel(tr("更改后自动保存。", "Changes are saved automatically."))
         self.bibkey_status.setWordWrap(True)
         btn_layout.addWidget(self.bibkey_status, 1)
-        self.close_btn = QPushButton("关闭")
+        self.close_btn = QPushButton(tr("关闭", "Close"))
         self.close_btn.clicked.connect(self.accept)
         btn_layout.addWidget(self.close_btn)
         
@@ -2860,25 +3037,25 @@ class LiteratureSettingsDialog(QDialog):
         if not _save_preferences(self, {"bibkey_mode": bibkey_mode}):
             with QSignalBlocker(self.bibkey_mode_combo):
                 self.bibkey_mode_combo.setCurrentIndex(self._saved_mode_index)
-            self.bibkey_status.setText("未保存，已恢复原选项。")
+            self.bibkey_status.setText(tr("未保存，已恢复原选项。", "Could not save. Previous selection restored."))
             return
         
         # 应用BibKey模式到全局
         from core.extractor import set_bibkey_mode
         set_bibkey_mode(bibkey_mode)
         self._saved_mode_index = self.bibkey_mode_combo.currentIndex()
-        self.bibkey_status.setText("已保存。")
+        self.bibkey_status.setText(tr("已保存。", "Saved."))
 
 
 class ProxySettingsDialog(_ConfigurationDialog):
     """代理设置对话框"""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("代理设置")
+        self.setWindowTitle(tr("代理设置", "Proxy Settings"))
         self.setMinimumWidth(min(400, self.screen().availableGeometry().width() - 32))
         self._setup_ui()
         self._load_settings()
-        self._add_config_actions(self.layout(), "代理配置尚未保存。", (
+        self._add_config_actions(self.layout(), tr("代理配置尚未保存。", "Proxy settings have unsaved changes."), (
             self.proxy_enabled, self.proxy_host_edit, self.proxy_port_edit, self.proxy_type_combo,
         ))
     
@@ -2888,33 +3065,33 @@ class ProxySettingsDialog(_ConfigurationDialog):
         
         # 代理模式选择
         mode_layout = QHBoxLayout()
-        mode_layout.addWidget(QLabel("代理模式:"))
+        mode_layout.addWidget(QLabel(tr("代理模式:", "Proxy mode")))
         self.proxy_enabled = QComboBox()
-        self.proxy_enabled.addItems(["不使用代理", "使用代理"])
+        self.proxy_enabled.addItems([tr("不使用代理", "No proxy"), tr("使用代理", "Use proxy")])
         self.proxy_enabled.currentIndexChanged.connect(self._on_proxy_changed)
         mode_layout.addWidget(self.proxy_enabled)
         mode_layout.addStretch()
         layout.addLayout(mode_layout)
         
         # 代理详细设置
-        self.proxy_settings = QGroupBox("代理配置")
+        self.proxy_settings = QGroupBox(tr("代理配置", "Proxy configuration"))
         proxy_form = QFormLayout()
         proxy_form.setSpacing(10)
         
         self.proxy_host_edit = QLineEdit()
         self.proxy_host_edit.setPlaceholderText("127.0.0.1")
-        proxy_form.addRow("代理地址:", self.proxy_host_edit)
+        proxy_form.addRow(tr("代理地址:", "Host"), self.proxy_host_edit)
         
         self.proxy_port_edit = QLineEdit()
         self.proxy_port_edit.setPlaceholderText("1080")
         self.proxy_port_edit.setFixedWidth(100)
-        proxy_form.addRow("代理端口:", self.proxy_port_edit)
+        proxy_form.addRow(tr("代理端口:", "Port"), self.proxy_port_edit)
         
         self.proxy_type_combo = QComboBox()
         self.proxy_type_combo.addItems(["SOCKS5", "SOCKS4", "HTTP"])
-        proxy_form.addRow("代理类型:", self.proxy_type_combo)
+        proxy_form.addRow(tr("代理类型:", "Type"), self.proxy_type_combo)
         
-        self.proxy_test_btn = QPushButton("测试代理连接")
+        self.proxy_test_btn = QPushButton(tr("测试代理连接", "Test Proxy"))
         self.proxy_test_btn.clicked.connect(self._test_proxy)
         proxy_form.addRow("", self.proxy_test_btn)
         
@@ -2941,7 +3118,11 @@ class ProxySettingsDialog(_ConfigurationDialog):
         port = self.proxy_port_edit.text().strip()
         if re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535:
             return True
-        QMessageBox.warning(self, "端口无效", "请输入 1 至 65535 之间的整数。")
+        QMessageBox.warning(
+            self,
+            tr("端口无效", "Invalid port"),
+            tr("请输入 1 至 65535 之间的整数。", "Enter an integer from 1 to 65535."),
+        )
         self.proxy_port_edit.setFocus()
         self.proxy_port_edit.selectAll()
         return False
@@ -2958,20 +3139,33 @@ class ProxySettingsDialog(_ConfigurationDialog):
         
         try:
             self.proxy_test_btn.setEnabled(False)
-            self.proxy_test_btn.setText("测试中...")
+            self.proxy_test_btn.setText(tr("测试中...", "Testing…"))
             QApplication.processEvents()
             
             response = requests.get('https://httpbin.org/ip', proxies=proxies, timeout=10)
             if response.status_code == 200:
                 ip_info = response.json()
-                QMessageBox.information(self, "成功", f"代理连接成功！\n出口IP: {ip_info.get('origin', 'unknown')}")
+                QMessageBox.information(
+                    self,
+                    tr("成功", "Success"),
+                    tr(
+                        f"代理连接成功！\n出口IP: {ip_info.get('origin', 'unknown')}",
+                        f"Connected to the proxy.\nExternal IP address {ip_info.get('origin', 'unknown')}",
+                    ),
+                )
             else:
-                QMessageBox.warning(self, "警告", f"代理响应异常: {response.status_code}")
+                QMessageBox.warning(
+                    self,
+                    tr("警告", "Warning"),
+                    tr(f"代理响应异常: {response.status_code}", f"Unexpected proxy response ({response.status_code})."),
+                )
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"代理连接失败:\n{e}")
+            QMessageBox.critical(
+                self, tr("错误", "Error"), tr(f"代理连接失败:\n{e}", f"Could not connect to the proxy.\n{e}")
+            )
         finally:
             self.proxy_test_btn.setEnabled(True)
-            self.proxy_test_btn.setText("测试代理连接")
+            self.proxy_test_btn.setText(tr("测试代理连接", "Test Proxy"))
     
     def _configuration(self):
         return {
@@ -2999,7 +3193,7 @@ class JournalImpactDialog(QDialog):
     """期刊影响因子对话框"""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("期刊影响因子")
+        self.setWindowTitle(tr("期刊影响因子", "Journal impact factors"))
         self.resize(810, 420)
         self.setMinimumHeight(400)
         self._setup_ui()
@@ -3011,12 +3205,21 @@ class JournalImpactDialog(QDialog):
         
         self.stats_label = QLabel("")
         self.stats_label.setStyleSheet("color: gray; font-size: 12px;")
+        self.stats_label.setWordWrap(True)
         layout.addWidget(self.stats_label)
         
         self.table = QTableWidget()
         self.table.setColumnCount(5)
         self.table.setEditTriggers(QTableView.NoEditTriggers)
-        self.table.setHorizontalHeaderLabels(["期刊名称", "影响因子", "指标年度", "来源", "论文数"])
+        self.table.setHorizontalHeaderLabels(
+            [
+                tr("期刊名称", "Journal"),
+                tr("影响因子", "Impact factor"),
+                tr("指标年度", "Metric year"),
+                tr("来源", "Source"),
+                tr("论文数", "Papers"),
+            ]
+        )
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for column in range(1, 5):
             self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
@@ -3026,7 +3229,7 @@ class JournalImpactDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         
-        self.close_btn = QPushButton("关闭")
+        self.close_btn = QPushButton(tr("关闭", "Close"))
         self.close_btn.clicked.connect(self.accept)
         btn_layout.addWidget(self.close_btn)
         
@@ -3049,14 +3252,29 @@ class JournalImpactDialog(QDialog):
                 item.setToolTip(str(value))
                 self.table.setItem(row, column, item)
         total = sum(group["count"] for group in journals)
-        self.stats_label.setText(f"当前列表中有刊名的期刊论文共 {total} 篇，{len(journals)} 种期刊，按指标年度、来源和值分列。")
+        self.stats_label.setText(
+            tr(
+                f"当前列表中有刊名的期刊论文共 {total} 篇，{len(journals)} 种期刊，按指标年度、来源和值分列。",
+                f"Articles with a journal name {total}  ·  Journals {len(journals)}  ·  "
+                "Grouped by metric year, source and impact factor.",
+            )
+        )
+
+
+def _save_report(parent, name, lines):
+    path, _ = QFileDialog.getSaveFileName(parent, tr("保存Markdown", "Save Markdown"), name,
+                                          tr("Markdown 文件 (*.md)", "Markdown files (*.md)"))
+    if path:
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write("\n".join(lines))
+        QMessageBox.information(parent, tr("完成", "Done"), tr("Markdown 已导出", "Markdown exported."))
 
 
 class YearlyStatsDialog(QDialog):
     """年度发文统计对话框"""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("年度发文统计")
+        self.setWindowTitle(tr("年度发文统计", "Publications by year"))
         self.setMinimumWidth(600)
         self.setMinimumHeight(400)
         self._setup_ui()
@@ -3068,11 +3286,12 @@ class YearlyStatsDialog(QDialog):
         
         self.stats_label = QLabel("")
         self.stats_label.setStyleSheet("color: gray; font-size: 12px;")
+        self.stats_label.setWordWrap(True)
         layout.addWidget(self.stats_label)
         
         self.table = QTableWidget()
         self.table.setColumnCount(3)
-        self.table.setHorizontalHeaderLabels(["年份", "论文数", "占比"])
+        self.table.setHorizontalHeaderLabels([tr("年份", "Year"), tr("论文数", "Papers"), tr("占比", "Share")])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
@@ -3082,11 +3301,11 @@ class YearlyStatsDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         
-        self.export_btn = QPushButton("导出Markdown")
+        self.export_btn = QPushButton(tr("导出Markdown", "Export Markdown"))
         self.export_btn.clicked.connect(self._export_markdown)
         btn_layout.addWidget(self.export_btn)
         
-        self.close_btn = QPushButton("关闭")
+        self.close_btn = QPushButton(tr("关闭", "Close"))
         self.close_btn.clicked.connect(self.accept)
         btn_layout.addWidget(self.close_btn)
         
@@ -3101,7 +3320,7 @@ class YearlyStatsDialog(QDialog):
         try:
             papers = main_window.paper_model._data
             if not papers:
-                self.stats_label.setText("没有文献数据")
+                self.stats_label.setText(tr("没有文献数据", "No papers to display."))
                 return
             
             yearly_stats = {}
@@ -3122,35 +3341,40 @@ class YearlyStatsDialog(QDialog):
                 percentage = count / total * 100 if total > 0 else 0
                 self.table.setItem(row, 2, QTableWidgetItem(f"{percentage:.1f}%"))
             
-            self.stats_label.setText(f"共 {total} 篇文献，涵盖 {len(sorted_years)} 个年份")
+            self.stats_label.setText(
+                tr(
+                    f"共 {total} 篇文献，涵盖 {len(sorted_years)} 个年份",
+                    f"Papers with a known year {total}  ·  Years covered {len(sorted_years)}",
+                )
+            )
             self.yearly_data = sorted_years
             self.total = total
         
         except Exception as e:
-            self.stats_label.setText(f"加载失败: {e}")
+            self.stats_label.setText(tr(f"加载失败: {e}", f"Could not load data. {e}"))
     
     def _export_markdown(self):
         if not hasattr(self, 'yearly_data'):
             return
         
-        lines = ["# 年度发文统计\n", f"总计: {self.total} 篇文献\n\n", "| 年份 | 论文数 | 占比 |", "|-----|-------|-----|"]
+        lines = [
+            tr("# 年度发文统计\n", "# Publications by year\n"),
+            tr(f"总计: {self.total} 篇文献\n\n", f"Total papers · {self.total}\n\n"),
+            tr("| 年份 | 论文数 | 占比 |", "| Year | Papers | Share |"),
+            "|-----|-------|-----|",
+        ]
         for year, count in self.yearly_data:
             percentage = count / self.total * 100 if self.total > 0 else 0
             lines.append(f"| {year} | {count} | {percentage:.1f}% |")
         
-        content = "\n".join(lines)
-        path, _ = QFileDialog.getSaveFileName(self, "保存Markdown", "yearly_stats.md", "Markdown Files (*.md)")
-        if path:
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write(content)
-            QMessageBox.information(self, "完成", "Markdown 已导出")
+        _save_report(self, "yearly_stats.md", lines)
 
 
 class JournalDistributionDialog(QDialog):
     """期刊分布统计对话框"""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("期刊分布统计")
+        self.setWindowTitle(tr("期刊分布统计", "Papers by journal"))
         self.resize(840, 450)
         self.setMinimumHeight(400)
         self._setup_ui()
@@ -3162,12 +3386,20 @@ class JournalDistributionDialog(QDialog):
         
         self.stats_label = QLabel("")
         self.stats_label.setStyleSheet("color: gray; font-size: 12px;")
+        self.stats_label.setWordWrap(True)
         layout.addWidget(self.stats_label)
         
         self.table = QTableWidget()
         self.table.setColumnCount(4)
         self.table.setEditTriggers(QTableView.NoEditTriggers)
-        self.table.setHorizontalHeaderLabels(["期刊名称", "论文数", "占比", "影响因子（指标年度 · 来源）"])
+        self.table.setHorizontalHeaderLabels(
+            [
+                tr("期刊名称", "Journal"),
+                tr("论文数", "Papers"),
+                tr("占比", "Share"),
+                tr("影响因子（指标年度 · 来源）", "Impact factor (year · source)"),
+            ]
+        )
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -3178,11 +3410,11 @@ class JournalDistributionDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         
-        self.export_btn = QPushButton("导出Markdown")
+        self.export_btn = QPushButton(tr("导出Markdown", "Export Markdown"))
         self.export_btn.clicked.connect(self._export_markdown)
         btn_layout.addWidget(self.export_btn)
         
-        self.close_btn = QPushButton("关闭")
+        self.close_btn = QPushButton(tr("关闭", "Close"))
         self.close_btn.clicked.connect(self.accept)
         btn_layout.addWidget(self.close_btn)
         
@@ -3206,7 +3438,12 @@ class JournalDistributionDialog(QDialog):
                 item.setToolTip(value)
                 self.table.setItem(row, column, item)
         self.table.resizeRowsToContents()
-        self.stats_label.setText(f"当前列表中有刊名的期刊论文共 {self.total} 篇，{len(journals)} 种期刊。")
+        self.stats_label.setText(
+            tr(
+                f"当前列表中有刊名的期刊论文共 {self.total} 篇，{len(journals)} 种期刊。",
+                f"Articles with a journal name {self.total}  ·  Journals {len(journals)}",
+            )
+        )
         self.export_btn.setEnabled(bool(journals))
 
     def _export_markdown(self):
@@ -3216,24 +3453,26 @@ class JournalDistributionDialog(QDialog):
         def cell(text):
             return re.sub(r"([\\|<>\[\]])", r"\\\1", text).replace("\n", "<br>")
 
-        lines = ["# 期刊分布统计\n", f"共 {self.total} 篇有刊名的期刊论文\n",
-                 "| 期刊 | 论文数 | 占比 | 影响因子（指标年度 · 来源） |", "|-----|-------|-----|-----|"]
+        lines = [
+            tr("# 期刊分布统计\n", "# Papers by journal\n"),
+            tr(f"共 {self.total} 篇有刊名的期刊论文\n", f"Papers with a journal name · {self.total}\n"),
+            tr(
+                "| 期刊 | 论文数 | 占比 | 影响因子（指标年度 · 来源） |",
+                "| Journal | Papers | Share | Impact factor (year · source) |",
+            ),
+            "|-----|-------|-----|-----|",
+        ]
         for row in self.journal_data:
             lines.append("| " + " | ".join(cell(text) for text in row) + " |")
 
-        content = "\n".join(lines)
-        path, _ = QFileDialog.getSaveFileName(self, "保存Markdown", "journal_distribution.md", "Markdown Files (*.md)")
-        if path:
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write(content)
-            QMessageBox.information(self, "完成", "Markdown 已导出")
+        _save_report(self, "journal_distribution.md", lines)
 
 
 class TypeDistributionDialog(QDialog):
     """类型分布统计对话框"""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("类型分布统计")
+        self.setWindowTitle(tr("类型分布统计", "Research outputs by type"))
         self.setMinimumWidth(600)
         self.setMinimumHeight(450)
         self._setup_ui()
@@ -3245,6 +3484,7 @@ class TypeDistributionDialog(QDialog):
         
         self.stats_label = QLabel("")
         self.stats_label.setStyleSheet("font-size: 16px; font-weight: bold;")
+        self.stats_label.setWordWrap(True)
         layout.addWidget(self.stats_label)
         
         self.chart_frame = QFrame()
@@ -3255,11 +3495,11 @@ class TypeDistributionDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         
-        self.export_btn = QPushButton("导出Markdown")
+        self.export_btn = QPushButton(tr("导出Markdown", "Export Markdown"))
         self.export_btn.clicked.connect(self._export_markdown)
         btn_layout.addWidget(self.export_btn)
         
-        self.close_btn = QPushButton("关闭")
+        self.close_btn = QPushButton(tr("关闭", "Close"))
         self.close_btn.clicked.connect(self.accept)
         btn_layout.addWidget(self.close_btn)
         
@@ -3280,14 +3520,20 @@ class TypeDistributionDialog(QDialog):
             self.patent_count = len(patents)
             self.software_count = len(softwares)
             
-            self.stats_label.setText(f"论文: {self.paper_count} 篇 | 专利: {self.patent_count} 项 | 软著: {self.software_count} 个")
+            self.stats_label.setText(
+                tr(
+                    f"论文: {self.paper_count} 篇 | 专利: {self.patent_count} 项 | 软著: {self.software_count} 个",
+                    f"Papers {self.paper_count}  |  Patents {self.patent_count}  |  "
+                    f"Software copyrights {self.software_count}",
+                )
+            )
             
             self._draw_pie_chart()
         
         except Exception as e:
             import traceback
             traceback.print_exc()
-            self.stats_label.setText(f"加载失败: {e}")
+            self.stats_label.setText(tr(f"加载失败: {e}", f"Could not load data. {e}"))
     
     def _draw_pie_chart(self):
         from ui.type_chart import TypeChart
@@ -3301,23 +3547,33 @@ class TypeDistributionDialog(QDialog):
     def _export_markdown(self):
         total = self.paper_count + self.patent_count + self.software_count
         
-        lines = ["# 类型分布统计\n\n"]
+        lines = [tr("# 类型分布统计\n\n", "# Research outputs by type\n\n")]
         if total > 0:
-            lines.append(f"- 论文: {self.paper_count} 篇 ({self.paper_count/total*100:.1f}%)")
-            lines.append(f"- 专利: {self.patent_count} 项 ({self.patent_count/total*100:.1f}%)")
-            lines.append(f"- 软著: {self.software_count} 个 ({self.software_count/total*100:.1f}%)")
-            lines.append(f"\n总计: {total}")
+            lines.append(
+                tr(
+                    f"- 论文: {self.paper_count} 篇 ({self.paper_count / total * 100:.1f}%)",
+                    f"- Papers {self.paper_count} ({self.paper_count / total * 100:.1f}%)",
+                )
+            )
+            lines.append(
+                tr(
+                    f"- 专利: {self.patent_count} 项 ({self.patent_count / total * 100:.1f}%)",
+                    f"- Patents {self.patent_count} ({self.patent_count / total * 100:.1f}%)",
+                )
+            )
+            lines.append(
+                tr(
+                    f"- 软著: {self.software_count} 个 ({self.software_count / total * 100:.1f}%)",
+                    f"- Software copyrights {self.software_count} ({self.software_count / total * 100:.1f}%)",
+                )
+            )
+            lines.append(tr(f"\n总计: {total}", f"\nTotal · {total}"))
         else:
-            lines.append("- 论文: 0 篇")
-            lines.append("- 专利: 0 项")
-            lines.append("- 软著: 0 个")
+            lines.append(tr("- 论文: 0 篇", "- Papers 0"))
+            lines.append(tr("- 专利: 0 项", "- Patents 0"))
+            lines.append(tr("- 软著: 0 个", "- Software copyrights 0"))
         
-        content = "\n".join(lines)
-        path, _ = QFileDialog.getSaveFileName(self, "保存Markdown", "type_distribution.md", "Markdown Files (*.md)")
-        if path:
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write(content)
-            QMessageBox.information(self, "完成", "Markdown 已导出")
+        _save_report(self, "type_distribution.md", lines)
 
 
 class FulltextSearchDialog(QDialog):
@@ -3326,7 +3582,7 @@ class FulltextSearchDialog(QDialog):
         super().__init__(parent)
         self.db = db
         self.root_dir = root_dir
-        self.setWindowTitle("全文搜索")
+        self.setWindowTitle(tr("全文搜索", "Full-text search"))
         self.setMinimumWidth(800)
         self.setMinimumHeight(500)
         self._setup_ui()
@@ -3338,11 +3594,11 @@ class FulltextSearchDialog(QDialog):
         
         search_layout = QHBoxLayout()
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("输入搜索关键词...")
+        self.search_input.setPlaceholderText(tr("输入搜索关键词...", "Enter search terms…"))
         self.search_input.returnPressed.connect(self._do_search)
         search_layout.addWidget(self.search_input)
         
-        self.search_btn = QPushButton("搜索")
+        self.search_btn = QPushButton(tr("搜索", "Search"))
         self.search_btn.clicked.connect(self._do_search)
         search_layout.addWidget(self.search_btn)
         
@@ -3350,11 +3606,20 @@ class FulltextSearchDialog(QDialog):
         
         self.stats_label = QLabel("")
         self.stats_label.setStyleSheet("color: gray; font-size: 11px;")
+        self.stats_label.setWordWrap(True)
         layout.addWidget(self.stats_label)
         
         self.result_table = QTableWidget()
         self.result_table.setColumnCount(5)
-        self.result_table.setHorizontalHeaderLabels(["标题", "作者", "年份", "PDF 附件", "匹配内容"])
+        self.result_table.setHorizontalHeaderLabels(
+            [
+                tr("标题", "Title"),
+                tr("作者", "Authors"),
+                tr("年份", "Year"),
+                tr("PDF 附件", "PDF attachment"),
+                tr("匹配内容", "Matching text"),
+            ]
+        )
         self.result_table.horizontalHeader().setStretchLastSection(True)
         self.result_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.result_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -3368,7 +3633,7 @@ class FulltextSearchDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         
-        self.close_btn = QPushButton("关闭")
+        self.close_btn = QPushButton(tr("关闭", "Close"))
         self.close_btn.clicked.connect(self.accept)
         btn_layout.addWidget(self.close_btn)
         
@@ -3377,14 +3642,19 @@ class FulltextSearchDialog(QDialog):
     
     def _update_stats(self):
         stats = self.db.get_fulltext_stats()
-        self.stats_label.setText(f"全文索引: {stats['indexed']}/{stats['total']} 个文件")
+        self.stats_label.setText(
+            tr(
+                f"全文索引: {stats['indexed']}/{stats['total']} 个文件",
+                f"Full-text index · {stats['indexed']}/{stats['total']} files",
+            )
+        )
     
     def _do_search(self):
         keyword = self.search_input.text().strip()
         if not keyword:
             return
         
-        self.search_btn.setText("搜索中...")
+        self.search_btn.setText(tr("搜索中...", "Searching…"))
         self.search_btn.setEnabled(False)
         QApplication.processEvents()
         
@@ -3393,7 +3663,11 @@ class FulltextSearchDialog(QDialog):
             self.result_table.setRowCount(len(results))
             
             for i, r in enumerate(results):
-                title_item = QTableWidgetItem((r.get("title") or "无标题") if r.get("id") is not None else "未关联论文")
+                title_item = QTableWidgetItem(
+                    (r.get("title") or tr("无标题", "Untitled"))
+                    if r.get("id") is not None
+                    else tr("未关联论文", "No linked paper")
+                )
                 self.result_table.setItem(i, 0, title_item)
                 
                 authors_item = QTableWidgetItem(r.get('authors') or '')
@@ -3426,9 +3700,9 @@ class FulltextSearchDialog(QDialog):
                 
                 self.result_table.item(i, 0).setData(Qt.UserRole, r.get('rel_path'))
             
-            self.stats_label.setText(f"找到 {len(results)} 个结果")
+            self.stats_label.setText(tr(f"找到 {len(results)} 个结果", f"Search results · {len(results)}"))
         finally:
-            self.search_btn.setText("搜索")
+            self.search_btn.setText(tr("搜索", "Search"))
             self.search_btn.setEnabled(True)
     
     def _open_file(self, index):
@@ -3456,7 +3730,7 @@ class PaperDetailViewDialog(QDialog):
         self._timer.setSingleShot(True)
         self._timer.setInterval(700)
         self._timer.timeout.connect(self._save_current)
-        self.setWindowTitle("论文详情")
+        self.setWindowTitle(tr("论文详情", "Paper details"))
         self.setMinimumWidth(900)
         self.setMinimumHeight(600)
         self._setup_ui()
@@ -3478,7 +3752,7 @@ class PaperDetailViewDialog(QDialog):
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 0, 0)
         
-        left_layout.addWidget(QLabel("论文列表:"))
+        left_layout.addWidget(QLabel(tr("论文列表:", "Papers")))
         
         self.paper_list = QListWidget()
         self.paper_list.setMinimumWidth(300)
@@ -3495,11 +3769,11 @@ class PaperDetailViewDialog(QDialog):
         right_layout.setSpacing(10)
         
         # 摘要区域
-        abstract_group = QGroupBox("摘要")
+        abstract_group = QGroupBox(tr("摘要", "Abstract"))
         abstract_layout = QVBoxLayout()
         
         abstract_btn_layout = QHBoxLayout()
-        self.extract_abstract_btn = QPushButton("从PDF提取")
+        self.extract_abstract_btn = QPushButton(tr("从PDF提取", "Extract from PDF"))
         self.extract_abstract_btn.setAutoDefault(False)
         self.extract_abstract_btn.clicked.connect(self._extract_abstract)
         abstract_btn_layout.addWidget(self.extract_abstract_btn)
@@ -3507,7 +3781,9 @@ class PaperDetailViewDialog(QDialog):
         abstract_layout.addLayout(abstract_btn_layout)
         
         self.abstract_edit = QTextEdit()
-        self.abstract_edit.setPlaceholderText("论文摘要（可从PDF提取或手动编辑）")
+        self.abstract_edit.setPlaceholderText(
+            tr("论文摘要（可从PDF提取或手动编辑）", "Extract an abstract from the PDF or enter it here.")
+        )
         self.abstract_edit.setMinimumHeight(150)
         abstract_layout.addWidget(self.abstract_edit)
         
@@ -3515,11 +3791,11 @@ class PaperDetailViewDialog(QDialog):
         right_layout.addWidget(abstract_group)
         
         # 笔记区域
-        notes_group = QGroupBox("笔记")
+        notes_group = QGroupBox(tr("笔记", "Notes"))
         notes_layout = QVBoxLayout()
         
         self.notes_edit = QTextEdit()
-        self.notes_edit.setPlaceholderText("在此添加您的笔记...")
+        self.notes_edit.setPlaceholderText(tr("在此添加您的笔记...", "Add your notes here…"))
         self.notes_edit.setMinimumHeight(150)
         notes_layout.addWidget(self.notes_edit)
         
@@ -3530,18 +3806,20 @@ class PaperDetailViewDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         
-        self.discard_btn = QPushButton("放弃未保存的修改并关闭…")
+        self.discard_btn = QPushButton(tr("放弃未保存的修改并关闭…", "Discard changes and close…"))
         self.discard_btn.setAutoDefault(False)
         self.discard_btn.clicked.connect(self._discard_and_close)
         self.discard_btn.hide()
         btn_layout.addWidget(self.discard_btn)
 
-        self.save_btn = QPushButton(f"重试保存 ({_key_text('Ctrl+S')})")
+        self.save_btn = QPushButton(
+            tr(f"重试保存 ({_key_text('Ctrl+S')})", f"Retry save ({_key_text('Ctrl+S')})")
+        )
         self.save_btn.clicked.connect(self._save_current)
         self.save_btn.hide()
         btn_layout.addWidget(self.save_btn)
         
-        self.close_btn = QPushButton("关闭")
+        self.close_btn = QPushButton(tr("关闭", "Close"))
         self.close_btn.clicked.connect(self.accept)
         btn_layout.addWidget(self.close_btn)
         
@@ -3559,8 +3837,8 @@ class PaperDetailViewDialog(QDialog):
     def _load_papers(self):
         self.paper_list.clear()
         for i, paper in enumerate(self.papers):
-            title = paper.get('title') or '(无标题)'
-            authors = paper.get('authors') or '(无作者)'
+            title = paper.get('title') or tr('(无标题)', '(Untitled)')
+            authors = paper.get('authors') or tr('(无作者)', '(No authors)')
             # 截断过长的标题和作者
             if len(title) > 50:
                 title = title[:47] + '...'
@@ -3593,7 +3871,7 @@ class PaperDetailViewDialog(QDialog):
             self.notes_edit.setPlainText(self.current_paper.get('notes') or '')
         self._baseline = self._values()
         self.status_label.setStyleSheet("")
-        self.status_label.setText("摘要和笔记会自动保存")
+        self.status_label.setText(tr("摘要和笔记会自动保存", "Abstracts and notes are saved automatically."))
     
     def _open_paper_pdf(self, item):
         """双击打开论文PDF"""
@@ -3604,7 +3882,7 @@ class PaperDetailViewDialog(QDialog):
         paper = self.papers[row]
         file_path = paper.get('file_path')
         if not file_path:
-            self.status_label.setText("无PDF文件")
+            self.status_label.setText(tr("无PDF文件", "No PDF attached."))
             self.status_label.setStyleSheet("color: orange;")
             return
         
@@ -3616,22 +3894,22 @@ class PaperDetailViewDialog(QDialog):
         
         file_path = self.current_paper.get('file_path')
         if not file_path:
-            self.status_label.setText("无PDF文件")
+            self.status_label.setText(tr("无PDF文件", "No PDF attached."))
             self.status_label.setStyleSheet("color: orange;")
             return
         
         target = attachment_path(self.root_dir, file_path)
         if target is None:
-            self.status_label.setText("请先到文献库检查中重新定位附件")
+            self.status_label.setText(tr("请先到文献库检查中重新定位附件", "Relink the attachment in Library check first."))
             return
         abs_path = str(target)
         if not os.path.exists(abs_path):
-            self.status_label.setText(f"文件不存在: {abs_path}")
+            self.status_label.setText(tr(f"文件不存在: {abs_path}", f"File not found. {abs_path}"))
             self.status_label.setStyleSheet("color: red;")
             return
         
         self.extract_abstract_btn.setEnabled(False)
-        self.extract_abstract_btn.setText("提取中...")
+        self.extract_abstract_btn.setText(tr("提取中...", "Extracting…"))
         self.extract_abstract_btn.repaint()
         
         try:
@@ -3674,13 +3952,20 @@ class PaperDetailViewDialog(QDialog):
                         abstract = None
             
             if not abstract:
-                self.status_label.setText("未找到明确摘要，原内容已保留。")
+                self.status_label.setText(
+                    tr(
+                        "未找到明确摘要，原内容已保留。",
+                        "No clear abstract found. The original text is unchanged.",
+                    )
+                )
                 return
             existing = self.abstract_edit.toPlainText()
             if existing == abstract:
                 return
             if existing and QMessageBox.question(
-                self, "替换摘要", "是否用从 PDF 提取的摘要替换现有内容？替换后将自动保存。",
+                self, tr("替换摘要", "Replace abstract"),
+                tr("是否用从 PDF 提取的摘要替换现有内容？替换后将自动保存。",
+                   "Replace the current abstract with the PDF text? The change will be saved automatically."),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             ) != QMessageBox.Yes:
                 return
@@ -3688,11 +3973,11 @@ class PaperDetailViewDialog(QDialog):
             self.abstract_edit.insertPlainText(abstract)
         
         except Exception as e:
-            self.status_label.setText(f"提取失败: {e}")
+            self.status_label.setText(tr(f"提取失败: {e}", f"Extraction failed. {e}"))
             self.status_label.setStyleSheet("color: red;")
         finally:
             self.extract_abstract_btn.setEnabled(True)
-            self.extract_abstract_btn.setText("从PDF提取")
+            self.extract_abstract_btn.setText(tr("从PDF提取", "Extract from PDF"))
     
     def _values(self):
         return {"abstract": self.abstract_edit.toPlainText(), "notes": self.notes_edit.toPlainText()}
@@ -3700,7 +3985,7 @@ class PaperDetailViewDialog(QDialog):
     def _schedule_save(self):
         self._timer.start()
         self.status_label.setStyleSheet("")
-        self.status_label.setText("正在编辑，稍后自动保存")
+        self.status_label.setText(tr("正在编辑，稍后自动保存", "Editing. Changes will be saved automatically."))
 
     def _save_current(self):
         from db.paper_notes import save_paper_notes
@@ -3713,16 +3998,22 @@ class PaperDetailViewDialog(QDialog):
         try:
             if changes:
                 if getattr(self.parentWidget(), "db", self.db) is not self.db:
-                    raise ValueError("文献库已切换，请重新打开论文详情。")
+                    raise ValueError(tr("文献库已切换，请重新打开论文详情。",
+                                        "The library has changed. Reopen the paper details."))
                 save_paper_notes(self.db, self.library, self.current_paper, changes)
         except (OSError, sqlite3.Error, ValueError) as exc:
-            self.status_label.setText(f"未保存，草稿仍在编辑框中。{exc} 请重试或先复制草稿再关闭。")
+            self.status_label.setText(
+                tr(
+                    f"未保存，草稿仍在编辑框中。{exc} 请重试或先复制草稿再关闭。",
+                    f"Your changes are unsaved. {exc} Retry or copy the draft before closing.",
+                )
+            )
             self.save_btn.show()
             self.discard_btn.show()
             return False
         self.current_paper.update(changes)
         self._baseline = values
-        self.status_label.setText("已保存")
+        self.status_label.setText(tr("已保存", "Saved"))
         self.save_btn.hide()
         self.discard_btn.hide()
         return True
@@ -3735,7 +4026,9 @@ class PaperDetailViewDialog(QDialog):
         pending = self._timer.isActive()
         self._timer.stop()
         if QMessageBox.question(
-            self, "放弃修改", "未保存的摘要或笔记会丢失，确定放弃并关闭吗？",
+            self, tr("放弃修改", "Discard changes"),
+            tr("未保存的摘要或笔记会丢失，确定放弃并关闭吗？",
+               "Discard unsaved changes to the abstract and notes and close?"),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         ) == QMessageBox.Yes:
             super().done(QDialog.Rejected)

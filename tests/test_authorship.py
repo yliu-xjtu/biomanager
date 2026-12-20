@@ -10,9 +10,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import fitz
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMessageBox
 
-from core import settings
+from core import i18n, settings
 from core.authorship import (
     REVIEW,
     Decision,
@@ -53,8 +53,8 @@ class AuthorshipTests(unittest.TestCase):
         self.paper["sha256"] = compute_sha256(path)
         return path
 
-    def dialog(self, *rows):
-        dlg = AuthorshipDialog(None, self.db, rows)
+    def dialog(self, *rows, **scopes):
+        dlg = AuthorshipDialog(None, self.db, rows, **scopes)
         self.addCleanup(dlg.deleteLater)
         dlg.show()
         self.app.processEvents()
@@ -75,6 +75,85 @@ class AuthorshipTests(unittest.TestCase):
                                 ("Wang, L.", None), ("王林; Lin Wang", REVIEW), (None, None)]:
             with self.subTest(names=names):
                 self.assertEqual(position({"authors": names}, self.profile.aliases), expected)
+
+    def test_profile_examples_multiple_names_and_addresses(self):
+        profile = Profile("李明；Li, Ming", "ming@example.org；li@example.edu, ming@work.com，me@example.org")
+        profile.validate()
+        self.assertEqual(position({"authors": "Ming Li; Jane Doe"}, profile.aliases), 1)
+        self.assertEqual(position({"authors": "张三；李明"}, profile.aliases), 2)
+        for address in ("ming@example.org", "li@example.edu", "ming@work.com", "me@example.org"):
+            self.assertTrue(evidence(f"Corresponding author: {address}", profile))
+        for invalid in ("，", "ming@example.org,broken"):
+            with self.assertRaises(ValueError):
+                Profile(profile.names, invalid).validate()
+        dlg = self.dialog(self.paper)
+        hints = [label.text() for label in dlg.findChildren(QLabel) if label.isVisible()]
+        self.assertTrue(any("李明" in text and "Ming Li" in text and "Li, Ming" in text for text in hints))
+        self.assertTrue(any(text.count("@") == 2 for text in hints))
+        self.assertGreater(dlg.names.width(), dlg.width() / 2)
+        self.assertGreater(dlg.emails.width(), dlg.width() / 2)
+        dlg.names.setText("Wang, Lin")
+        QTest.qWait(350)
+        self.assertEqual(dlg.table.item(0, 1).text(), "2")
+
+    def test_local_check_and_edits_survive_switches_and_save_across_scopes(self):
+        self.profile.save()
+        self.pdf("Corresponding author: Lin Wang")
+        other = self.paper | {"id": 18, "authors": "王林; 张三"}
+        dlg = self.dialog(self.paper, other, filtered=[other], selected=[self.paper])
+        self.assertEqual(dlg.scope.currentIndex(), 0)
+        self.assertEqual(dlg.table.rowCount(), 2)
+        self.assertIn("第一作者 1 篇", dlg.summary.text())
+        self.assertIn("通讯待确认 2 篇", dlg.summary.text())
+        dlg.scope.setCurrentIndex(2)
+        self.check(dlg)
+        self.assertEqual(dlg.rows, [self.paper])
+        self.assertIn("通讯作者 1 篇", dlg.summary.text())
+        dlg.scope.setCurrentIndex(1)
+        self.assertEqual(dlg.rows, [other])
+        self.assertEqual(dlg.table.item(0, 2).text(), "未确认")
+        dlg.contact.setCurrentIndex(2)
+        dlg.scope.setCurrentIndex(0)
+        self.assertIn("通讯待确认 0 篇", dlg.summary.text())
+        self.assertEqual([dlg.table.item(i, 2).text() for i in range(2)], ["是", "否"])
+        dlg.scope.setCurrentIndex(1)
+        self.assertEqual(read_cache(self.db), {})
+        dlg.accept()
+        self.assertEqual(authorship_map(self.db, [self.paper, other]), {17: (2, "是"), 18: (1, "否")})
+
+    def test_empty_scope_and_cancel_do_not_discard_existing_decision(self):
+        self.profile.save()
+        key = key_for(self.paper, self.profile)
+        original = {key: Decision(contact="是")}
+        save_cache(self.db, {}, original)
+        dlg = self.dialog(self.paper, filtered=[], selected=[])
+        dlg.contact.setCurrentIndex(2)
+        dlg.scope.setCurrentIndex(2)
+        self.assertFalse(dlg.check.isEnabled())
+        self.assertFalse(dlg.contact.isEnabled())
+        dlg.scope.setCurrentIndex(0)
+        self.assertEqual(dlg.contact.currentData(), "否")
+        dlg.reject()
+        self.assertEqual(read_cache(self.db), original)
+
+    def test_english_uses_original_cache_and_keeps_storage_language_independent(self):
+        self.profile.save()
+        self.pdf("Corresponding author: Lin Wang")
+        self.addCleanup(i18n.set_language, i18n.language())
+        i18n.set_language("en")
+        dlg = self.dialog(self.paper)
+        self.assertIn("All papers", dlg.scope.currentText())
+        self.assertEqual(dlg.table.item(0, 2).text(), "Unknown")
+        self.check(dlg)
+        self.assertIn("Corresponding 1", dlg.summary.text())
+        self.assertIn("Name matches", dlg.table.item(0, 3).text())
+        dlg.contact.setCurrentIndex(2)
+        self.assertEqual(dlg.table.item(0, 2).text(), "No")
+        dlg.accept()
+        key = key_for(self.paper, self.profile)
+        self.assertEqual(read_cache(self.db)[key], Decision(contact="否", evidence="通讯作者标注匹配姓名"))
+        i18n.set_language("zh")
+        self.assertEqual(self.dialog(self.paper).table.item(0, 2).text(), "否")
 
     def test_unrelated_emails_and_symbols_are_insufficient(self):
         for text in ("王林*，李明", "Corresponding author: Lin Wangyu", "通讯作者：王林杰",
@@ -186,6 +265,8 @@ class AuthorshipTests(unittest.TestCase):
             dlg.reject()
             self.assertTrue(dlg.isVisible())
             self.assertFalse(dlg.buttons.isEnabled())
+            self.assertFalse(dlg.scope.isEnabled())
+            self.assertFalse(dlg.contact.isEnabled())
             resume.set()
             for _ in range(100):
                 if dlg.worker is None:
@@ -194,6 +275,7 @@ class AuthorshipTests(unittest.TestCase):
             self.assertIsNone(dlg.worker)
             inspect.assert_called_once()
         self.assertTrue(dlg.buttons.isEnabled())
+        self.assertTrue(dlg.scope.isEnabled())
         dlg.reject()
         self.assertEqual(read_cache(self.db), {})
 
@@ -202,7 +284,7 @@ class AuthorshipTests(unittest.TestCase):
         db = Database(str(self.db))
         first = db.upsert_paper(title="论文一", authors="王林; 张三")
         second = db.upsert_paper(title="论文二", authors="Pat Yu; Wang, Lin")
-        db.upsert_paper(title="第三项", authors="Li Wang; He Zhang")
+        third = db.upsert_paper(title="第三项", authors="Li Wang; He Zhang")
         w = MainWindow(db, db.db_path)
         self.addCleanup(w.deleteLater)
         self.addCleanup(w.close)
@@ -214,6 +296,8 @@ class AuthorshipTests(unittest.TestCase):
         w.search_edit.setText("论文")
 
         def configure(dlg):
+            self.assertEqual({row["id"] for row in dlg.rows}, {first, second, third})
+            dlg.scope.setCurrentIndex(1)
             self.assertEqual({row["id"] for row in dlg.rows}, {first, second})
             dlg.names.setText(self.profile.names)
             dlg.names.editingFinished.emit()
@@ -230,9 +314,15 @@ class AuthorshipTests(unittest.TestCase):
         self.assertEqual([header.visualIndex(i) for i in indices], [start + 1, start + 2])
         table.selectRow(0)
         scopes = []
-        with patch.object(AuthorshipDialog, "exec", lambda dlg: scopes.append(dlg.rows)):
+
+        def open_scope(dlg):
+            self.assertEqual({row["id"] for row in dlg.rows}, {first, second, third})
+            dlg.scope.setCurrentIndex(2)
+            scopes.append([r["id"] for r in dlg.rows])
+
+        with patch.object(AuthorshipDialog, "exec", open_scope):
             w._authorship()
-            self.assertEqual(scopes, [model._data[:1]])
+            self.assertEqual(scopes, [[model._data[0]["id"]]])
         w._reset_filters()
         for status, record in (("第一作者", first), ("通讯作者", second)):
             w.state_filter.setCurrentText(status)
@@ -245,6 +335,13 @@ class AuthorshipTests(unittest.TestCase):
         w._switch_database(other.db_path)
         self.assertEqual(w.db_path, other.db_path)
         self.assertFalse(model.authorship.get(second, (None, ""))[1])
+
+        def from_other_tab(dlg):
+            self.assertEqual(dlg.scope.count(), 1)
+            self.assertEqual(len(dlg.rows), 2)
+
+        with patch.object(AuthorshipDialog, "exec", from_other_tab):
+            w._authorship()
         w.tab_widget.setCurrentIndex(0)
         self.assertEqual(model.authorship[second], (2, ""))
         w.state_filter.setCurrentText("通讯作者")

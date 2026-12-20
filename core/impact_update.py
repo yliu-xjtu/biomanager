@@ -2,6 +2,8 @@
 import csv
 import io
 import re
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
 from itertools import islice
@@ -11,6 +13,7 @@ from zipfile import BadZipFile, ZipFile
 from zlib import error as CompressionError
 
 from core import settings
+from core.i18n import tr
 from core.journal_if_database import get_impact_factor_from_db, normalize_journal_name
 from core.names import normalize_venue
 from core.paper_kind import paper_entry
@@ -18,6 +21,10 @@ from db.maintenance import library_file, maintenance_transaction, safety_backup
 
 ANNUAL = "本机导入年度表"
 HISTORICAL = "内置历史参考（年度未核实）"
+JCR = "Clarivate Journals API"
+REFERENCE = "impact_factor（第三方参考）"
+_CACHES = {ANNUAL: "journal_impact_catalog.json", JCR: "journal_impact_jcr.json",
+           REFERENCE: "journal_impact_reference.json"}
 _LIMIT = 16 * 1024 * 1024
 
 
@@ -42,10 +49,10 @@ def _csv(data):
 def _xml(book, path):
     # 只读表格内容，不解包到磁盘，不处理 DTD 或外部链接。
     if book.getinfo(path).file_size > _LIMIT * 2:
-        raise ValueError("工作表过大，请导出 CSV。")
+        raise ValueError(tr("工作表过大，请导出 CSV。", "This sheet is too large. Export a CSV file."))
     data = book.read(path)
     if b"\x00" in data or b"<!DOCTYPE" in data or b"<!ENTITY" in data:
-        raise ValueError("工作表编码或格式不兼容，请导出 CSV。")
+        raise ValueError(tr("工作表编码或格式不兼容，请导出 CSV。", "Unsupported sheet format or encoding. Export a CSV file."))
     return ET.fromstring(data)
 
 
@@ -57,12 +64,12 @@ def _xlsx(data):
     with ZipFile(io.BytesIO(data)) as book:
         sheet = _xml(book, "xl/workbook.xml").find("./{*}sheets/{*}sheet")
         if sheet is None:
-            raise ValueError("工作簿中没有工作表。")
+            raise ValueError(tr("工作簿中没有工作表。", "The workbook has no sheets."))
         rel_id = sheet.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
         rels = _xml(book, "xl/_rels/workbook.xml.rels")
         target = next((r.get("Target", "") for r in rels if rel_id and r.get("Id") == rel_id), "")
         if not re.fullmatch(r"(?:/xl/)?worksheets/sheet[0-9]+\.xml", target):
-            raise ValueError("无法读取首个工作表，请导出 CSV。")
+            raise ValueError(tr("无法读取首个工作表，请导出 CSV。", "Cannot read the first sheet. Export a CSV file."))
         strings = []
         if "xl/sharedStrings.xml" in book.namelist():
             strings = [string(c) for c in _xml(book, "xl/sharedStrings.xml")]
@@ -92,7 +99,7 @@ def _xlsx(data):
 
 def _year(value):
     if not re.fullmatch(r"[12][0-9]{3}", str(value)) or not 1900 <= int(value) <= date.today().year:
-        raise ValueError("请核实 JIF 指标年度。")
+        raise ValueError(tr("请核实 JIF 指标年度。", "Check the JIF year."))
     return int(value)
 
 
@@ -107,7 +114,7 @@ def _headers(row):
              if v in ("year", "jcryear", "jifyear", "年度", "年份", "指标年度", "影响因子年度", "jif年度")]
     if names and factors:
         if len(names) != 1 or len(factors) != 1 or len(years) > 1:
-            raise ValueError("请只保留一组刊名、影响因子和年度列。")
+            raise ValueError(tr("请只保留一组刊名、影响因子和年度列。", "Keep just one set of journal name, JIF and year columns."))
         return names[0], *factors[0], years[0] if years else None
 
 
@@ -115,36 +122,71 @@ def _headers(row):
 class Catalog:
     year: int
     factors: dict[str, float]
+    source: str = ANNUAL
 
     def __post_init__(self):
         if _year(self.year) != self.year or not isinstance(self.factors, dict) or not self.factors:
-            raise ValueError("本机年度表无效，请重新导入。")
-        if not all(k and type(v) in (int, float) and 0 <= v < 1000 for k, v in self.factors.items()):
-            raise ValueError("本机年度表无效，请重新导入。")
+            raise ValueError(tr("本机年度表无效，请重新导入。", "Invalid local table. Import it again."))
+        if self.source not in _CACHES or not all(
+                isinstance(k, str) and 0 < len(k) <= 500 and type(v) in (int, float) and 0 <= v < 1000
+                for k, v in self.factors.items()):
+            raise ValueError(tr("本机年度表无效，请重新导入。", "Invalid local table. Import it again."))
 
     def save(self):
-        settings._write_file(settings.config_dir() / "journal_impact_catalog.json",
+        settings._write_file(settings.config_dir() / _CACHES[self.source],
                              {"year": self.year, "factors": self.factors})
 
     @classmethod
-    def load(cls):
+    def load(cls, source=ANNUAL):
         try:
-            data = settings._read_file(settings.config_dir() / "journal_impact_catalog.json")
+            data = settings._read_file(settings.config_dir() / _CACHES[source])
         except FileNotFoundError:
             return None
-        return cls(data.get("year"), data.get("factors"))
+        return cls(data.get("year"), data.get("factors"), source)
+
+
+def source_label(source):
+    return {ANNUAL: tr(ANNUAL, "Imported annual table"),
+            HISTORICAL: tr(HISTORICAL, "Built-in reference (year unverified)"),
+            REFERENCE: tr(REFERENCE, "impact_factor (third-party reference)")}.get(source, source)
+
+
+def _reference_rows(path):
+    """Read a local suqingdong/impact_factor database without executing package code."""
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("PRAGMA query_only=ON")
+            # Accept a plain table only. Ignore SQL views, virtual tables and generated fields.
+            tables = conn.execute("PRAGMA main.table_list('factor')").fetchall()
+            if not tables or tables[0][2] != "table":
+                raise sqlite3.DatabaseError
+            fields = {row[1] for row in conn.execute("PRAGMA main.table_xinfo('factor')") if row[6] == 0}
+            if not {"journal", "factor", "issn", "jcr"} <= fields:
+                raise sqlite3.DatabaseError
+            yield ["journal", "jif"]
+            for name, value in conn.execute("SELECT journal, factor FROM main.factor"):
+                if isinstance(name, str) and type(value) in (int, float) and value > 0:
+                    yield [name, str(value)]
+    except sqlite3.Error as exc:
+        raise ValueError(tr("请选择 impact_factor 的期刊数据库文件。",
+                            "Choose a journal database from the impact_factor package.")) from exc
 
 
 def read_catalog(path, year=None):
     path = Path(path)
     if not path.is_file() or path.stat().st_size > _LIMIT:
-        raise ValueError("请使用不超过 16 MiB 的本地 CSV 或 XLSX 文件。")
-    data = path.read_bytes()
-    rows = _xlsx(data) if path.suffix.lower() == ".xlsx" else _csv(data)
+        raise ValueError(tr("请使用不超过 16 MiB 的本地 CSV、XLSX 或 SQLite 文件。", "Choose a local CSV, XLSX or SQLite file up to 16 MiB."))
+    reference = path.suffix.lower() == ".sqlite3"
+    if reference:
+        rows = _reference_rows(path)
+    else:
+        data = path.read_bytes()
+        rows = _xlsx(data) if path.suffix.lower() == ".xlsx" else _csv(data)
     try:
         headers = next((h for row in islice(rows, 16) if (h := _headers(row))), None)
         if not headers:
-            raise ValueError("请提供「期刊名称」和「影响因子」列，或 Journal name 和 JIF 列。")
+            raise ValueError(tr("请提供「期刊名称」和「影响因子」列，或 Journal name 和 JIF 列。", "The table needs Journal name and JIF columns."))
         name, factor, header_year, year_column = headers
         years = {_year(y) for y in (year, header_year) if y is not None}
         values, conflicts = {}, set()
@@ -161,16 +203,16 @@ def read_catalog(path, year=None):
                 conflicts.add(key)
     except (BadZipFile, CompressionError, ET.ParseError, UnicodeError, csv.Error, RuntimeError,
             LookupError, OverflowError) as exc:
-        raise ValueError("无法读取此表，请改为 UTF-8 CSV 后重试。") from exc
+        raise ValueError(tr("无法读取此表，请改为 UTF-8 CSV 后重试。", "Cannot read the table. Try a UTF-8 CSV file.")) from exc
     for key in conflicts:
         del values[key]
     if not values:
-        raise ValueError("没有有效的数值，或同一期刊的影响因子存在冲突。")
+        raise ValueError(tr("没有有效的数值，或同一期刊的影响因子存在冲突。", "No valid values, or conflicting JIFs for the same journals."))
     if len(years) > 1:
-        raise ValueError("表中包含多个年度，请先筛选至一个 JIF 年度。")
+        raise ValueError(tr("表中包含多个年度，请先筛选至一个 JIF 年度。", "Filter the table to a single JIF year."))
     if not years:
-        raise YearRequired("表中未标明 JIF 年度。")
-    return Catalog(years.pop(), values)
+        raise YearRequired(tr("表中未标明 JIF 年度。", "The table does not specify a JIF year."))
+    return Catalog(years.pop(), values, REFERENCE if reference else ANNUAL)
 
 
 def proposed(paper, catalog, replace_existing=False):
@@ -188,28 +230,32 @@ def proposed(paper, catalog, replace_existing=False):
     if value is None:
         return None
     if current is not None:
+        if catalog.source == REFERENCE:
+            return None
         old_year = paper.get("impact_factor_year")
         if old_year and (type(old_year) is not int or old_year > catalog.year):
             return None
-        if old_year == catalog.year and current == value:
+        # A verified JIF can replace an unverified attribution even if the number agrees.
+        verify_source = replace_existing and catalog.source == JCR and paper.get("impact_factor_source") != JCR
+        if old_year == catalog.year and current == value and not verify_source:
             return None
         if not replace_existing and not (old_year and old_year < catalog.year
-                                         and paper.get("impact_factor_source") == ANNUAL):
+                                         and paper.get("impact_factor_source") in _CACHES):
             return None
-    return value, catalog.year, ANNUAL
+    return value, catalog.year, catalog.source
 
 
 def apply_updates(db, batch, catalog, replace_existing=False):
     updates = [(row, values) for row in batch.papers if (values := proposed(row, catalog, replace_existing))]
     if not updates:
-        raise ValueError("没有需要更新的影响因子。")
+        raise ValueError(tr("没有需要更新的影响因子。", "No impact factors to update."))
     with maintenance_transaction(db) as conn:
         if library_file(db) != batch.library:
-            raise ValueError("文献库已切换，请重新核对。")
+            raise ValueError(tr("文献库已切换，请重新核对。", "The library changed. Review the preview again."))
         for row, _ in updates:
             saved = conn.execute("SELECT * FROM papers WHERE id = ?", (row["id"],)).fetchone()
             if not saved or dict(saved) != row:
-                raise ValueError("论文已变更，请刷新后重新核对。")
+                raise ValueError(tr("论文已变更，请刷新后重新核对。", "A paper changed. Refresh and review the preview again."))
         backup = safety_backup(db, "impact")
         conn.executemany("""UPDATE OR ABORT papers
             SET impact_factor=?, impact_factor_year=?, impact_factor_source=?, updated_at=strftime('%s','now')
@@ -230,8 +276,8 @@ def journal_statistics(papers):
         if value is None:
             key = ("—", "—", "—")
         else:
-            year = str(paper.get("impact_factor_year") or "待核实")
-            source = paper.get("impact_factor_source") or "手动填写或旧库记录"
+            year = str(paper.get("impact_factor_year") or tr("待核实", "unverified"))
+            source = source_label(paper.get("impact_factor_source")) or tr("手动填写或旧库记录", "manual or legacy")
             key = (year, source, str(value))
         metrics = group["metrics"]
         metrics[key] = metrics.get(key, 0) + 1
@@ -240,6 +286,7 @@ def journal_statistics(papers):
                                   key=lambda item: item[0][0] if item[0][0].isdecimal() else "",
                                   reverse=True)
         group["summary"] = [
-            f"{value}（{year} · {source}，{count} 篇）" if value != "—" else f"未填（{count} 篇）"
+            tr(f"{value}（{year} · {source}，{count} 篇）", f"{value} ({year} · {source}, {count})")
+            if value != "—" else tr(f"未填（{count} 篇）", f"Missing ({count})")
             for (year, source, value), count in group["metrics"]]
     return sorted(groups.values(), key=lambda group: (-group["count"], group["title"].casefold()))

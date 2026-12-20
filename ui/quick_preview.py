@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.attachments import _IMAGE_TYPES, _file_state
+from core.i18n import tr
 from core.paper_files import list_paper_files
 from core.paths import attachment_path
 from ui.file_opener import open_local_path
@@ -27,21 +28,21 @@ from ui.metadata_dialog import _button
 
 _MAX_EDGE = 4096
 _MAX_PIXELS = 8_000_000
-_ZOOMS = ("适合整页", "适合宽度", "25%", "50%", "75%", "100%", "125%", "150%", "200%", "300%")
+_ZOOMS = ("25%", "50%", "75%", "100%", "125%", "150%", "200%", "300%")
 
 
 def _render(page, view, ratio, mode, bar):
     """在实际光栅化之前限制长边及总像素数。Retina 上使用物理像素绘制。"""
     w, h = page.rect.width, page.rect.height
     if not (0 < w < math.inf and 0 < h < math.inf):
-        raise ValueError("无效页面")
+        raise ValueError(tr("无效页面", "Invalid page"))
     width, height = max(1, view.width() - 2), max(1, view.height() - 2)
     if mode == 0:
         scale = min(width / w, height / h)
     elif mode == 1:
         scale = max(1, width - (bar if width * h / w > height else 0)) / w
     else:
-        scale = int(_ZOOMS[mode][:-1]) / 100
+        scale = int(_ZOOMS[mode - 2][:-1]) / 100
     edge = max(w, h)
     actual = min(scale * ratio, (_MAX_EDGE - 2) / edge, (math.sqrt(_MAX_PIXELS) - 2) / math.sqrt(w * h))
     pix = page.get_pixmap(matrix=fitz.Matrix(actual, actual), colorspace=fitz.csRGB, alpha=False)
@@ -49,7 +50,7 @@ def _render(page, view, ratio, mode, bar):
     image = QImage(pix.samples_mv, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
     result = QPixmap.fromImage(image)
     if result.isNull():
-        raise ValueError("无法生成预览")
+        raise ValueError(tr("无法生成预览", "Cannot generate preview"))
     result.setDevicePixelRatio(max(1., actual / scale))
     return result, scale
 
@@ -60,12 +61,12 @@ class QuickPreviewDialog(QDialog):
         self.db, self.tab = db, tab
         self.records = tuple(records)
         self.root = Path(db.db_path).absolute().parent
-        self.setWindowTitle("快速预览")
+        self.setWindowTitle(tr("快速预览", "Quick Preview"))
         available = self.screen().availableGeometry()
         self.resize(min(990, available.width() - 32), min(960, available.height() - 64))
         layout = QVBoxLayout(self)
-        self.prev_record = _button("上一条", lambda: self._select(self.index - 1))
-        self.next_record = _button("下一条", lambda: self._select(self.index + 1))
+        self.prev_record = _button(tr("上一条", "Previous"), lambda: self._select(self.index - 1))
+        self.next_record = _button(tr("下一条", "Next"), lambda: self._select(self.index + 1))
         self.position = QLabel()
         self.heading = QLabel()
         self.heading.setTextFormat(Qt.PlainText)
@@ -80,10 +81,10 @@ class QuickPreviewDialog(QDialog):
         layout.addLayout(top)
 
         self.files = QComboBox()
-        self.files.setAccessibleName("选择附件")
+        self.files.setAccessibleName(tr("选择附件", "Select attachment"))
         self.files.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.files.currentIndexChanged.connect(self._file)
-        self.open_button = _button("在系统中打开", self._open)
+        self.open_button = _button(tr("在系统中打开", "Open in default app"), self._open)
         line = QHBoxLayout()
         line.addWidget(self.files, 1)
         line.addWidget(self.open_button)
@@ -96,15 +97,15 @@ class QuickPreviewDialog(QDialog):
         self.scroll.setWidget(self.canvas)
         layout.addWidget(self.scroll, 1)
 
-        self.prev_page = _button("上一页", lambda: self.page.stepDown())
-        self.next_page = _button("下一页", lambda: self.page.stepUp())
+        self.prev_page = _button(tr("上一页", "Previous page"), lambda: self.page.stepDown())
+        self.next_page = _button(tr("下一页", "Next page"), lambda: self.page.stepUp())
         self.page = QSpinBox()
-        self.page.setAccessibleName("跳转页码")
+        self.page.setAccessibleName(tr("跳转页码", "Go to page"))
         self.page.setKeyboardTracking(False)
         self.page.valueChanged.connect(self._draw)
         self.zoom = QComboBox()
-        self.zoom.setAccessibleName("缩放")
-        self.zoom.addItems(_ZOOMS)
+        self.zoom.setAccessibleName(tr("缩放", "Zoom"))
+        self.zoom.addItems((tr("适合整页", "Fit page"), tr("适合宽度", "Fit width"), *_ZOOMS))
         self.zoom.currentIndexChanged.connect(lambda: self._draw(center=True))
         bottom = QHBoxLayout()
         for widget in (self.prev_page, self.page, self.next_page):
@@ -112,9 +113,16 @@ class QuickPreviewDialog(QDialog):
         bottom.addStretch()
         bottom.addWidget(self.zoom)
         bottom.addStretch()
-        bottom.addWidget(_button("关闭", self.reject))
+        bottom.addWidget(_button(tr("关闭", "Close"), self.reject))
         layout.addLayout(bottom)
-        layout.addWidget(QLabel("↑ ↓ 切换记录    ← → 翻页    − / + 缩放    空格或 Esc 关闭"))
+        layout.addWidget(
+            QLabel(
+                tr(
+                    "↑ ↓ 切换记录    ← → 翻页    − / + 缩放    空格或 Esc 关闭",
+                    "↑ ↓ Records    ← → Pages    − / + Zoom    Space or Esc to close",
+                )
+            )
+        )
         for key, action in (
             ("Space", self.reject), ("Left", self.prev_page.click), ("Right", self.next_page.click),
             ("PgUp", self.prev_page.click), ("PgDown", self.next_page.click),
@@ -143,7 +151,7 @@ class QuickPreviewDialog(QDialog):
         self.prev_record.setEnabled(index > 0)
         self.next_record.setEnabled(index < len(self.records) - 1)
         self.position.setText(f"{index + 1} / {len(self.records)}")
-        self.title = " ".join(str(row.get("software_name") or row.get("title") or "未命名").split())
+        self.title = " ".join(str(row.get("software_name") or row.get("title") or tr("未命名", "Untitled")).split())
         self.heading.setText(self.heading.fontMetrics().elidedText(self.title, Qt.ElideRight, self.heading.width()))
         self.heading.setToolTip(escape(self.title))
         primary = row.get("file_path")
@@ -156,10 +164,10 @@ class QuickPreviewDialog(QDialog):
         with QSignalBlocker(self.files):
             self.files.clear()
             for i, path in enumerate(paths, 1):
-                self.files.addItem(f"附件 {i} / {len(paths)}    {path}", path)
+                self.files.addItem(tr(f"附件 {i} / {len(paths)}    {path}", f"Attachment {i} / {len(paths)}    {path}"), path)
             if primary in paths:
                 self.files.setCurrentIndex(paths.index(primary))
-            self.files.setPlaceholderText("没有可用的附件")
+            self.files.setPlaceholderText(tr("没有可用的附件", "No available attachments"))
             self.files.setEnabled(len(paths) > 1)
         self._file()
 
@@ -169,14 +177,19 @@ class QuickPreviewDialog(QDialog):
             self.page.setRange(1, 1)
         raw = self.files.currentData()
         if not isinstance(raw, str) or not raw.strip():
-            self._error("此记录没有可用的附件。")
+            self._error(tr("此记录没有可用的附件。", "This record has no available attachments."))
             return
         try:
             if raw.startswith(("//", "\\\\")) or "://" in raw:
                 raise ValueError()
             target = attachment_path(self.root, raw)
             if not target or not target.is_file():
-                self._error("找不到本地附件。请在“文件 → 文献库维护 → 文献库检查”中重新定位。")
+                self._error(
+                    tr(
+                        "找不到本地附件。请在“文件 → 文献库维护 → 文献库检查”中重新定位。",
+                        "File missing. Relink it under File → Library Maintenance → Check Library.",
+                    )
+                )
                 return
             target = target.resolve(strict=True)
             suffix = target.suffix.lower()
@@ -187,12 +200,12 @@ class QuickPreviewDialog(QDialog):
                 reader.setAutoDetectImageFormat(False)
                 size = reader.size()
                 if size.isEmpty() or size.width() * size.height() > 40_000_000:
-                    self._error("图片无效或尺寸过大，未加载预览。")
+                    self._error(tr("图片无效或尺寸过大，未加载预览。", "The image is invalid or too large to preview."))
                     return
             self.state = _file_state(target)
             self.path = target
         except (ValueError, OSError, RuntimeError):
-            self._error("仅支持本机可读取的 PDF 或证书图片。")
+            self._error(tr("仅支持本机可读取的 PDF 或证书图片。", "Preview supports local PDFs and certificate images."))
             return
         if self.isVisible():
             self._draw()
@@ -219,7 +232,7 @@ class QuickPreviewDialog(QDialog):
                 return True
         except OSError:
             pass
-        self._error("附件已移动或变更，请重新打开预览。")
+        self._error(tr("附件已移动或变更，请重新打开预览。", "The attachment moved or changed. Reopen the preview."))
         return False
 
     def _open(self):
@@ -228,10 +241,10 @@ class QuickPreviewDialog(QDialog):
 
     def _zoom(self, direction):
         if self.zoom.isEnabled():
-            options = range(2, len(_ZOOMS))
+            options = range(len(_ZOOMS))
             for i in options if direction > 0 else reversed(options):
                 if (int(_ZOOMS[i][:-1]) / 100 - self.scale) * direction > .001:
-                    self.zoom.setCurrentIndex(i)
+                    self.zoom.setCurrentIndex(i + 2)
                     break
 
     def _draw(self, *_, center=False):
@@ -243,7 +256,7 @@ class QuickPreviewDialog(QDialog):
                 if doc.is_pdf != (self.path.suffix.lower() == ".pdf") or not doc.page_count:
                     raise ValueError()
                 if doc.needs_pass:
-                    self._error("此 PDF 需要密码，请在系统阅读器中打开。")
+                    self._error(tr("此 PDF 需要密码，请在系统阅读器中打开。", "This PDF is password protected. Open it in your default reader."))
                     self.open_button.setEnabled(True)
                     return
                 count = doc.page_count
@@ -253,7 +266,7 @@ class QuickPreviewDialog(QDialog):
                     self.style().pixelMetric(QStyle.PM_ScrollBarExtent),
                 )
         except (RuntimeError, ValueError, OSError, IndexError, OverflowError, MemoryError, fitz.mupdf.FzErrorBase):
-            self._error("无法读取此附件，请检查文件格式或重新定位。")
+            self._error(tr("无法读取此附件，请检查文件格式或重新定位。", "Cannot read this attachment. Check its format or relink it."))
             return
         if not self._current():
             return

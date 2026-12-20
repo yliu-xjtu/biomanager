@@ -76,12 +76,47 @@ class DirectionStoreTests(unittest.TestCase):
             (s.remove_direction, (a.id,)), (s.add_student, (a.id, " ")),
             (s.edit_student, (student.id, "name", "")), (s.edit_student, (student.id, "id", "伪造")),
             (s.edit_student, (student.id, "progress", 50)), (s.move_student, (student.id, "不存在")),
+            (s.edit_student, (student.id, "degree", "硕士")), (s.add_student, (a.id, "同名", "unknown")),
+            (s.reorder_student, (student.id, 2)), (s.reorder_student, (student.id, True)),
+            (s.reorder_student, ("不存在", 1)),
             (s.remove_student, ("不存在",)),
         ):
             with self.subTest(method=method.__name__, args=args), self.assertRaises(ValueError):
                 method(*args)
         self.assertEqual(s.directions, before)
         self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_legacy_degree_reorder_and_transfer(self):
+        self.config.mkdir()
+        self.path.write_text(json.dumps({"directions": [{"id": "a", "name": "甲", "students": [
+            {"id": "s", "name": "同名", "goal": "实验", "progress": "完成"}
+        ]}]}), encoding="utf-8")
+        old = self.path.read_bytes()
+        store = DirectionStore()
+        self.assertEqual(store.directions[0].students[0].degree, "")
+        self.assertEqual(old, self.path.read_bytes())
+
+        other = store.add_direction("乙")
+        last = store.add_student("a", "同名", "phd")
+        store.edit_student("s", "degree", "master")
+        store.reorder_student("s", 1)
+        store.reorder_student("s", 1)  # 越界不改动且不移入下一个方向
+        expected = Student("s", "同名", "实验", "完成", "master")
+        self.assertEqual(DirectionStore().directions[0].students, (last, expected))
+        stale = DirectionStore()
+        store.reorder_student("s", -1)
+        self.assertEqual(DirectionStore().directions[0].students, (expected, last))
+        with self.assertRaisesRegex(ValueError, "刷新"):
+            stale.edit_student("s", "degree", "phd")
+        store.move_student("s", other.id)
+        self.assertEqual(DirectionStore().directions[1].students, (expected,))
+        store.edit_student("s", "degree", "")
+        self.assertEqual(DirectionStore().directions[1].students[0].degree, "")
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        data["directions"][0]["students"][0]["degree"] = None
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "损坏"):
+            store.reload()
 
     def test_stale_window_must_reload_and_busy_lock_preserves_edits(self):
         a = self.store.add_direction("甲")

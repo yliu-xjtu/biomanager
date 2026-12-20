@@ -6,6 +6,7 @@ import re
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt
 
 from core.paper_kind import ENTRY_LABELS, impact_tooltip, paper_entry, publication_type
+from core.i18n import label, tr
 
 COLUMNS = ['序号', '标题', '作者', '年份', '期刊或会议', '文件名', '附件解析', '匹配分', 'DOI', '引用键', '标签',
            '本人位次', '通讯作者', '类型', '影响因子']
@@ -75,7 +76,9 @@ class RecordTableModel(QAbstractTableModel):
         if field == 'authors':
             return format_authors_for_display(str(value or ''))
         if field == 'parse_status':
-            return str(_STATUS.get(value, value or ''))
+            return label(str(_STATUS.get(value, value or '')))
+        if field == 'patent_type' and value in ('发明', '实用新型', '外观设计'):
+            return label(value)
         if field == 'confidence':
             return format_confidence(value, item.get("source"))
         return str(value) if value is not None else ''
@@ -110,7 +113,7 @@ class RecordTableModel(QAbstractTableModel):
         if orientation != Qt.Horizontal or not 0 <= section < len(self.columns):
             return None
         if role == _DISPLAY:
-            return self.columns[section]
+            return label(self.columns[section])
         if role == Qt.ToolTipRole:
             return ('点击恢复手动顺序' if section == 0 else '点击按此列排序，再次点击切换升降序') + '，右键管理显示列'
         if role == Qt.SizeHintRole:
@@ -199,7 +202,7 @@ class PaperTableModel(RecordTableModel):
             from core.names import display_authors
             return display_authors(item.get(field) or "", self.author_style)
         if field == "publication_type":
-            return ENTRY_LABELS[paper_entry(item)]
+            return label(ENTRY_LABELS[paper_entry(item)])
         if field == "impact_factor":
             if publication_type(paper_entry(item)) == "conference":
                 return "—"
@@ -209,7 +212,7 @@ class PaperTableModel(RecordTableModel):
             values = self.authorship.get(item.get("id"))
             if values:
                 value = values[0 if field == "author_rank" else 1]
-                return str(value or "")
+                return label(str(value or ""))
         return super()._display(item, field)
 
     def _key(self, item, field):
@@ -222,22 +225,26 @@ class PaperTableModel(RecordTableModel):
             if index.column() == self.fields.index("impact_factor"):
                 return impact_tooltip(self._data[index.row()])
             if index.column() == self.fields.index("publication_type"):
-                return "可在右侧详情选择期刊论文或会议论文，保存时同步更新 BibTeX 类型。"
+                return tr("可在右侧详情选择期刊论文或会议论文，保存时同步更新 BibTeX 类型。",
+                          "Select journal or conference in Details. Saving updates the BibTeX type.")
         if role == Qt.ToolTipRole and index.column() == 2 and 0 <= index.row() < len(self._data):
             paper = self._data[index.row()]
             rank, contact = self.authorship.get(paper.get("id"), (None, ""))
             if rank or contact:
-                return (self._display(paper, "authors") + f"\n本人位次  {rank or '未识别'}"
-                        f"    通讯作者  {contact or '未核实'}")
+                return self._display(paper, "authors") + tr(
+                    f"\n本人位次  {rank or '未识别'}    通讯作者  {contact or '未核实'}",
+                    f"\nMy position  {rank or 'unknown'}    Corresponding author  {label(contact) or 'unverified'}")
         if role == Qt.ToolTipRole and index.column() == self.score_column:
-            return "在线题录匹配分，不代表 OCR 准确率。破折号表示没有可用的匹配分。"
+            return tr("在线题录匹配分，不代表 OCR 准确率。破折号表示没有可用的匹配分。",
+                      "Online metadata match score. A dash means no score is available. OCR accuracy is separate.")
         if (role in (_DISPLAY, Qt.ToolTipRole) and index.column() == 5
                 and 0 <= index.row() < len(self._data)):
             paper = self._data[index.row()]
             if paper.get("file_count", 0) > 1:
                 if role == Qt.ToolTipRole:
                     return "\n".join(paper["file_names"])
-                return f'{paper["file_count"]} 份 · {paper["file_name"]}'
+                return tr(f'{paper["file_count"]} 份 · {paper["file_name"]}',
+                          f'{paper["file_count"]} files · {paper["file_name"]}')
         return super().data(index, role)
 
     def get_paper_at(self, row):

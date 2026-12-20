@@ -5,6 +5,7 @@ from html import escape
 from PySide6.QtCore import QRect, QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.directions import DirectionStore
+from core.i18n import tr
 
 
 class _StudentDelegate(QStyledItemDelegate):
@@ -34,8 +36,38 @@ class _StudentDelegate(QStyledItemDelegate):
         return size
 
 
+class _DegreeDelegate(QStyledItemDelegate):
+    """模型和文件只用稳定的代码，显示时才转换为当前语言。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.labels = {"": tr("未填", "Unset"), "master": tr("硕士", "Master’s"), "phd": tr("博士", "PhD")}
+
+    def displayText(self, value, locale):
+        return self.labels.get(value, "")
+
+    def createEditor(self, parent, option, index):
+        editor = QComboBox(parent)
+        for code, label in self.labels.items():
+            editor.addItem(label, code)
+        editor.activated.connect(self._selected)
+        return editor
+
+    def _selected(self):
+        editor = self.sender()
+        self.commitData.emit(editor)
+        self.closeEditor.emit(editor)
+
+    def setEditorData(self, editor, index):
+        editor.setCurrentIndex(editor.findData(index.data()))
+
+    def setModelData(self, editor, model, index):
+        model.setData(index, editor.currentData())
+
+
 class DirectionsPage(QWidget):
-    FIELDS = ("name", "goal", "progress")
+    FIELDS = ("name", "goal", "progress", "degree")
+    DEGREE_COLUMN = FIELDS.index("degree")
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -43,34 +75,46 @@ class DirectionsPage(QWidget):
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
         layout.addLayout(controls)
-        self.add_group = QPushButton("添加方向")
+        self.add_group = QPushButton(tr("添加方向", "Add group"))
         self.add_group.clicked.connect(self._add_direction)
-        self.add_person = QPushButton("添加学生")
+        self.add_person = QPushButton(tr("添加学生", "Add student"))
         self.add_person.clicked.connect(self._add_student)
-        self.more = QPushButton("更多操作")
+        self.up = QPushButton(tr("上移", "Up"))
+        self.down = QPushButton(tr("下移", "Down"))
+        self.up.clicked.connect(partial(self._move, -1))
+        self.down.clicked.connect(partial(self._move, 1))
+        self.more = QPushButton(tr("更多操作", "More"))
         self.more.clicked.connect(self._show_menu)
-        self.summary = QLabel()
-        for button in (self.add_group, self.add_person, self.more):
+        for button in (self.add_group, self.add_person, self.up, self.down, self.more):
             controls.addWidget(button)
         controls.addStretch()
-        controls.addWidget(self.summary)
 
+        info = QHBoxLayout()
+        layout.addLayout(info)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         self.hint.setTextFormat(Qt.PlainText)
-        layout.addWidget(self.hint)
+        self.summary = QLabel()
+        info.addWidget(self.hint, 1)
+        info.addWidget(self.summary)
         self.tree = tree = QTreeWidget()
         layout.addWidget(tree)
         tree.setObjectName("directions")
-        tree.setHeaderLabels(["学生", "当前目标", "目前进度"])
+        tree.setHeaderLabels([tr("学生", "Student"), tr("当前目标", "Current goal"),
+                              tr("目前进度", "Progress"), tr("培养层次", "Degree")])
         tree.setAlternatingRowColors(True)
         tree.setWordWrap(True)
         tree.setItemDelegate(_StudentDelegate(tree))
+        tree.setItemDelegateForColumn(self.DEGREE_COLUMN, _DegreeDelegate(tree))
         tree.header().sectionResized.connect(tree.scheduleDelayedItemsLayout)
         tree.setIndentation(18)
         tree.setStyleSheet("QTreeWidget::item { padding: 6px 4px; }")
         tree.setColumnWidth(0, 170)
-        tree.header().setMinimumSectionSize(90)
+        tree.header().setStretchLastSection(False)
+        tree.header().moveSection(self.DEGREE_COLUMN, 1)
+        tree.header().setMinimumSectionSize(max(90, tree.header().sectionSizeHint(1), tree.header().sectionSizeHint(2)))
+        # 为下拉框的边距和箭头预留空间，避免大字号下截掉选项。
+        tree.setColumnWidth(self.DEGREE_COLUMN, max(116, tree.fontMetrics().horizontalAdvance(tr("硕士", "Master’s")) + 76))
         tree.header().setSectionResizeMode(1, QHeaderView.Stretch)
         tree.header().setSectionResizeMode(2, QHeaderView.Stretch)
         tree.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
@@ -90,7 +134,7 @@ class DirectionsPage(QWidget):
             self.store = DirectionStore()
         except (OSError, ValueError) as exc:
             self.store = None
-            self.hint.setText(f"{exc}  请检查后使用“刷新研究方向”重试。")
+            self.hint.setText(tr(f"{exc}  请检查后使用“刷新研究方向”重试。", f"{exc}  Check the file and refresh this tab."))
             self.tree.clear()
             self.summary.clear()
             self.add_group.setEnabled(False)
@@ -109,18 +153,21 @@ class DirectionsPage(QWidget):
             select_id = tree.currentItem().data(0, Qt.UserRole)
         groups = self.store.directions
         total = sum(len(group.students) for group in groups)
-        self.summary.setText(f"{len(groups)} 个方向 · {total} 名学生")
+        self.summary.setText(tr(f"{len(groups)} 个方向 · {total} 名学生", f"Groups {len(groups)} · Students {total}"))
         if not groups:
-            self.hint.setText("先添加一个研究方向，再在该方向下添加学生。")
+            hint = tr("先添加研究方向，再添加学生。", "Add a research group, then add students.")
         elif not total:
-            self.hint.setText("选中研究方向，点“添加学生”录入姓名。")
+            hint = tr("选中方向，点“添加学生”录入姓名。", "Select a group and click Add student.")
         else:
-            self.hint.setText("双击单元格修改，回车或移开焦点自动保存。右键可调整方向或移动学生。")
+            hint = tr("双击编辑或选择培养层次，回车或点别处保存。学生和方向均可上移、下移。",
+                      "Double-click to edit or choose a degree. Press Enter or click away to save. Use Up or Down to reorder.")
+        self.hint.setText(tr("自动保存到本机，所有文献库共用。", "Auto-saved locally across libraries. ") + hint)
         selected = None
         with QSignalBlocker(tree):
             tree.clear()
             for group in groups:
-                root = QTreeWidgetItem(tree, [f"{group.name}（{len(group.students)} 人）"])
+                count = len(group.students)
+                root = QTreeWidgetItem(tree, [tr(f"{group.name}（{count} 人）", f"{group.name} ({count})")])
                 root.setData(0, Qt.UserRole, group.id)
                 root.setFirstColumnSpanned(True)
                 font = root.font(0)
@@ -142,10 +189,13 @@ class DirectionsPage(QWidget):
                 tree.setCurrentItem(selected or tree.topLevelItem(0))
         self._update_actions()
 
-    @staticmethod
-    def _cell(row, column, text):
+    def _cell(self, row, column, text):
         row.setText(column, text)
-        row.setToolTip(column, "<qt>" + escape(text).replace("\n", "<br>") + "</qt>" if text else "双击填写")
+        if column == self.DEGREE_COLUMN:
+            hint = tr("双击选择硕士、博士或未填", "Double-click to select Master’s, PhD or Unset")
+        else:
+            hint = "<qt>" + escape(text).replace("\n", "<br>") + "</qt>" if text else tr("双击填写", "Double-click to edit")
+        row.setToolTip(column, hint)
 
     def _selection(self):
         row = self.tree.currentItem()
@@ -155,9 +205,24 @@ class DirectionsPage(QWidget):
         return direction, student
 
     def _update_actions(self):
-        active = self.tree.currentItem() is not None and self.store is not None
+        row = self.tree.currentItem()
+        active = row is not None and self.store is not None
         self.add_person.setEnabled(active)
         self.more.setEnabled(active)
+        index = count = 0
+        if active:
+            parent = row.parent() or self.tree.invisibleRootItem()
+            index, count = parent.indexOfChild(row), parent.childCount()
+        self.up.setEnabled(index > 0)
+        self.down.setEnabled(0 <= index < count - 1)
+
+    def _move(self, step):
+        self.finish_edit()
+        group, student = self._selection()
+        if student:
+            self._change(self.store.reorder_student, student.id, step, select_id=student.id)
+        else:
+            self._change(self.store.move_direction, group.id, step, select_id=group.id)
 
     def _edited(self, row, column):
         group = row.parent()
@@ -170,7 +235,7 @@ class DirectionsPage(QWidget):
         except (ValueError, OSError) as exc:
             with QSignalBlocker(self.tree):
                 self._cell(row, column, getattr(old, key))
-            QMessageBox.warning(self, "修改未保存", str(exc))
+            QMessageBox.warning(self, tr("修改未保存", "Changes not saved"), str(exc))
             return
         with QSignalBlocker(self.tree):
             self._cell(row, column, value.strip() if key == "name" else value)
@@ -179,34 +244,39 @@ class DirectionsPage(QWidget):
         try:
             created = operation(*args)
         except (ValueError, OSError) as exc:
-            QMessageBox.warning(self, "修改未保存", str(exc))
+            QMessageBox.warning(self, tr("修改未保存", "Changes not saved"), str(exc))
             return
         self._render(created.id if created else select_id)
 
     def _add_direction(self):
-        name, ok = QInputDialog.getText(self, "添加方向", "研究方向")
+        name, ok = QInputDialog.getText(self, tr("添加方向", "Add group"), tr("研究方向", "Research group"))
         if ok:
             self._change(self.store.add_direction, name)
 
     def _add_student(self):
         group, _ = self._selection()
-        name, ok = QInputDialog.getText(self, f"添加学生 · {group.name}", "学生姓名")
+        name, ok = QInputDialog.getText(
+            self, tr(f"添加学生 · {group.name}", f"Add student · {group.name}"), tr("学生姓名", "Student name")
+        )
         if ok:
             self._change(self.store.add_student, group.id, name)
 
     def _rename(self, group):
-        name, ok = QInputDialog.getText(self, "重命名方向", "研究方向", text=group.name)
+        name, ok = QInputDialog.getText(
+            self, tr("重命名方向", "Rename group"), tr("研究方向", "Research group"), text=group.name
+        )
         if ok:
             self._change(self.store.rename_direction, group.id, name)
 
     def _remove(self, group, student):
         if student:
-            prompt = f"从“{group.name}”移除学生“{student.name}”？目标和进度也将删除。"
+            prompt = tr(f"从“{group.name}”移除学生“{student.name}”？目标和进度也将删除。",
+                        f"Remove {student.name} from {group.name}? Their goal and progress will also be deleted.")
             operation, key = self.store.remove_student, student.id
         else:
-            prompt = f"删除空的研究方向“{group.name}”？"
+            prompt = tr(f"删除空的研究方向“{group.name}”？", f"Delete the empty group “{group.name}”?")
             operation, key = self.store.remove_direction, group.id
-        if QMessageBox.question(self, "确认删除", prompt, QMessageBox.Yes | QMessageBox.No,
+        if QMessageBox.question(self, tr("确认删除", "Confirm deletion"), prompt, QMessageBox.Yes | QMessageBox.No,
                                 QMessageBox.No) == QMessageBox.Yes:
             self._change(operation, key, select_id=group.id)
 
@@ -214,23 +284,25 @@ class DirectionsPage(QWidget):
         group, student = self._selection()
         menu = QMenu(self)
         if student:
-            move = menu.addMenu("移至其他方向")
+            move = menu.addMenu(tr("移至其他方向", "Move to another group"))
             for target in self.store.directions:
                 if target.id != group.id:
                     move.addAction(target.name.replace("&", "&&"), partial(
                         self._change, self.store.move_student, student.id, target.id, select_id=student.id
                     ))
             move.setEnabled(len(self.store.directions) > 1)
-            menu.addAction("移除学生…", partial(self._remove, group, student))
+            up, down = tr("上移学生", "Move student up"), tr("下移学生", "Move student down")
         else:
-            menu.addAction("添加学生…", self._add_student)
-            menu.addAction("重命名方向…", partial(self._rename, group))
-            index = self.store.directions.index(group)
-            for label, step in (("上移方向", -1), ("下移方向", 1)):
-                action = menu.addAction(label, partial(self._change, self.store.move_direction, group.id, step))
-                action.setEnabled(0 <= index + step < len(self.store.directions))
-            menu.addSeparator()
-            remove = menu.addAction("删除空方向…", partial(self._remove, group, None))
+            menu.addAction(tr("添加学生…", "Add student…"), self._add_student)
+            menu.addAction(tr("重命名方向…", "Rename group…"), partial(self._rename, group))
+            up, down = tr("上移方向", "Move group up"), tr("下移方向", "Move group down")
+        menu.addAction(up, partial(self._move, -1)).setEnabled(self.up.isEnabled())
+        menu.addAction(down, partial(self._move, 1)).setEnabled(self.down.isEnabled())
+        menu.addSeparator()
+        if student:
+            menu.addAction(tr("移除学生…", "Remove student…"), partial(self._remove, group, student))
+        else:
+            remove = menu.addAction(tr("删除空方向…", "Delete empty group…"), partial(self._remove, group, None))
             remove.setEnabled(not group.students)
         return menu
 

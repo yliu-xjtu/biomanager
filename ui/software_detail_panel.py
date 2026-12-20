@@ -6,6 +6,7 @@ from PySide6.QtGui import QPainter, QPen, QBrush
 from typing import Dict, Any, Callable, Optional
 import os
 
+from core.i18n import tr
 from ui.ocr_worker import finish_ocr, install_ocr_action, show_certificate_result, start_ocr
 
 
@@ -18,7 +19,7 @@ class SoftwareValidationIndicator(QFrame):
     
     def set_valid(self, is_valid: bool, message: str = ""):
         self.validation_state = is_valid
-        self.toolTip = message if message else ("信息完整" if is_valid else "信息缺失")
+        self.toolTip = message if message else (tr("信息完整", "Complete") if is_valid else tr("信息缺失", "Incomplete"))
         self._update_visual()
         self.update()
     
@@ -96,35 +97,48 @@ class SoftwareDetailPanel(QWidget):
         # 软件名称（原来在group里的title_edit）
         self.title_edit = QTextEdit()
         self.title_edit.setMaximumHeight(60)
-        self.title_edit.setPlaceholderText("软件名称（根据证书自动提取）")
-        form_layout.addRow("软件名称:", self.title_edit)
+        self.title_edit.setPlaceholderText(tr("软件名称（根据证书自动提取）", "Software name extracted from the certificate"))
+        form_layout.addRow(tr("软件名称:", "Software name"), self.title_edit)
         
         self.registration_number_edit = QLineEdit()
-        self.registration_number_edit.setPlaceholderText("登记号")
-        form_layout.addRow("登记号:", self.registration_number_edit)
+        self.registration_number_edit.setPlaceholderText(tr("登记号", "Registration number"))
+        form_layout.addRow(tr("登记号:", "Registration no."), self.registration_number_edit)
         
         self.version_edit = QLineEdit()
-        self.version_edit.setPlaceholderText("版本号，如 V1.0")
-        form_layout.addRow("版本号:", self.version_edit)
+        self.version_edit.setPlaceholderText(tr("版本号，如 V1.0", "Version, e.g. V1.0"))
+        form_layout.addRow(tr("版本号:", "Version"), self.version_edit)
         
         self.copyright_holder_edit = QLineEdit()
-        self.copyright_holder_edit.setPlaceholderText("著作权人")
-        form_layout.addRow("著作权人:", self.copyright_holder_edit)
+        self.copyright_holder_edit.setPlaceholderText(tr("著作权人", "Copyright holder"))
+        form_layout.addRow(tr("著作权人:", "Copyright holder"), self.copyright_holder_edit)
         
         self.development_date_edit = QLineEdit()
         self.development_date_edit.setPlaceholderText("YYYY-MM-DD")
-        form_layout.addRow("开发完成日期:", self.development_date_edit)
+        form_layout.addRow(tr("开发完成日期:", "Completion date"), self.development_date_edit)
         
         self.rights_scope_combo = QComboBox()
-        self.rights_scope_combo.addItems(["全部权利", "发表权", "署名权", "复制权", "发行权", "出租权", "信息网络传播权", "翻译权", "改编权", "汇编权", "其他"])
-        form_layout.addRow("权利范围:", self.rights_scope_combo)
+        for value, english in (
+            ("全部权利", "All rights"),
+            ("发表权", "Publication"),
+            ("署名权", "Authorship"),
+            ("复制权", "Reproduction"),
+            ("发行权", "Distribution"),
+            ("出租权", "Rental"),
+            ("信息网络传播权", "Online dissemination"),
+            ("翻译权", "Translation"),
+            ("改编权", "Adaptation"),
+            ("汇编权", "Compilation"),
+            ("其他", "Other"),
+        ):
+            self.rights_scope_combo.addItem(tr(value, english), value)
+        form_layout.addRow(tr("权利范围:", "Rights"), self.rights_scope_combo)
         
         layout.addLayout(form_layout)
         
-        ocr_group = QGroupBox("OCR识别")
+        ocr_group = QGroupBox(tr("OCR识别", "OCR"))
         ocr_layout = QVBoxLayout()
         
-        self.status_label = QLabel("点击 OCR 按钮识别证书首页")
+        self.status_label = QLabel(tr("点击 OCR 按钮识别证书首页", "Run OCR on the first page of the certificate"))
         self.status_label.setWordWrap(True)
         self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setStyleSheet("color: gray; font-size: 12px;")
@@ -133,7 +147,7 @@ class SoftwareDetailPanel(QWidget):
         self.ocr_result = QTextEdit()
         self.ocr_result.textChanged.connect(lambda: self.status_label.setToolTip(""))
         self.ocr_result.setMaximumHeight(150)
-        self.ocr_result.setPlaceholderText("OCR识别结果将显示在这里，也可手动粘贴文本进行解析")
+        self.ocr_result.setPlaceholderText(tr("OCR识别结果将显示在这里，也可手动粘贴文本进行解析", "OCR results appear here. You can also paste text to parse it."))
         ocr_layout.addWidget(self.ocr_result)
         
         ocr_btn_layout = QHBoxLayout()
@@ -142,9 +156,9 @@ class SoftwareDetailPanel(QWidget):
         self.ocr_btn.clicked.connect(self._trigger_ocr)
         ocr_btn_layout.addWidget(self.ocr_btn)
         
-        self.parse_btn = QPushButton("解析并应用")
+        self.parse_btn = QPushButton(tr("解析并应用", "Parse and apply"))
         self.parse_btn.clicked.connect(self._parse_ocr_text)
-        self.parse_btn.setToolTip("解析文本并自动应用到表单字段")
+        self.parse_btn.setToolTip(tr("解析文本并自动应用到表单字段", "Parse the text and apply it to the form"))
         ocr_btn_layout.addWidget(self.parse_btn)
         
         ocr_layout.addLayout(ocr_btn_layout)
@@ -154,9 +168,9 @@ class SoftwareDetailPanel(QWidget):
         
         # 标签编辑
         tag_layout = QHBoxLayout()
-        tag_layout.addWidget(QLabel("标签:"))
+        tag_layout.addWidget(QLabel(tr("标签:", "Tags")))
         self.tag_edit = QLineEdit()
-        self.tag_edit.setPlaceholderText("标签1; 标签2; ...")
+        self.tag_edit.setPlaceholderText(tr("标签1; 标签2; ...", "Tag 1; Tag 2; …"))
         tag_layout.addWidget(self.tag_edit, 1)
         layout.addLayout(tag_layout)
         
@@ -167,11 +181,11 @@ class SoftwareDetailPanel(QWidget):
         layout.addStretch()
         
         btn_layout = QHBoxLayout()
-        self.save_btn = QPushButton("保存")
+        self.save_btn = QPushButton(tr("保存", "Save"))
         self.save_btn.clicked.connect(self._save)
         btn_layout.addWidget(self.save_btn)
         
-        self.delete_btn = QPushButton("删除")
+        self.delete_btn = QPushButton(tr("删除", "Delete"))
         self.delete_btn.clicked.connect(self._delete)
         btn_layout.addWidget(self.delete_btn)
         
@@ -180,18 +194,18 @@ class SoftwareDetailPanel(QWidget):
     def _trigger_ocr(self):
         """触发OCR识别"""
         if not self.current_software:
-            self.status_label.setText("请先选择一个软著")
+            self.status_label.setText(tr("请先选择一个软著", "Select a software copyright first."))
             self.status_label.setStyleSheet("color: orange;")
             return
         
         if self.ocr_in_progress:
-            self.status_label.setText("OCR正在进行中，请稍候...")
+            self.status_label.setText(tr("OCR正在进行中，请稍候...", "OCR in progress. Please wait…"))
             self.status_label.setStyleSheet("color: orange;")
             return
         
         file_path = self.current_software.get('file_path')
         if not file_path:
-            self.status_label.setText("无证书文件路径")
+            self.status_label.setText(tr("无证书文件路径", "No certificate path"))
             self.status_label.setStyleSheet("color: red;")
             return
         
@@ -205,14 +219,14 @@ class SoftwareDetailPanel(QWidget):
         self.ocr_result.setPlainText(result)
         
         if result.startswith("[OCR Error]"):
-            self.status_label.setText("OCR失败")
+            self.status_label.setText(tr("OCR失败", "OCR failed"))
             self.status_label.setStyleSheet("color: red;")
         elif result.startswith("[OCR Warning]") or len(result.strip()) < 10:
-            self.status_label.setText("未识别到有效文本")
+            self.status_label.setText(tr("未识别到有效文本", "No readable text found"))
             self.status_label.setStyleSheet("color: orange;")
         else:
             char_count = len(result)
-            self.status_label.setText(f"OCR 成功，识别 {char_count} 字符")
+            self.status_label.setText(tr("OCR 成功，识别 {0} 字符", "OCR complete. Characters recognized: {0}").format(char_count))
             self.status_label.setStyleSheet("color: green;")
             self._parse_ocr_text()
     
@@ -220,7 +234,7 @@ class SoftwareDetailPanel(QWidget):
         """解析OCR文本并自动应用到表单"""
         text = self.ocr_result.toPlainText().strip()
         if not text:
-            self.status_label.setText("请先在文本框中输入或粘贴内容")
+            self.status_label.setText(tr("请先在文本框中输入或粘贴内容", "Enter or paste some text first."))
             self.status_label.setStyleSheet("color: orange;")
             return
         
@@ -230,7 +244,7 @@ class SoftwareDetailPanel(QWidget):
             # 自动应用解析结果
             self._apply_ocr_result()
         else:
-            self.status_label.setText("未能从文本中解析出有效信息")
+            self.status_label.setText(tr("未能从文本中解析出有效信息", "Could not extract any usable information from this text."))
             self.status_label.setStyleSheet("color: orange;")
     
     def _extract_from_ocr(self, text: str) -> Dict:
@@ -251,7 +265,7 @@ class SoftwareDetailPanel(QWidget):
     def _apply_ocr_result(self):
         """将OCR解析结果应用到表单"""
         if not self.parsed_data:
-            self.status_label.setText("无解析结果，请先触发OCR或解析文本")
+            self.status_label.setText(tr("无解析结果，请先触发OCR或解析文本", "Run OCR or parse text first."))
             self.status_label.setStyleSheet("color: orange;")
             return
         
@@ -261,11 +275,11 @@ class SoftwareDetailPanel(QWidget):
         not_found = []
         
         field_mapping = [
-            ('software_name', self.title_edit, "软件名称"),
-            ('version', self.version_edit, "版本号"),
-            ('registration_number', self.registration_number_edit, "登记号"),
-            ('copyright_holder', self.copyright_holder_edit, "著作权人"),
-            ('development_date', self.development_date_edit, "开发完成日期"),
+            ('software_name', self.title_edit, tr("软件名称", "Software name")),
+            ('version', self.version_edit, tr("版本号", "Version")),
+            ('registration_number', self.registration_number_edit, tr("登记号", "Registration number")),
+            ('copyright_holder', self.copyright_holder_edit, tr("著作权人", "Copyright holder")),
+            ('development_date', self.development_date_edit, tr("开发完成日期", "Completion date")),
         ]
         
         for key, edit_field, display_name in field_mapping:
@@ -296,7 +310,7 @@ class SoftwareDetailPanel(QWidget):
         self.current_software = software
         self.ocr_result.clear()
         self.parsed_data = None
-        self.status_label.setText("点击 OCR 按钮识别证书首页")
+        self.status_label.setText(tr("点击 OCR 按钮识别证书首页", "Run OCR on the first page of the certificate"))
         self.status_label.setStyleSheet("color: gray;")
         
         if not software:
@@ -319,7 +333,7 @@ class SoftwareDetailPanel(QWidget):
             tags = self.db.get_software_tags(software["id"]) if self.db else []
         except Exception as exc:
             self.load_software(None)
-            self.status_label.setText(f"无法加载证书标签：{exc}")
+            self.status_label.setText(tr("无法加载证书标签：{0}", "Could not load certificate tags: {0}").format(exc))
             self.status_label.setStyleSheet("color: red;")
             return
         self._fill_fields(software, [t["name"] for t in tags])
@@ -337,9 +351,9 @@ class SoftwareDetailPanel(QWidget):
         self.development_date_edit.setText(software.get('development_date', ''))
         
         rights_scope = software.get('rights_scope') or '全部权利'
-        if self.rights_scope_combo.findText(rights_scope) < 0:
-            self.rights_scope_combo.addItem(rights_scope)
-        self.rights_scope_combo.setCurrentText(rights_scope)
+        if self.rights_scope_combo.findData(rights_scope) < 0:
+            self.rights_scope_combo.addItem(rights_scope, rights_scope)
+        self.rights_scope_combo.setCurrentIndex(self.rights_scope_combo.findData(rights_scope))
         
         self.url_edit.setText(software.get('url', ''))
         
@@ -353,7 +367,7 @@ class SoftwareDetailPanel(QWidget):
             "version": self.version_edit.text(),
             "copyright_holder": self.copyright_holder_edit.text(),
             "development_date": self.development_date_edit.text(),
-            "rights_scope": self.rights_scope_combo.currentText(),
+            "rights_scope": self.rights_scope_combo.currentData(),
             "tags": self.tag_edit.text(),
         }
 
@@ -363,7 +377,7 @@ class SoftwareDetailPanel(QWidget):
         try:
             updates = {k: v.strip() for k, v in self._form().items() if v != self._baseline[k]}
             if not updates:
-                self.status_label.setText("没有待保存的修改")
+                self.status_label.setText(tr("没有待保存的修改", "No changes to save"))
                 return
             if "software_name" in updates:
                 updates["title"] = updates["software_name"]
@@ -375,11 +389,11 @@ class SoftwareDetailPanel(QWidget):
             )
             self.current_software.update(saved)
             self._fill_fields(saved, tag_names)
-            self.status_label.setText("软著信息已保存")
+            self.status_label.setText(tr("软著信息已保存", "Software copyright saved"))
             self.status_label.setStyleSheet("color: green;")
             self.data_changed.emit(saved["id"])
         except Exception as e:
-            self.status_label.setText(f"保存失败: {e}")
+            self.status_label.setText(tr("保存失败: {0}", "Could not save: {0}").format(e))
             self.status_label.setStyleSheet("color: red;")
 
     def _delete(self):

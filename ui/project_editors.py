@@ -24,7 +24,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.i18n import tr
 from db.projects import Project, Task
+
+
+def project_error(exc):
+    """Localize known validation errors without changing database or system messages."""
+    message = str(exc)
+    return tr(message, {
+        "记录已变更或删除，请刷新项目台账后重试。": "The record changed or was deleted. Refresh Projects and try again.",
+        "项目台账结构不兼容，请检查文献库版本。": "Incompatible project data. Check the library version.",
+        "请检查输入的文本格式。": "Check the text format.",
+        "请输入有效日期，格式为 YYYY-MM-DD。": "Enter a valid date in YYYY-MM-DD format.",
+        "请填写项目名称。": "Enter a project name.",
+        "标签不能包含分号或特殊字符。": "Remove semicolons and special characters from the tag.",
+        "请选择项目文件夹的完整路径。": "Enter the full path to the project folder.",
+        "项目归档状态无效。": "Invalid project archive status.",
+        "请填写任务名称。": "Enter a task name.",
+        "请选择早于 9999-12-31 的截止日期，以便导出全天日历。": "Choose a due date before 9999-12-31 for calendar export.",
+        "项目台账记录格式有误，请检查文献库。": "Invalid project record. Check the library.",
+        "请选择当前文献库中的项目。": "Choose a project in the current library.",
+        "项目已归档，请先恢复项目再修改任务。": "Restore the archived project before changing its tasks.",
+        "文献库已切换或更新，请刷新项目台账后重试。": "The library changed. Refresh Projects and try again.",
+        "存在未关联项目的任务，请检查文献库。": "Some tasks have no project. Check the library.",
+        "文献库已切换，请重新打开项目台账。": "The library changed. Reopen Projects.",
+        "项目名称已存在。": "A project with this name already exists.",
+        "该标签已关联其他项目。": "This tag belongs to another project.",
+        "只能批量添加当前项目下尚未保存、未完成的任务。": "Only new, open tasks for this project can be added in bulk.",
+        "任务存在自定义关联，无法安全移除。": "Custom links prevent this task from being removed safely.",
+    }.get(message, message))
 
 
 def _button(text, handler):
@@ -70,8 +98,8 @@ class _Editor(QDialog):
         self.error.hide()
         layout.addWidget(self.error)
         actions = QHBoxLayout()
-        self.cancel_button = _button("取消", self.reject)
-        self.save_button = _button("保存", self.accept)
+        self.cancel_button = _button(tr("取消", "Cancel"), self.reject)
+        self.save_button = _button(tr("保存", "Save"), self.accept)
         actions.addStretch()
         actions.addWidget(self.cancel_button)
         actions.addWidget(self.save_button)
@@ -84,7 +112,7 @@ class _Editor(QDialog):
         self.notes = _Notes()
         self.notes.setPlainText(record.notes)
         self.notes.setTabChangesFocus(True)
-        self.form.addRow("备注", self.notes)
+        self.form.addRow(tr("备注", "Notes"), self.notes)
         self.layout().insertWidget(1, _hint(notice))
 
     def accept(self):
@@ -92,12 +120,13 @@ class _Editor(QDialog):
             return
         try:
             if getattr(self.parentWidget(), "db", self.store.db) is not self.store.db:
-                raise ValueError("文献库已切换，请重新打开项目台账。")
+                raise ValueError(tr("文献库已切换，请重新打开项目台账。", "The library changed. Reopen Projects."))
             self.saved = self._save()
         except ValueError as exc:
-            self.error.setText(str(exc))
+            self.error.setText(project_error(exc))
         except (OSError, sqlite3.Error):
-            self.error.setText("保存失败，请检查文献库是否可写或被其他程序占用。")
+            self.error.setText(tr("保存失败，请检查文献库是否可写或被其他程序占用。",
+                                  "Could not save. Check whether the library is writable or in use."))
         else:
             super().accept()
             return
@@ -106,14 +135,14 @@ class _Editor(QDialog):
 
 class ProjectEditor(_Editor):
     def __init__(self, parent, store, tags, original=None):
-        super().__init__(parent, store, original, "编辑项目" if original else "新建项目")
+        super().__init__(parent, store, original, tr("编辑项目", "Edit project") if original else tr("新建项目", "New project"))
         project = original or Project()
         self.name = QLineEdit(project.name)
-        self.name.setPlaceholderText("必填")
-        self.form.addRow("项目名称", self.name)
+        self.name.setPlaceholderText(tr("必填", "Required"))
+        self.form.addRow(tr("项目名称", "Project name"), self.name)
         self.number = QLineEdit(project.number)
-        self.number.setPlaceholderText("可选，如项目批准号")
-        self.form.addRow("项目编号", self.number)
+        self.number.setPlaceholderText(tr("可选，如项目批准号", "Optional, e.g. grant number"))
+        self.form.addRow(tr("项目编号", "Project number"), self.number)
         self.tag = QComboBox()
         self.tag.setEditable(True)
         self.tag.setInsertPolicy(QComboBox.NoInsert)
@@ -123,30 +152,32 @@ class ProjectEditor(_Editor):
         self.tag.addItems(["", *sorted(set(tags))])
         self.tag.setEditText(project.tag)
         self.tag.lineEdit().setClearButtonEnabled(True)
-        self.tag.lineEdit().setPlaceholderText("选择或输入一个标签，留空暂不关联")
+        self.tag.lineEdit().setPlaceholderText(tr("选择或输入一个标签，留空暂不关联", "Select a tag, enter one or leave blank"))
         tags_row = QHBoxLayout()
-        self.use_name = _button("用项目名", lambda: self.tag.setEditText(self.name.text().strip()))
+        self.use_name = _button(tr("用项目名", "Use name"), lambda: self.tag.setEditText(self.name.text().strip()))
         self.use_name.setEnabled(bool(self.name.text().strip()))
         self.name.textChanged.connect(lambda text: self.use_name.setEnabled(bool(text.strip())))
         tags_row.addWidget(self.tag, 1)
         tags_row.addWidget(self.use_name)
-        self.form.addRow("成果标签", tags_row)
-        self.form.addRow("", _hint("仅汇总标签完全匹配的成果。更换标签会调整汇总范围，原有成果及标签保持不变。"))
+        self.form.addRow(tr("成果标签", "Output tag"), tags_row)
+        self.form.addRow("", _hint(tr("仅汇总标签完全匹配的成果。更换标签会调整汇总范围，原有成果及标签保持不变。",
+                                      "Only exact matches count. Existing records and tags stay unchanged.")))
         row = QHBoxLayout()
         row.setSpacing(6)
         self.folder = QLineEdit(project.folder)
-        self.folder.setAccessibleName("项目文件夹")
-        self.folder.setPlaceholderText("可选，输入路径或选择文件夹")
+        self.folder.setAccessibleName(tr("项目文件夹", "Project folder"))
+        self.folder.setPlaceholderText(tr("可选，输入路径或选择文件夹", "Optional path to a folder"))
         self.folder.setClearButtonEnabled(True)
-        self.browse_button = _button("选择…", self._browse)
+        self.browse_button = _button(tr("选择…", "Browse…"), self._browse)
         row.addWidget(self.folder, 1)
         row.addWidget(self.browse_button)
-        self.form.addRow("项目文件夹", row)
-        self._add_notes(project, "文件夹路径和备注随文献库备份，文件夹内容需另行备份。")
+        self.form.addRow(tr("项目文件夹", "Project folder"), row)
+        self._add_notes(project, tr("文件夹路径和备注随文献库备份，文件夹内容需另行备份。",
+                                    "Library backups include the path and notes. Back up the folder contents separately."))
         self.name.setFocus()
 
     def _browse(self):
-        path = QFileDialog.getExistingDirectory(self, "选择项目文件夹", self.folder.text(),
+        path = QFileDialog.getExistingDirectory(self, tr("选择项目文件夹", "Choose project folder"), self.folder.text(),
                                                 QFileDialog.DontResolveSymlinks)
         if path:
             self.folder.setText(path)
@@ -160,24 +191,24 @@ class ProjectEditor(_Editor):
 
 class TaskEditor(_Editor):
     def __init__(self, parent, store, project, original=None):
-        super().__init__(parent, store, original, "编辑待办" if original else "添加待办")
+        super().__init__(parent, store, original, tr("编辑待办", "Edit task") if original else tr("添加待办", "Add task"))
         self.task = original or Task(project_id=project.id)
         name = QLineEdit(project.name)
         name.setReadOnly(True)
         name.setCursorPosition(0)
         name.setFocusPolicy(Qt.ClickFocus)
-        self.form.addRow("所属项目", name)
+        self.form.addRow(tr("所属项目", "Project"), name)
         self.title = QLineEdit(self.task.title)
-        self.title.setPlaceholderText("必填，如核对中期报告的成果清单")
-        self.form.addRow("待办事项", self.title)
+        self.title.setPlaceholderText(tr("必填，如核对中期报告的成果清单", "Required, e.g. verify the list of publications"))
+        self.form.addRow(tr("待办事项", "Task"), self.title)
         self.owner = QLineEdit(self.task.owner)
-        self.owner.setPlaceholderText("可选")
-        self.form.addRow("负责人", self.owner)
-        self.has_due = QCheckBox("截止日期")
+        self.owner.setPlaceholderText(tr("可选", "Optional"))
+        self.form.addRow(tr("负责人", "Owner"), self.owner)
+        self.has_due = QCheckBox(tr("截止日期", "Due date"))
         self.due = QDateEdit()
-        self.due.setAccessibleName("截止日期")
+        self.due.setAccessibleName(tr("截止日期", "Due date"))
         self.due.setCalendarPopup(True)
-        self.due.setLocale(QLocale(QLocale.Chinese, QLocale.China))
+        self.due.setLocale(QLocale(tr("zh_CN", "en_US")))
         self.due.setDisplayFormat("yyyy-MM-dd")
         self.due.setDateRange(QDate(1, 1, 1), QDate(9999, 12, 30))
         self.due.setDate(QDate.fromString(self.task.due, Qt.ISODate) if self.task.due else QDate.currentDate())
@@ -188,16 +219,17 @@ class TaskEditor(_Editor):
         row = QHBoxLayout()
         row.setSpacing(5)
         row.addWidget(self.due, 1)
-        unset = QLabel("未设置")
+        unset = QLabel(tr("未设置", "Not set"))
         row.addWidget(unset, 1)
-        for label, days in (("今天", 0), ("明天", 1), ("一周后", 7)):
+        for label, days in ((tr("今天", "Today"), 0), (tr("明天", "Tomorrow"), 1), (tr("一周后", "In a week"), 7)):
             row.addWidget(_button(label, lambda checked=False, n=days: self._set_due(n)))
         self.form.addRow(self.has_due, row)
         self.has_due.toggled.connect(self.due.setVisible)
         self.has_due.toggled.connect(unset.setHidden)
         self.due.hide()
         self.has_due.setChecked(bool(self.task.due))
-        self._add_notes(self.task, "待办和备注随文献库备份。截止日期可暂不设置。")
+        self._add_notes(self.task, tr("待办和备注随文献库备份。截止日期可暂不设置。",
+                                      "Library backups include tasks and notes. The due date is optional."))
         self.title.setFocus()
 
     def _set_due(self, days):

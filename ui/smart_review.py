@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from core.i18n import label as ui_label, tr
 from core.llm_parser import load_settings
 from core.model_review import LIMIT, configuration
 from core.names import display_authors
@@ -25,13 +26,18 @@ from db.paper_review import set_reviewed
 from ui.list_filter import _version
 from ui.metadata_dialog import _button, _label
 
-_MODES = {"smart": "智能识别", "pdf": "只从 PDF 提取", "online": "只联网查题录", "model": "只用大模型核对"}
+_MODES = {
+    "smart": ("智能识别", "Smart recognition"),
+    "pdf": ("只从 PDF 提取", "Extract from PDF only"),
+    "online": ("只联网查题录", "Online metadata only"),
+    "model": ("只用大模型核对", "AI review only"),
+}
 
 
 class SmartReviewDialog(QDialog):
     def __init__(self, parent, papers, reasons, selected, dirty=None):
         super().__init__(parent)
-        self.setWindowTitle("题录核对 · 选择论文")
+        self.setWindowTitle(tr("题录核对 · 选择论文", "Review metadata · Select papers"))
         screen = self.screen().availableGeometry()
         self.resize(min(1020, screen.width() - 32), min(630, screen.height() - 64))
         self.db = parent.db
@@ -50,13 +56,13 @@ class SmartReviewDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
         choices = QHBoxLayout()
-        choices.addWidget(QLabel("核对方式"))
+        choices.addWidget(QLabel(tr("核对方式", "Method")))
         self.method = QComboBox()
         for key, name in _MODES.items():
-            self.method.addItem(name, key)
+            self.method.addItem(tr(*name), key)
         choices.addWidget(self.method)
         choices.addSpacing(12)
-        choices.addWidget(QLabel("选择范围"))
+        choices.addWidget(QLabel(tr("选择范围", "Scope")))
         self.scope = QComboBox()
         choices.addWidget(self.scope)
         choices.addStretch()
@@ -64,16 +70,16 @@ class SmartReviewDialog(QDialog):
         layout.addLayout(choices)
         layout.addWidget(self.hint)
         actions = QHBoxLayout()
-        actions.addWidget(_button("全部勾选", lambda: self._select(None)))
-        actions.addWidget(_button("清空", lambda: self._select(set())))
+        actions.addWidget(_button(tr("全部勾选", "Select all"), lambda: self._select(None)))
+        actions.addWidget(_button(tr("清空", "Clear"), lambda: self._select(set())))
         if self._selected:
-            actions.addWidget(_button("仅勾选列表选中项", self._choose_selected))
+            actions.addWidget(_button(tr("仅勾选列表选中项", "Select highlighted papers only"), self._choose_selected))
         actions.addStretch()
         self.summary = QLabel()
         actions.addWidget(self.summary)
         layout.addLayout(actions)
         self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["核对 · 论文标题", "当前作者", "检查原因", "提醒设置"])
+        self.table.setHorizontalHeaderLabels([tr("核对 · 论文标题", "Review · Paper title"), tr("当前作者", "Current authors"), tr("检查原因", "Reason for review"), tr("提醒设置", "Reminders")])
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -82,28 +88,27 @@ class SmartReviewDialog(QDialog):
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.setColumnWidth(1, 168)
-        self.table.setColumnWidth(3, self.fontMetrics().horizontalAdvance("已核实，不再提醒") + 46)
+        self.table.setColumnWidth(3, self.fontMetrics().horizontalAdvance(tr("已核实，不再提醒", "Verified, stop reminders")) + 46)
         for col in (0, 2):
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Stretch)
         layout.addWidget(self.table, 1)
-        self.reread = QCheckBox("署名仍不完整时，尝试本地 OCR 复读首页（耗时较长）")
+        self.reread = QCheckBox(tr("署名仍不完整时，尝试本地 OCR 复读首页（耗时较长）", "Try local OCR on page one if authors are still incomplete (slower)"))
         self.reread.setChecked(True)
-        self.online = QCheckBox("联网核对公开题录 · 仅将 DOI 或题名发送给 Crossref 和 OpenAlex")
-        self.model = QCheckBox("疑点仍未解决时，调用大模型核对首页文字")
+        self.online = QCheckBox(tr("联网核对公开题录 · 仅将 DOI 或题名发送给 Crossref 和 OpenAlex", "Check public metadata · Send only DOIs or titles to Crossref and OpenAlex"))
+        self.model = QCheckBox(tr("疑点仍未解决时，调用大模型核对首页文字", "Ask AI to review first-page text if questions remain"))
         self.model.setEnabled(bool(self.config))
         for option in (self.reread, self.online, self.model):
             layout.addWidget(option)
         if self.config:
-            info = (f"{self.config['llm_model']} · {self.config['host']}，每篇最多发送首页前 {LIMIT} 个字符，"
-                    "可能包含姓名、邮箱和摘要，服务可能计费。")
+            info = (tr("{0} · {1}，每篇最多发送首页前 {2} 个字符，可能包含姓名、邮箱和摘要，服务可能计费。", "{0} · {1}. Up to {2} characters from page one per paper, possibly including names, emails and abstracts. Charges may apply.").format(self.config['llm_model'], self.config['host'], LIMIT))
         else:
-            info = "如需使用 DeepSeek，请先在“设置 → 扫描设置”中启用并配置大模型。"
+            info = tr("如需使用 DeepSeek，请先在“设置 → 扫描设置”中启用并配置大模型。", "To use DeepSeek, enable and configure AI in Settings → Scan settings first.")
         self.model_info = _label(info)
         layout.addWidget(self.model_info)
         buttons = QHBoxLayout()
-        self.privacy = _label("联网选择仅本次有效。不会上传 PDF 或图片。")
+        self.privacy = _label(tr("联网选择仅本次有效。不会上传 PDF 或图片。", "Online options apply to this check only. No PDFs or images will be uploaded."))
         buttons.addWidget(self.privacy, 1)
-        buttons.addWidget(_button("关闭", self.reject))
+        buttons.addWidget(_button(tr("关闭", "Close"), self.reject))
         self.start = QPushButton()
         self.start.setAutoDefault(False)
         self.start.clicked.connect(self.accept)
@@ -133,9 +138,9 @@ class SmartReviewDialog(QDialog):
     def _set_scope(self, scope):
         with QSignalBlocker(self.scope):
             self.scope.clear()
-            self.scope.addItem(f"建议核对 ({len(self._reasons)})", "pending")
-            self.scope.addItem(f"已核实 ({len(self._reviewed)})", "reviewed")
-            self.scope.addItem(f"全部论文 ({len(self._papers)})", "all")
+            self.scope.addItem(tr("建议核对 ({0})", "Suggested ({0})").format(len(self._reasons)), "pending")
+            self.scope.addItem(tr("已核实 ({0})", "Verified ({0})").format(len(self._reviewed)), "reviewed")
+            self.scope.addItem(tr("全部论文 ({0})", "All papers ({0})").format(len(self._papers)), "all")
             self.scope.setCurrentIndex(self.scope.findData(scope))
         self._change_scope()
 
@@ -154,13 +159,13 @@ class SmartReviewDialog(QDialog):
         pid = paper["id"]
         reviewed = pid in self._reviewed
         why = self._reasons.get(pid, {})
-        full_reason = "、".join(why.values()) or ("已核实，不再提醒" if reviewed else "未发现明显疑点")
+        full_reason = tr("、", ", ").join(ui_label(value) for value in why.values()) or (tr("已核实，不再提醒", "Verified, stop reminders") if reviewed else tr("未发现明显疑点", "No apparent issues"))
         reason = full_reason
         if len(why) > 1:
-            short = {"authors": "作者", "title": "题名", "year": "年份", "venue": "期刊或会议"}
-            reason = "、".join(short[key] for key in why) + "需核对"
+            short = {"authors": tr("作者", "Authors"), "title": tr("题名", "Title"), "year": tr("年份", "Year"), "venue": tr("期刊或会议", "Journal or conference")}
+            reason = tr("、", ", ").join(short[key] for key in why) + tr("需核对", " · Needs review")
         if pid == self._dirty:
-            reason = "请先保存修改 · " + reason
+            reason = tr("请先保存修改 · ", "Save changes first · ") + reason
         for col, key in enumerate(("title", "authors", None)):
             value = str(paper.get(key) or "—") if key else reason
             if key == "authors":
@@ -173,9 +178,9 @@ class SmartReviewDialog(QDialog):
                     item.setFlags(Qt.NoItemFlags)
             self.table.setItem(index, col, item)
         if reviewed or why:
-            button = _button("恢复提醒" if reviewed else "已核实，不再提醒", lambda: self._toggle_review(paper))
+            button = _button(tr("恢复提醒", "Restore reminders") if reviewed else tr("已核实，不再提醒", "Verified, stop reminders"), lambda: self._toggle_review(paper))
             button.setEnabled(pid != self._dirty)
-            button.setToolTip("立即保存。更改关键题录或关联附件后会重新判断。")
+            button.setToolTip(tr("立即保存。更改关键题录或关联附件后会重新判断。", "Saved immediately. Key metadata or file changes trigger a new check."))
             self.table.setCellWidget(index, 3, button)
 
     def _toggle_review(self, paper):
@@ -183,10 +188,10 @@ class SmartReviewDialog(QDialog):
         mark = pid not in self._reviewed
         try:
             if _version(self.db) != self._version:
-                raise ValueError("文献库已变化，请刷新后重试。")
+                raise ValueError(tr("文献库已变化，请刷新后重试。", "Library changed. Refresh and try again."))
             set_reviewed(self.db, paper, mark)
         except (OSError, ValueError, sqlite3.Error) as exc:
-            QMessageBox.warning(self, "提醒设置未保存", str(exc))
+            QMessageBox.warning(self, tr("提醒设置未保存", "Reminders not saved"), str(exc))
             return
         self.review_changed = True
         self._version = _version(self.db)
@@ -236,16 +241,16 @@ class SmartReviewDialog(QDialog):
                             manual=any(p["id"] not in self._reasons for p in self.papers))
 
     def _update(self):
-        hint = ("仅勾选本次要核对的论文。已核实的论文不会自动勾选，题录或附件变化后重新判断。"
-                if self.rows else "此范围没有论文，可切换到其他范围。")
+        hint = (tr("仅勾选本次要核对的论文。已核实的论文不会自动勾选，题录或附件变化后重新判断。", "Select papers to review. Verified papers stay unchecked unless their metadata or files change.")
+                if self.rows else tr("此范围没有论文，可切换到其他范围。", "No papers in this scope. Try a different scope."))
         if self._dirty is not None:
-            hint += " 未保存修改的论文暂不参与。"
+            hint += tr(" 未保存修改的论文暂不参与。", " Papers with unsaved changes are excluded.")
         self.hint.setText(hint)
         count = len(self.papers)
-        self.summary.setText(f"已勾选 {count} 篇")
+        self.summary.setText(tr("已勾选 {0} 篇", "Papers selected: {0}").format(count))
         self.start.setEnabled(count > 0)
         cloud = self.online.isChecked() or self.model.isChecked()
         if self.mode == "smart":
-            self.start.setText(f"确认联网核对 {count} 篇" if cloud else "开始本地核对")
+            self.start.setText(tr("确认联网核对 {0} 篇", "Confirm online check ({0})").format(count) if cloud else tr("开始本地核对", "Start local check"))
         else:
-            self.start.setText(f"开始核对 {count} 篇" if self.mode == "pdf" else f"下一步 · 核对 {count} 篇")
+            self.start.setText(tr("开始核对 {0} 篇", "Start review ({0})").format(count) if self.mode == "pdf" else tr("下一步 · 核对 {0} 篇", "Next · Review ({0})").format(count))

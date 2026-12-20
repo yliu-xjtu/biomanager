@@ -30,11 +30,11 @@ from PySide6.QtWidgets import (
 )
 
 from core.achievement_export import project_counts
+from core.i18n import tr
 from db.projects import ProjectStore
-from ui.project_editors import ProjectEditor, TaskEditor
+from ui.project_editors import ProjectEditor, TaskEditor, project_error
 
 _ERRORS = (OSError, sqlite3.Error, ValueError)
-_STATES = ("全部待办", "已逾期", "7 日内到期", "未设日期", "已完成", "近期及逾期")
 
 
 def _day():
@@ -43,13 +43,13 @@ def _day():
 
 def _status(task, today):
     if task.completed:
-        return "完成 " + task.completed
+        return tr("完成 ", "Done ") + task.completed
     if not task.due:
-        return "未设日期"
+        return tr("未设日期", "No due date")
     days = (date.fromisoformat(task.due) - today).days
     if days < 0:
-        return f"逾期 {-days} 天"
-    return {0: "今天到期", 1: "明天到期"}.get(days, f"{days} 天后")
+        return tr(f"逾期 {-days} 天", "1 day overdue" if days == -1 else f"{-days} days overdue")
+    return {0: tr("今天到期", "Due today"), 1: tr("明天到期", "Due tomorrow")}.get(days, tr(f"{days} 天后", f"In {days} days"))
 
 
 def _button(layout, label, handler):
@@ -79,16 +79,20 @@ class ProjectPage(QWidget):
         layout = QHBoxLayout(self)
         left = QVBoxLayout()
         self.archive_filter = QComboBox()
-        self.archive_filter.addItems(["在研项目", "已归档项目"])
+        self.archive_filter.addItems([tr("在研项目", "Active projects"), tr("已归档项目", "Archived projects")])
         left.addWidget(self.archive_filter)
         self.sidebar = QListWidget()
         self.sidebar.setMinimumWidth(155)
         self.sidebar.setMaximumWidth(295)
         self.sidebar.setTextElideMode(Qt.ElideRight)
         self.sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.sidebar.setAccessibleName("项目选择")
+        self.sidebar.setAccessibleName(tr("项目选择", "Select project"))
         left.addWidget(self.sidebar, 1)
-        self.create = _button(left, "新建项目…", lambda: self.project_editor())
+        self.create = _button(left, tr("新建项目…", "New project…"), lambda: self.project_editor())
+        saving = QLabel(tr("项目和待办随当前文献库备份。项目文件夹需另行备份。",
+                           "Library backups include projects and tasks. Back up project folders separately."))
+        saving.setWordWrap(True)
+        left.addWidget(saving)
         layout.addLayout(left, 1)
         body = QVBoxLayout()
         layout.addLayout(body, 4)
@@ -96,42 +100,46 @@ class ProjectPage(QWidget):
         body.addLayout(header)
         self.heading = _line(header)
         self.heading.setStyleSheet("font-size: 17px; font-weight: bold;")
-        self.folder = _button(header, "打开目录", self.open_folder)
-        self.manage = QPushButton("管理项目")
+        self.folder = _button(header, tr("打开目录", "Open folder"), self.open_folder)
+        self.manage = QPushButton(tr("管理项目", "Manage project"))
         self.menu = QMenu(self.manage)
         self.manage.setMenu(self.menu)
-        self.edit_project = self.menu.addAction("编辑项目…", lambda: self.project_editor(self.project))
-        self.copy_folder = self.menu.addAction("复制目录路径", self._copy_folder)
+        self.edit_project = self.menu.addAction(tr("编辑项目…", "Edit project…"), lambda: self.project_editor(self.project))
+        self.copy_folder = self.menu.addAction(tr("复制目录路径", "Copy folder path"), self._copy_folder)
         self.menu.addSeparator()
-        self.archive = self.menu.addAction("归档项目", self._archive)
+        self.archive = self.menu.addAction(tr("归档项目", "Archive project"), self._archive)
         header.addWidget(self.manage)
-        self.refresh = _button(header, "刷新", self.reload)
+        self.refresh = _button(header, tr("刷新", "Refresh"), self.reload)
         info = QHBoxLayout()
         body.addLayout(info)
         self.summary = _line(info)
-        self.report = _button(info, "成果清单…", self._report)
-        self.calendar = _button(info, "截止日历…", self._calendar)
+        self.report = _button(info, tr("成果清单…", "Outputs…"), self._report)
+        self.calendar = _button(info, tr("截止日历…", "Calendar…"), self._calendar)
         rule = QFrame()
         rule.setFrameShape(QFrame.HLine)
         body.addWidget(rule)
         searchbar = QHBoxLayout()
         body.addLayout(searchbar)
         self.state = QComboBox()
-        self.state.setMinimumContentsLength(10)
-        self.state.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.state.setAccessibleName("按任务状态筛选")
-        self.state.addItems(_STATES)
+        self.state.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.state.setAccessibleName(tr("按任务状态筛选", "Filter by task status"))
+        self.states = (tr("全部待办", "All open"), tr("已逾期", "Overdue"), tr("7 日内到期", "Next 7 days"),
+                       tr("未设日期", "No due date"), tr("已完成", "Completed"), tr("近期及逾期", "Due soon or overdue"))
+        self.state.addItems(self.states)
         searchbar.addWidget(self.state)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索任务、负责人、项目或备注…")
+        self.search.setPlaceholderText(tr("搜索任务、负责人、项目或备注…", "Search tasks…"))
+        self.search.setToolTip(tr("搜索任务、负责人、项目、日期或备注", "Search tasks, owners, projects, dates or notes"))
         self.search.setClearButtonEnabled(True)
         self.search.setAcceptDrops(False)
         searchbar.addWidget(self.search, 1)
-        self.add_task = _button(searchbar, "新增待办…", self._add)
-        self.batch = _button(searchbar, "批量录入…", lambda: self._add(batch=True))
-        self.batch.setToolTip("每行输入一项待办，也可从 Excel 粘贴任务、负责人和截止日期")
+        self.add_task = _button(searchbar, tr("新增待办…", "Add task…"), self._add)
+        self.batch = _button(searchbar, tr("批量录入…", "Add multiple…"), lambda: self._add(batch=True))
+        self.batch.setToolTip(tr("每行输入一项待办，也可从 Excel 粘贴任务、负责人和截止日期",
+                                 "Enter one task per line or paste tasks, owners and due dates from Excel"))
         self.table = table = QTableWidget(0, 5)
-        table.setHorizontalHeaderLabels(["任务", "项目", "负责人", "截止日期", "进度"])
+        table.setHorizontalHeaderLabels([tr("任务", "Task"), tr("项目", "Project"), tr("负责人", "Owner"),
+                                         tr("截止日期", "Due date"), tr("进度", "Status")])
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.SingleSelection)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -157,9 +165,9 @@ class ProjectPage(QWidget):
         footer = QHBoxLayout()
         body.addLayout(footer)
         self.stats = _line(footer)
-        self.finish = _button(footer, "标为完成", self._complete)
-        self.edit_task = _button(footer, "编辑…", self._edit)
-        self.remove = _button(footer, "删除…", self._remove)
+        self.finish = _button(footer, tr("标为完成", "Mark done"), self._complete)
+        self.edit_task = _button(footer, tr("编辑…", "Edit…"), self._edit)
+        self.remove = _button(footer, tr("删除…", "Delete…"), self._remove)
         self.archive_filter.currentIndexChanged.connect(self._change_archive_filter)
         self.sidebar.currentRowChanged.connect(self._scope_changed)
         self.state.currentIndexChanged.connect(self._render)
@@ -206,7 +214,8 @@ class ProjectPage(QWidget):
         except _ERRORS as error:
             self.store, self.projects, self.tasks, self.counts = None, {}, [], {}
             self._populate("")
-            self.empty.setText(f"暂时无法读取项目台账，请刷新重试。\n{error}")
+            self.empty.setText(tr(f"暂时无法读取项目台账，请刷新重试。\n{error}",
+                                  f"Could not load projects. Refresh to try again.\n{project_error(error)}"))
             self.deadlines.emit(0, 0)
             return
         self.store, self.projects, self.tasks, self.counts = store, {p.id: p for p in projects}, tasks, counts
@@ -222,7 +231,7 @@ class ProjectPage(QWidget):
         ordered.sort(key=lambda p: p.name.casefold())
         with QSignalBlocker(self.sidebar):
             self.sidebar.clear()
-            self._sidebar_item("全部已归档" if self.archived else "全部在研项目", "")
+            self._sidebar_item(tr("全部已归档", "All archived") if self.archived else tr("全部在研项目", "All active"), "")
             row = 0
             for index, project in enumerate(ordered, 1):
                 self._sidebar_item(project.name, project.id)
@@ -272,12 +281,13 @@ class ProjectPage(QWidget):
         project = self.project
         scope = self._scope()
         ids = {p.id for p in scope}
-        self.heading.setText(project.name if project else f"任务总览 · {len(scope)} 个项目")
+        self.heading.setText(project.name if project else tr(f"任务总览 · {len(scope)} 个项目",
+                                        f"Task overview · Projects ({len(scope)})"))
         self.heading.setToolTip(escape(self.heading.text()))
         self.manage.setVisible(bool(project))
         self.folder.setVisible(bool(project and project.folder))
         self.copy_folder.setEnabled(bool(project and project.folder))
-        self.archive.setText("恢复项目" if self.archived else "归档项目…")
+        self.archive.setText(tr("恢复项目", "Restore project") if self.archived else tr("归档项目…", "Archive project…"))
         self.edit_project.setEnabled(not self.archived)
         self.report.setVisible(bool(project))
         self.report.setEnabled(bool(project and project.tag))
@@ -286,15 +296,16 @@ class ProjectPage(QWidget):
         self.batch.setEnabled(self.add_task.isEnabled())
         if project and project.tag:
             papers, patents, software = self.counts.get(project.tag, (0, 0, 0))
-            text = f"论文 {papers}  ·  专利 {patents}  ·  软著 {software}    #{project.tag}"
+            text = tr(f"论文 {papers}  ·  专利 {patents}  ·  软著 {software}    #{project.tag}",
+                      f"Papers {papers}  ·  Patents {patents}  ·  Software {software}    #{project.tag}")
         elif project:
-            text = "编辑项目并关联标签，即可统计项目成果。"
+            text = tr("编辑项目并关联标签，即可统计项目成果。", "Edit the project and choose a tag to count its outputs.")
         else:
-            text = "选择左侧项目可查看关联成果、打开项目目录。"
+            text = tr("选择左侧项目可查看关联成果、打开项目目录。", "Choose a project to view its outputs or open its folder.")
         self.summary.setText(text)
         self.summary.setToolTip(escape(text))
         self.scoped_tasks = [t for t in self.tasks if t.project_id in ids]
-        groups = [[] for _ in _STATES]
+        groups = [[] for _ in self.states]
         for task in self.scoped_tasks:
             if task.completed:
                 groups[4].append(task)
@@ -308,7 +319,7 @@ class ProjectPage(QWidget):
                     groups[1 if days < 0 else 2].append(task)
                     groups[5].append(task)
         with QSignalBlocker(self.state):
-            for i, name in enumerate(_STATES):
+            for i, name in enumerate(self.states):
                 self.state.setItemText(i, f"{name} ({len(groups[i])})")
         status = self.state.currentIndex()
         words = self.search.text().casefold().split()
@@ -349,32 +360,37 @@ class ProjectPage(QWidget):
         self.table.setVisible(bool(rows))
         self.empty.setVisible(not rows)
         if not scope:
-            message = "暂无归档项目" if self.archived else "点击左下角「新建项目」开始，或从常用文件夹右键创建。"
+            message = tr("暂无归档项目", "No archived projects") if self.archived else tr(
+                "点击左下角「新建项目」开始，或从常用文件夹右键创建。",
+                "Click “New project” or right-click a folder in Favorite Folders.")
         elif not self.scoped_tasks:
-            message = "项目暂无任务" if self.archived else "还没有任务，点击「新增待办」设置截止日期和负责人。"
+            message = tr("项目暂无任务", "No tasks in this project") if self.archived else tr(
+                "还没有任务，点击「新增待办」设置截止日期和负责人。", "Click “Add task” to set a due date and owner.")
         else:
-            message = "没有符合条件的任务，可切换状态或清空搜索。"
+            message = tr("没有符合条件的任务，可切换状态或清空搜索。",
+                         "No matching tasks. Try a different status or clear the search.")
         self.empty.setText(message)
-        self.stats.setText(f"逾期 {len(groups[1])}  ·  7 日内 {len(groups[2])}  ·  已完成 {len(groups[4])}")
+        self.stats.setText(tr(f"逾期 {len(groups[1])}  ·  7 日内 {len(groups[2])}  ·  已完成 {len(groups[4])}",
+                              f"Overdue {len(groups[1])}  ·  Next 7 days {len(groups[2])}  ·  Done {len(groups[4])}"))
         self._selection()
 
     def _selection(self):
         task = self._selected()
         for button in (self.edit_task, self.finish, self.remove):
             button.setEnabled(bool(task) and not self.archived)
-        self.finish.setText("重新打开" if task and task.completed else "标为完成")
+        self.finish.setText(tr("重新打开", "Reopen") if task and task.completed else tr("标为完成", "Mark done"))
         if task:
             value = f"{task.title}  ·  {task.notes}" if task.notes else task.title
         elif self.project:
             value = "  ·  ".join(s for s in (self.project.number, self.project.notes, self.project.folder) if s)
         else:
-            value = "选择一项任务查看备注，双击可编辑。"
+            value = tr("选择一项任务查看备注，双击可编辑。", "Select a task to view notes or double-click to edit.")
         self.notes.setText(" ".join(value.splitlines()))
         self.notes.setToolTip(escape(value))
 
 
     def _failed(self, error):
-        QMessageBox.warning(self, "台账未更新", str(error))
+        QMessageBox.warning(self, tr("台账未更新", "Could not update projects"), project_error(error))
         self.reload()
 
     def project_editor(self, original=None, *, name="", folder=""):
@@ -401,8 +417,10 @@ class ProjectPage(QWidget):
         if not project.archived:
             pending = sum(not task.completed for task in self.scoped_tasks)
             answer = QMessageBox.question(
-                self, "归档项目", f"归档当前项目后，{pending} 项待办将退出提醒和截止日历。"
-                "项目、任务和成果均保留，可随时恢复。继续吗？",
+                self, tr("归档项目", "Archive project"),
+                tr(f"归档当前项目后，{pending} 项待办将退出提醒和截止日历。项目、任务和成果均保留，可随时恢复。继续吗？",
+                   f"Archiving removes open tasks ({pending}) from reminders and the deadline calendar. "
+                   "You can restore the project with all its tasks and outputs at any time. Archive this project?"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return
@@ -419,16 +437,17 @@ class ProjectPage(QWidget):
     def _copy_folder(self):
         if self.project and self.project.folder:
             QApplication.clipboard().setText(self.project.folder)
-            self.notes.setText("已复制项目目录路径")
+            self.notes.setText(tr("已复制项目目录路径", "Project folder path copied"))
 
     def open_folder(self):
         if not self.project or not self.project.folder:
             return
         path = self.project.folder
         if not os.path.isabs(path) or not os.path.isdir(path):
-            QMessageBox.warning(self, "项目目录不可用", "请检查磁盘是否已连接，或编辑项目重新选择目录。")
+            QMessageBox.warning(self, tr("项目目录不可用", "Project folder unavailable"), tr("请检查磁盘是否已连接，或编辑项目重新选择目录。",
+                                        "Check the disk connection or select a new folder in Edit project."))
         elif not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
-            QMessageBox.warning(self, "无法打开目录", "请检查目录访问权限。")
+            QMessageBox.warning(self, tr("无法打开目录", "Could not open folder"), tr("请检查目录访问权限。", "Check folder permissions."))
 
     def _add(self, *, batch=False):
         if self.archived:
@@ -438,7 +457,7 @@ class ProjectPage(QWidget):
             return
         if len(scope) > 1:
             names = sorted(p.name for p in scope)
-            name, ok = QInputDialog.getItem(self, "新增待办", "所属项目", names, 0, False)
+            name, ok = QInputDialog.getItem(self, tr("新增待办", "Add task"), tr("所属项目", "Project"), names, 0, False)
             if not ok:
                 return
             project = next(p for p in scope if p.name == name)
@@ -456,7 +475,8 @@ class ProjectPage(QWidget):
             if dialog.exec():
                 self._clear_filters()
                 self._load(project.id, task_id="")
-                self.notes.setText(f"已录入 {len(dialog.saved)} 项待办，跳过 {dialog.skipped} 项重复任务。")
+                self.notes.setText(tr(f"已录入 {len(dialog.saved)} 项待办，跳过 {dialog.skipped} 项重复任务。",
+                                      f"Added {len(dialog.saved)} tasks. Skipped {dialog.skipped} duplicates."))
         finally:
             dialog.deleteLater()
 
@@ -486,14 +506,16 @@ class ProjectPage(QWidget):
             self._failed(exc)
             return
         self.reload()
-        self.notes.setText("已完成，可在「已完成」中重新打开。" if stamp else "已重新打开，可在「全部待办」中查看。")
+        self.notes.setText(tr("已完成，可在「已完成」中重新打开。", "Done. You can reopen the task under “Completed”.")
+                           if stamp else tr("已重新打开，可在「全部待办」中查看。", "Reopened. Find the task under “All open”."))
 
     def _remove(self):
         task = self._selected()
         if not task or self.archived:
             return
         answer = QMessageBox.question(
-            self, "删除任务", "确定删除所选任务及其备注？此操作无法撤销。\n" + task.title,
+            self, tr("删除任务", "Delete task"), tr("确定删除所选任务及其备注？此操作无法撤销。\n",
+                             "Delete the selected task and its notes? This cannot be undone.\n") + task.title,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer == QMessageBox.Yes:
             try:
@@ -515,7 +537,8 @@ class ProjectPage(QWidget):
         # 其他窗口可能归档了所选项目。刷新时绝不能把单个项目的日历扩展为全库。
         self.reload()
         if scope != self._scope():
-            QMessageBox.warning(self, "项目范围已变化", "台账已刷新，请确认项目范围后重新打开。")
+            QMessageBox.warning(self, tr("项目范围已变化", "Project selection changed"), tr("台账已刷新，请确认项目范围后重新打开。",
+                                        "Projects have been refreshed. Check the selection and reopen the calendar."))
             return
         dialog = ProjectCalendar(self, self.db, scope, self.scoped_tasks, self.today)
         try:

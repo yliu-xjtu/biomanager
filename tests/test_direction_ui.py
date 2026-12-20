@@ -10,9 +10,16 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QInputDialog,
+    QLineEdit,
+    QMessageBox,
+)
 
 from core.directions import DirectionStore
+from core.i18n import language, set_language
 from core.settings import read_preferences
 from db.database import Database
 from ui.directions import DirectionsPage
@@ -164,6 +171,47 @@ class DirectionUITests(unittest.TestCase):
             p._menu().actions()[-1].trigger()
         self.assertEqual(p.summary.text(), "1 个方向 · 1 名学生")
         self.assertNotEqual(DirectionStore().directions[0].students[0].id, first.id)
+        self.warning.assert_not_called()
+
+    def test_degree_and_reorder_keep_selection_and_values_across_languages(self):
+        self.addCleanup(set_language, language())
+        set_language("en")
+        p = self.show(DirectionsPage())
+        p.resize(560, 360)
+        self.add(p, "方向甲")
+        self.add(p, "同名", student=True)
+        self.assertFalse(p.up.isEnabled() or p.down.isEnabled())
+        self.add(p, "同名", student=True)
+        self.assertTrue(p.up.isEnabled())
+        self.assertFalse(p.down.isEnabled())
+        self.assertIn("Auto-saved", p.hint.text())
+        self.assertLessEqual(p.minimumSizeHint().width(), 560)
+        t = p.tree
+        self.assertEqual(t.headerItem().text(p.DEGREE_COLUMN), "Degree")
+        self.assertEqual(t.header().visualIndex(p.DEGREE_COLUMN), 1)
+        student_id = t.currentItem().data(0, Qt.UserRole)
+        pos = t.visualRect(t.indexFromItem(t.currentItem(), p.DEGREE_COLUMN)).center()
+        QTest.mouseClick(t.viewport(), Qt.LeftButton, pos=pos)
+        QTest.mouseDClick(t.viewport(), Qt.LeftButton, pos=pos)
+        self.app.processEvents()
+        combo = self.app.focusWidget()
+        self.assertIsInstance(combo, QComboBox)
+        self.assertEqual(combo.currentText(), "Unset")
+        QTest.keyClick(combo, Qt.Key_Down)
+        self.app.processEvents()
+        self.assertEqual(DirectionStore().directions[0].students[1].degree, "master")
+        p.up.click()
+        self.assertFalse(p.up.isEnabled())
+        self.assertTrue(p.down.isEnabled())
+        self.assertEqual(t.currentItem().data(0, Qt.UserRole), student_id)
+        self.assertEqual(DirectionStore().directions[0].students[0].id, student_id)
+        p.down.click()
+        self.assertEqual(DirectionStore().directions[0].students[1].id, student_id)
+        set_language("zh")
+        other = self.show(DirectionsPage())
+        self.assertIn("自动保存", other.hint.text())
+        self.assertEqual(other.tree.itemDelegateForColumn(p.DEGREE_COLUMN).displayText("master", None), "硕士")
+        self.assertEqual(other.tree.topLevelItem(0).child(1).text(0), "同名")
         self.warning.assert_not_called()
 
     def test_edit_error_conflict_reload_and_damaged_file(self):

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import fitz
 
+from core.i18n import tr
 from core.paths import attachment_path
 from core.scanner import compute_sha256, library_path
 from db.maintenance import (
@@ -54,12 +55,12 @@ def _missing_reason(root, path):
     try:
         target = attachment_path(root, path)
         if target is None:
-            return '其他系统的绝对路径，请重新定位附件'
+            return tr("其他系统的绝对路径，请重新定位附件", "Path from another system. Relink this attachment.")
         if target.is_file():
             return None
-        return "路径不是文件" if target.exists() else "文件不存在"
+        return tr("路径不是文件", "Path is not a file") if target.exists() else tr("文件不存在", "Missing file")
     except (OSError, ValueError):
-        return "无法访问原路径"
+        return tr("无法访问原路径", "Path inaccessible")
 
 
 def find_missing(db, *, cancelled=lambda: False) -> list[MissingAttachment]:
@@ -89,7 +90,7 @@ def find_missing(db, *, cancelled=lambda: False) -> list[MissingAttachment]:
 
 def _records(conn, item):
     """保存受影响条目和 PDF 记录的快照，确认时连同共享关系一起比较。"""
-    changed = ValueError("原条目或附件关联已变更，请重新检查。")
+    changed = ValueError(tr("原条目或附件关联已变更，请重新检查。", "The record or attachment link changed. Check again."))
     if item.kind == "paper":
         pdf = conn.execute("SELECT * FROM pdf_files WHERE id = ?", (item.file_id,)).fetchone()
         if not pdf or (pdf["path"], pdf["sha256"] or None) != (item.path, item.sha256):
@@ -101,7 +102,7 @@ def _records(conn, item):
         if not any(r["id"] == item.record_id and (r["title"] or "") == item.title for r in rows):
             raise changed
         if any(r["id"] is None for r in rows):
-            raise ValueError("该附件存在无效的论文关联，请先处理失效关联。")
+            raise ValueError(tr("该附件存在无效的论文关联，请先处理失效关联。", "Repair the broken paper link for this attachment first."))
         return (tuple(pdf), *map(tuple, rows)), tuple(r["id"] for r in rows)
     if item.kind not in _CERTIFICATES or item.file_id is not None or item.sha256 is not None:
         raise changed
@@ -123,7 +124,12 @@ def _file_state(path):
 def _validate_file(target, kind):
     suffix = target.suffix.lower()
     if suffix != ".pdf" and (kind == "paper" or suffix not in _IMAGE_TYPES):
-        raise ValueError("论文须选择 PDF，证书须选择 PDF 或受支持的图片。")
+        raise ValueError(
+            tr(
+                "论文须选择 PDF，证书须选择 PDF 或受支持的图片。",
+                "Choose a PDF for a paper, or a PDF or supported image for a certificate.",
+            )
+        )
     try:
         if suffix == ".pdf":
             with fitz.open(str(target)) as doc:
@@ -132,7 +138,12 @@ def _validate_file(target, kind):
         else:
             fitz.Pixmap(str(target))  # 校验图片可解码，不能只看扩展名。
     except Exception as exc:
-        raise ValueError("无法读取所选的 PDF 或证书图片，请检查文件格式。") from exc
+        raise ValueError(
+            tr(
+                "无法读取所选的 PDF 或证书图片，请检查文件格式。",
+                "Cannot read the selected PDF or certificate image. Check its format.",
+            )
+        ) from exc
 
 
 def _registered_files(conn, root, *, cancelled=lambda: False):
@@ -145,7 +156,7 @@ def _registered_files(conn, root, *, cancelled=lambda: False):
         UNION ALL SELECT NULL, path FROM software_files
     """):
         if cancelled():
-            raise InterruptedError("已停止检查附件。")
+            raise InterruptedError(tr("已停止检查附件。", "Attachment check stopped."))
         if not path or "\x00" in path:
             continue
         try:
@@ -171,7 +182,12 @@ def _registered_pdf(conn, root, target):
     for file_id, path, candidate in _registered_files(conn, root):
         if os.path.samestat(candidate, target_stat):
             if file_id is None or found is not None:
-                raise ValueError(f"所选文件已在库中登记，不能覆盖已有绑定：{path}")
+                raise ValueError(
+                    tr(
+                        f"所选文件已在库中登记，不能覆盖已有绑定：{path}",
+                        f"This file is already linked. Choose a different file.\n{path}",
+                    )
+                )
             found = file_id
     return found
 
@@ -181,12 +197,22 @@ def _merge_candidate(conn, item, new_id, match, count):
     row = conn.execute("SELECT * FROM pdf_files WHERE id = ?", (new_id,)).fetchone()
     owners = [r[0] for r in conn.execute("SELECT paper_id FROM paper_files WHERE pdf_file_id = ?", (new_id,))]
     if count != 1 or owners != [item.record_id] or not match or row["sha256"].lower() != item.sha256.lower():
-        raise ValueError("所选 PDF 已在库中登记，不能覆盖已有绑定或合并不同内容的附件。")
+        raise ValueError(
+            tr(
+                "所选 PDF 已在库中登记，不能覆盖已有绑定或合并不同内容的附件。",
+                "This PDF is already linked. Existing links cannot be overwritten or merged with different files.",
+            )
+        )
     if conn.execute("""
         SELECT 1 FROM pdf_fulltext a, pdf_fulltext b
         WHERE a.pdf_file_id = ? AND b.pdf_file_id = ? AND a.content IS NOT b.content
     """, (item.file_id, new_id)).fetchone():
-        raise ValueError("两个附件的全文索引内容不同，无法自动合并。")
+        raise ValueError(
+            tr(
+                "两个附件的全文索引内容不同，无法自动合并。",
+                "These attachments have different full-text indexes and cannot be merged automatically.",
+            )
+        )
     return tuple(row)
 
 
@@ -194,35 +220,40 @@ def _prepare(conn, db, item, new_path, *, occupied=None, verified=None):
     library = library_file(db)
     root = library.path.parent
     if item.library != library:
-        raise ValueError("文献库已切换，请重新检查。")
+        raise ValueError(tr("文献库已切换，请重新检查。", "The library changed. Check again."))
     records, ids = _records(conn, item)
     if not _missing_reason(root, item.path):
-        raise ValueError("原附件已恢复，无需重新定位。")
+        raise ValueError(tr("原附件已恢复，无需重新定位。", "The original attachment is available again. No relink needed."))
     target = attachment_path(root, new_path)
     if target is None:
-        raise ValueError('请选择本机上的文件。')
+        raise ValueError(tr("请选择本机上的文件。", "Choose a local file."))
     target = target.absolute()
     if not target.is_file():
-        raise ValueError("所选文件不存在或不是普通文件。")
+        raise ValueError(tr("所选文件不存在或不是普通文件。", "Choose an existing regular file."))
     state = _file_state(target)
     _validate_file(target, item.kind)
     # 批量查找只接受尚未占用的目标，文件指纹只在扫描时的文件状态未变时复用。
     if occupied is not None and state[:2] in occupied:
-        raise ValueError("目标已在库中登记，请单独核对。")
+        raise ValueError(tr("目标已在库中登记，请单独核对。", "This file is already linked. Review it individually."))
     merge_id = _registered_pdf(conn, root, target) if occupied is None else None
     if verified is not None and verified[0] != state:
-        raise ValueError("扫描后文件已变更，请重新查找。")
+        raise ValueError(tr("扫描后文件已变更，请重新查找。", "The file changed after scanning. Search again."))
     digest = compute_sha256(target) if verified is None else verified[1]
     if state != _file_state(target):
-        raise ValueError("所选文件已变更，请重新选择。")
+        raise ValueError(tr("所选文件已变更，请重新选择。", "The selected file changed. Choose again."))
     match = digest == item.sha256.lower() if item.sha256 else None
     if len(ids) > 1 and not match:
-        raise ValueError("多篇论文共享该附件，只能选择与原文件指纹相同的 PDF。")
+        raise ValueError(
+            tr(
+                "多篇论文共享该附件，只能选择与原文件指纹相同的 PDF。",
+                "This attachment is shared by several papers. Choose a PDF with the same fingerprint.",
+            )
+        )
     if merge_id is not None:
         records += (_merge_candidate(conn, item, merge_id, match, len(ids)),)
     stored_path = library_path(str(target), str(root))
     if not (root / stored_path).samefile(target):
-        raise ValueError("无法确定附件的相对路径，请直接选择原始文件。")
+        raise ValueError(tr("无法确定附件的相对路径，请直接选择原始文件。", "Cannot resolve the relative path. Choose the original file directly."))
     return RelinkPlan(item, str(target), match, ids, stored_path,
                       digest, records, state, merge_id)
 
@@ -246,11 +277,11 @@ def apply_relink(db, plan: RelinkPlan) -> Path:
     item = plan.item
     with maintenance_transaction(db) as conn:
         if _prepare(conn, db, item, plan.new_path) != plan:
-            raise ValueError("条目、关联关系或所选文件已变更，请重新检查。")
+            raise ValueError(tr("条目、关联关系或所选文件已变更，请重新检查。", "The record, link or selected file changed. Check again."))
         backup = safety_backup(db, "relink")
         target = Path(plan.new_path)
         if not _missing_reason(item.library.path.parent, item.path) or _file_state(target) != plan.file_state:
-            raise ValueError("备份期间附件发生变化，已停止重新定位。")
+            raise ValueError(tr("备份期间附件发生变化，已停止重新定位。", "An attachment changed during backup. Relinking stopped."))
         if plan.merge_file_id is not None:
             # 若新路径尚无全文索引则迁移旧索引；已有相同内容时只保留新路径版本。
             conn.execute("""

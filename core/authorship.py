@@ -11,6 +11,7 @@ from PySide6.QtCore import QLockFile
 
 from core import settings
 from core.front_page import first_page
+from core.i18n import tr
 from core.names import author_key, byline
 
 REVIEW = "待核对"
@@ -24,6 +25,11 @@ _STAR = r"[*∗⁎]"
 
 def _parts(text):
     return [part.strip() for part in re.split(r"[;；、\n]", text) if part.strip()]
+
+
+def _mailboxes(text):
+    # 逗号可分隔邮箱，但英文姓名中的逗号必须保留给 author_key。
+    return _parts(re.sub(r"[,，]", ";", text))
 
 
 @dataclass(frozen=True)
@@ -48,9 +54,12 @@ class Profile:
     def validate(self):
         if self.names or self.emails:
             if not self.aliases or any(not author_key(n) or len(n) > 120 for n in _parts(self.names)):
-                raise ValueError("请填写本人姓名，多种署名用分号分隔。")
-            if any(not _EMAIL.fullmatch(m) for m in _parts(self.emails)):
-                raise ValueError("请检查邮箱地址，多个邮箱用分号分隔。")
+                raise ValueError(tr("请填写本人姓名，多种署名用分号分隔。",
+                                    "Enter your full name. Separate name variants with semicolons."))
+            emails = _mailboxes(self.emails)
+            if self.emails and (not emails or any(not _EMAIL.fullmatch(m) for m in emails)):
+                raise ValueError(tr("请检查邮箱地址，多个邮箱用分号或逗号分隔。",
+                                    "Check your email addresses. Separate them with semicolons or commas."))
 
     def save(self):
         self.validate()
@@ -81,7 +90,7 @@ def evidence(text, profile):
     """不把末位署名、普通联系邮箱、同一行其他作者的邮箱或单独星号当作依据。"""
     text = normalize("NFKC", text).replace("\r", "\n")
     names = list(_patterns(profile))
-    emails = {mail.casefold() for mail in _parts(profile.emails)}
+    emails = {mail.casefold() for mail in _mailboxes(profile.emails)}
     marked = False
     for match in _MARKER.finditer(text):
         line = text[:match.start()].rsplit("\n", 1)[-1].strip()
@@ -151,7 +160,8 @@ def _file(db_path):
 def read_cache(db_path):
     path = _file(db_path)
     if path.is_symlink():
-        raise ValueError("署名记录为符号链接，请检查配置目录。")
+        raise ValueError(tr("署名记录为符号链接，请检查配置目录。",
+                            "The authorship file is a symbolic link. Check your settings folder."))
     try:
         data = settings._read_file(path)
     except FileNotFoundError:
@@ -161,10 +171,10 @@ def read_cache(db_path):
         try:
             item = Decision(**value)
         except TypeError as exc:
-            raise ValueError("署名记录格式有误。") from exc
+            raise ValueError(tr("署名记录格式有误。", "Invalid authorship file.")) from exc
         if (item.rank is not None and (type(item.rank) is not int or item.rank < 1)
                 or item.contact not in ("", "是", "否") or not isinstance(item.evidence, str)):
-            raise ValueError("署名记录格式有误。")
+            raise ValueError(tr("署名记录格式有误。", "Invalid authorship file."))
         result[key] = item
     return result
 
@@ -174,12 +184,14 @@ def save_cache(db_path, original, changes):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = QLockFile(str(path) + ".lock")
     if not lock.tryLock(100):
-        raise ValueError("署名记录正在写入或配置目录不可写。")
+        raise ValueError(tr("署名记录正在写入或配置目录不可写。",
+                            "The authorship file is busy or the settings folder is read-only."))
     try:
         current = read_cache(db_path)
         for key, decision in changes.items():
             if current.get(key) != original.get(key) and current.get(key) != decision:
-                raise ValueError("其他窗口已修改署名，请重新打开后核对。")
+                raise ValueError(tr("其他窗口已修改署名，请重新打开后核对。",
+                                    "Authorship changed in another window. Reopen this dialog to review it."))
             if decision == Decision():
                 current.pop(key, None)
             else:

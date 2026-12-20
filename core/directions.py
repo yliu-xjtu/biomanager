@@ -5,6 +5,7 @@ from uuid import uuid4
 from PySide6.QtCore import QLockFile
 
 from core import settings
+from core.i18n import tr
 
 
 @dataclass(frozen=True)
@@ -13,6 +14,7 @@ class Student:
     name: str
     goal: str = ""
     progress: str = ""
+    degree: str = ""
 
 
 @dataclass(frozen=True)
@@ -24,14 +26,70 @@ class Direction:
 
 def _text(value):
     if not isinstance(value, str) or "\0" in value:
-        raise ValueError("请输入有效的文字。")
+        raise ValueError(tr("请输入有效的文字。", "Enter valid text."))
     return value
 
 
 def _name(value):
     if not _text(value).strip() or "\n" in value or "\r" in value:
-        raise ValueError("方向名称和学生姓名不能为空或包含换行。")
+        raise ValueError(tr("方向名称和学生姓名不能为空或包含换行。", "Enter a non-empty name on a single line."))
     return value.strip()
+
+
+def _degree(value):
+    if value not in ("", "master", "phd"):
+        raise ValueError(tr("请选择硕士、博士或未填。", "Choose Master’s, PhD or Unset."))
+    return value
+
+
+def parse_directions(data) -> tuple[Direction, ...]:
+    """与备份校验共用。旧记录没有 degree，直接按未填读取。"""
+    if not isinstance(data, dict) or set(data) != {"directions"} or not isinstance(data["directions"], list):
+        raise ValueError
+    directions = []
+    ids, names, student_ids = set(), set(), set()
+    for row in data["directions"]:
+        if not isinstance(row, dict) or set(row) != {"id", "name", "students"} or not isinstance(row["students"], list):
+            raise ValueError
+        key, name = _name(row["id"]), _name(row["name"])
+        if key in ids or name in names:
+            raise ValueError
+        ids.add(key)
+        names.add(name)
+        students = []
+        for item in row["students"]:
+            if not isinstance(item, dict) or set(item) - {"degree"} != {"id", "name", "goal", "progress"}:
+                raise ValueError
+            student_id = _name(item["id"])
+            if student_id in student_ids:
+                raise ValueError
+            student_ids.add(student_id)
+            students.append(Student(
+                student_id, _name(item["name"]), _text(item["goal"]), _text(item["progress"]),
+                _degree(item.get("degree", ""))
+            ))
+        directions.append(Direction(key, name, tuple(students)))
+    return tuple(directions)
+
+
+def _record(direction):
+    data = asdict(direction)
+    # 未填时保留原字段集合，让未用培养层次的用户仍能用旧版打开。
+    for student in data["students"]:
+        if not student["degree"]:
+            del student["degree"]
+    return data
+
+
+def _shift(items, index, offset):
+    if type(offset) is not int or offset not in (-1, 1):
+        raise ValueError(tr("每次只能上移或下移一行。", "Move one row up or down at a time."))
+    target = index + offset
+    if not 0 <= target < len(items):
+        return items
+    rows = list(items)
+    rows[index], rows[target] = rows[target], rows[index]
+    return tuple(rows)
 
 
 class DirectionStore:
@@ -45,40 +103,18 @@ class DirectionStore:
 
     def _read(self):
         if self._path.is_symlink():
-            raise ValueError("研究方向文件是符号链接，请检查配置目录。")
+            raise ValueError(tr("研究方向文件是符号链接，请检查配置目录。",
+                                "The research groups file is a symbolic link. Check the settings folder."))
         try:
-            data = settings._read_file(self._path)
-            if set(data) != {"directions"} or not isinstance(data["directions"], list):
-                raise ValueError
-            directions = []
-            ids, names, student_ids = set(), set(), set()
-            for row in data["directions"]:
-                if set(row) != {"id", "name", "students"} or not isinstance(row["students"], list):
-                    raise ValueError
-                key, name = _name(row["id"]), _name(row["name"])
-                if key in ids or name in names:
-                    raise ValueError
-                ids.add(key)
-                names.add(name)
-                students = []
-                for item in row["students"]:
-                    if set(item) != {"id", "name", "goal", "progress"}:
-                        raise ValueError
-                    student_id = _name(item["id"])
-                    if student_id in student_ids:
-                        raise ValueError
-                    student_ids.add(student_id)
-                    students.append(Student(
-                        student_id, _name(item["name"]), _text(item["goal"]), _text(item["progress"])
-                    ))
-                directions.append(Direction(key, name, tuple(students)))
-            return tuple(directions)
+            return parse_directions(settings._read_file(self._path))
         except FileNotFoundError:
             return ()
         except (TypeError, ValueError, RecursionError) as exc:
-            raise ValueError("研究方向数据损坏，请检查 research_directions.json。原文件已保留。") from exc
+            raise ValueError(tr("研究方向数据损坏，请检查 research_directions.json。原文件已保留。",
+                                "Invalid research_directions.json. The original file was preserved.")) from exc
         except OSError as exc:
-            raise OSError("无法读取研究方向，请检查配置目录的访问权限。") from exc
+            raise OSError(tr("无法读取研究方向，请检查配置目录的访问权限。",
+                             "Could not read research groups. Check the settings folder permissions.")) from exc
 
     def reload(self):
         self._directions = self._read()
@@ -88,34 +124,37 @@ class DirectionStore:
         if directions == self._directions:
             return
         if len({d.name for d in directions}) != len(directions):
-            raise ValueError("该研究方向名称已存在。")
+            raise ValueError(tr("该研究方向名称已存在。", "A research group with this name already exists."))
         try:
             self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             lock = QLockFile(str(self._path) + ".lock")
             if not lock.tryLock(100):
-                raise ValueError("研究方向正在保存或目录不可写，请稍后重试。")
+                raise ValueError(tr("研究方向正在保存或目录不可写，请稍后重试。",
+                                    "The file is busy or the folder is read-only. Try again later."))
             try:
                 if self._read() != self._directions:
-                    raise ValueError("研究方向已在其他窗口修改，请刷新后重试。")
-                settings._write_file(self._path, {"directions": [asdict(d) for d in directions]})
+                    raise ValueError(tr("研究方向已在其他窗口修改，请刷新后重试。",
+                                        "Another window changed the research groups. Refresh and try again."))
+                settings._write_file(self._path, {"directions": [_record(d) for d in directions]})
                 self._directions = directions
             finally:
                 lock.unlock()
         except OSError as exc:
-            raise OSError("无法保存研究方向，请检查配置目录的权限和可用空间。") from exc
+            raise OSError(tr("无法保存研究方向，请检查配置目录的权限和可用空间。",
+                             "Could not save research groups. Check folder permissions and free space.")) from exc
 
     def _index(self, direction_id):
         for i, direction in enumerate(self._directions):
             if direction.id == direction_id:
                 return i
-        raise ValueError("该研究方向已不存在，请刷新后重新选择。")
+        raise ValueError(tr("该研究方向已不存在，请刷新后重新选择。", "This group no longer exists. Refresh and select again."))
 
     def _locate(self, student_id):
         for i, direction in enumerate(self._directions):
             for j, student in enumerate(direction.students):
                 if student.id == student_id:
                     return i, j
-        raise ValueError("该学生已不存在，请刷新后重新选择。")
+        raise ValueError(tr("该学生已不存在，请刷新后重新选择。", "This student no longer exists. Refresh and select again."))
 
     def add_direction(self, name):
         direction = Direction(uuid4().hex, _name(name))
@@ -129,37 +168,39 @@ class DirectionStore:
         self._save(rows)
 
     def move_direction(self, id, offset):
-        if type(offset) is not int or offset not in (-1, 1):
-            raise ValueError("每次只能上移或下移一个研究方向。")
-        i = self._index(id)
-        target = i + offset
-        if 0 <= target < len(self._directions):
-            rows = list(self._directions)
-            rows[i], rows[target] = rows[target], rows[i]
-            self._save(rows)
+        self._save(_shift(self._directions, self._index(id), offset))
 
     def remove_direction(self, id):
         i = self._index(id)
         if self._directions[i].students:
-            raise ValueError("该方向仍有学生，请先将学生移至其他方向或移除。")
+            raise ValueError(tr("该方向仍有学生，请先将学生移至其他方向或移除。",
+                                "Move or remove the students in this group first."))
         self._save(self._directions[:i] + self._directions[i + 1:])
 
-    def add_student(self, direction_id, name):
+    def add_student(self, direction_id, name, degree=""):
         i = self._index(direction_id)
-        student = Student(uuid4().hex, _name(name))
+        student = Student(uuid4().hex, _name(name), degree=_degree(degree))
         rows = list(self._directions)
         rows[i] = replace(rows[i], students=(*rows[i].students, student))
         self._save(rows)
         return student
 
     def edit_student(self, student_id, field, value):
-        if field not in ("name", "goal", "progress"):
-            raise ValueError("只能修改姓名、当前目标和进度。")
+        if field not in ("name", "degree", "goal", "progress"):
+            raise ValueError(tr("只能修改姓名、培养层次、当前目标和进度。",
+                                "Only name, degree, goal and progress can be edited."))
         i, j = self._locate(student_id)
         rows = list(self._directions)
         students = list(rows[i].students)
-        students[j] = replace(students[j], **{field: _name(value) if field == "name" else _text(value)})
+        validate = {"name": _name, "degree": _degree}.get(field, _text)
+        students[j] = replace(students[j], **{field: validate(value)})
         rows[i] = replace(rows[i], students=tuple(students))
+        self._save(rows)
+
+    def reorder_student(self, student_id, offset):
+        i, j = self._locate(student_id)
+        rows = list(self._directions)
+        rows[i] = replace(rows[i], students=_shift(rows[i].students, j, offset))
         self._save(rows)
 
     def _transfer(self, student_id, target):

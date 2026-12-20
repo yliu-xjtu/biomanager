@@ -4,6 +4,7 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
+from core.i18n import tr
 from core.paddle_jobs import JOB_MODELS, JOB_URL, JobError, is_job_url, run_job
 from core.settings import read_preferences
 
@@ -53,6 +54,54 @@ _SAFE_FAILURES = {
     for message in (_URL, _PAGE, _ASYNC, _MODEL, _TOKEN, _NETWORK, _TIMEOUT, _FORMAT, _FAILURE, *_STATUS.values())
 }
 _SAFE_FAILURES.update({"[OCR Warning] " + message: message for message in (_EMPTY, _IMAGE_ONLY)})
+
+
+# Keep the internal error protocol stable. Translate only known local messages
+# in the settings UI, never server response bodies or exception text.
+_EN_MESSAGES = {
+    _URL: "Enter a valid HTTPS service URL (API_URL).",
+    _PAGE: "This is a web page. Use the Baidu async API or the matching API_URL and TOKEN from the sync example.",
+    _ASYNC: "Use the default Baidu async URL or a sync API URL ending in /ocr or /layout-parsing.",
+    _MODEL: "Choose an available Baidu OCR model.",
+    _TOKEN: "Enter the TOKEN for this API_URL without a token prefix.",
+    _FAILURE: "Check the OCR service URL, TOKEN and network connection.",
+    _NETWORK: "Request failed. Check your connection and proxy settings.",
+    _TIMEOUT: "Request timed out. Try again later.",
+    _FORMAT: "Unexpected response. Check the OCR API URL and model.",
+    _EMPTY: "No text recognized. Check the model and image quality.",
+    _IMAGE_ONLY: "The service returned only an annotated image. Try a layout model or local OCR.",
+    _STATUS["400"]: "400 Request rejected. Check the model and API settings.",
+    _STATUS["401"]: "401 Authentication failed. Check your TOKEN.",
+    _STATUS["403"]: "403 Access denied. Check your TOKEN, access rights and quota.",
+    _STATUS["404"]: "404 Service not found. Check the full API_URL.",
+    _STATUS["413"]: "413 Image too large. Reduce its resolution or use local OCR.",
+    _STATUS["422"]: "422 Invalid request. Check the PaddleOCR API and model.",
+    _STATUS["429"]: "429 Too many requests. Check your daily quota or try later.",
+    _STATUS["500"]: "500 Service error. Try again later.",
+    _STATUS["503"]: "503 Service busy. Try again later.",
+    _STATUS["504"]: "504 Gateway timeout. Try again later.",
+    _STATUS["10001"]: "10001 Empty image. Check the attachment.",
+    _STATUS["10003"]: "10003 Image too large. Try local OCR.",
+    _STATUS["10004"]: "10004 Unsupported image format.",
+    _STATUS["10005"]: "10005 Could not read the image. Check the original.",
+    _STATUS["10007"]: "10007 Unsupported model. Choose another model.",
+    _STATUS["10008"]: "10008 Invalid model parameters. Check the model settings.",
+    _STATUS["10010"]: "10010 Job queue full. Try again later.",
+    _STATUS["11001"]: "11001 Job not found. Submit the job again.",
+    _STATUS["11002"]: "11002 Job expired. Submit the job again.",
+    _STATUS["11003"]: "11003 Baidu could not process the job. Try another model or local OCR.",
+    _STATUS["12001"]: "12001 Daily limit reached. Check your quota or use local OCR.",
+    _STATUS["12002"]: "12002 Too many status checks. Try again later.",
+    _STATUS["result_url"]: "Invalid Baidu storage URL. Download stopped.",
+    _STATUS["download"]: "Could not download results. Check your connection or try later.",
+    _STATUS["oversize"]: "Result too large. Try local OCR.",
+}
+
+
+def display_ocr_message(message):
+    if message not in _EN_MESSAGES:
+        message = _FAILURE
+    return tr(message, _EN_MESSAGES[message])
 
 
 def safe_test_failure(result) -> str:

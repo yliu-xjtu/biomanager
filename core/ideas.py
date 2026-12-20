@@ -55,6 +55,20 @@ class Idea:
         return all(word in text for word in query.casefold().split())
 
 
+def parse_ideas(data):
+    if not isinstance(data, dict) or set(data) != {"ideas"} or not isinstance(data["ideas"], list):
+        raise ValueError
+    entries = {}
+    for row in data["ideas"]:
+        if not isinstance(row, dict) or set(row) != set(Idea.__dataclass_fields__) or not isinstance(row["sources"], list):
+            raise ValueError
+        idea = Idea(**{**row, "sources": tuple(row["sources"])})
+        if idea.id in entries:
+            raise ValueError
+        entries[idea.id] = idea
+    return entries
+
+
 class IdeaStore:
     def __init__(self):
         self.path = settings.config_dir() / "research_ideas.json"
@@ -64,19 +78,7 @@ class IdeaStore:
         if self.path.is_symlink():
             raise ValueError("研究想法文件是符号链接，请检查配置目录。")
         try:
-            data = settings._read_file(self.path)
-            if set(data) != {"ideas"} or not isinstance(data["ideas"], list):
-                raise ValueError
-            entries = {}
-            for row in data["ideas"]:
-                if set(row) != set(Idea.__dataclass_fields__) or not isinstance(row["sources"], list):
-                    raise ValueError
-                row["sources"] = tuple(row["sources"])
-                idea = Idea(**row)
-                if idea.id in entries:
-                    raise ValueError
-                entries[idea.id] = idea
-            return entries
+            return parse_ideas(settings._read_file(self.path))
         except FileNotFoundError:
             return {}
         except (TypeError, ValueError, RecursionError) as exc:

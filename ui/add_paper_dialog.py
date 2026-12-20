@@ -11,6 +11,7 @@ import os
 import re
 import requests
 from typing import Dict, List, Optional
+from core.i18n import tr
 from core.doi import valid_doi
 from core.names import normalize_authors, normalize_venue
 
@@ -20,7 +21,7 @@ _DOI_HINT = re.compile(
     r'^(?:doi\s*[:：]|(?:https?://)?(?:dx\.)?doi\.org(?:/|$)|10\.(?:[^\s/]*\s*/|\d{4,}(?:\s|$)))',
     re.I,
 )
-_DOI_ERROR = "DOI 格式不正确，请输入完整的 DOI，例如 10.1109/ABC.2025.1234567。"
+_DOI_ERROR = tr("DOI 格式不正确，请输入完整的 DOI，例如 10.1109/ABC.2025.1234567。", "Enter a full DOI such as 10.1109/ABC.2025.1234567.")
 
 
 def _search_doi(query: str, search_type: str = 'auto') -> Optional[str]:
@@ -71,7 +72,7 @@ class SearchThread(QThread):
             
             doi = _search_doi(self.query, self.search_type)
             if doi:
-                self.progress.emit("正在通过DOI查询...")
+                self.progress.emit(tr("正在通过DOI查询...", "Looking up DOI…"))
                 result = query_crossref_by_doi(doi)
                 if self.isInterruptionRequested():
                     return
@@ -81,11 +82,11 @@ class SearchThread(QThread):
                     return
 
             query = doi or self.query
-            self.progress.emit("正在搜索Crossref...")
+            self.progress.emit(tr("正在搜索Crossref...", "Searching Crossref…"))
             results = list(query_crossref(title=query))
             if self.isInterruptionRequested():
                 return
-            self.progress.emit("正在搜索OpenAlex...")
+            self.progress.emit(tr("正在搜索OpenAlex...", "Searching OpenAlex…"))
             results.extend(query_openalex(title=query))
             self.finished.emit(_search_results(results, doi))
             
@@ -119,14 +120,14 @@ class DownloadThread(QThread):
             for i, (source_name, pdf_url) in enumerate(pdf_urls):
                 if self.isInterruptionRequested():
                     return
-                self.progress.emit(int((i / len(pdf_urls)) * 50), f"尝试: {source_name}...")
+                self.progress.emit(int((i / len(pdf_urls)) * 50), tr("尝试: {0}...", "Trying {0}…").format(source_name))
                 
                 try:
                     pdf_content = self._try_download(pdf_url, proxies, source_name)
                     
                     if pdf_content and not self.isInterruptionRequested():
                         save_path = self._save_download(pdf_content)
-                        self.progress.emit(100, f"下载完成 ({source_name})")
+                        self.progress.emit(100, tr("下载完成 ({0})", "Downloaded from {0}").format(source_name))
                         self.finished.emit(save_path)
                         return
                         
@@ -134,7 +135,9 @@ class DownloadThread(QThread):
                     logger.warning(f"Download failed from {source_name}: {e}")
                     continue
             
-            self.error.emit("无法从任何源下载PDF\n\n提示：如果您有机构订阅，请确保：\n1. 已连接校园网或VPN\n2. 在设置中配置了正确的代理")
+            self.error.emit(tr(
+                "无法从任何源下载PDF\n\n提示：如果您有机构订阅，请确保：\n1. 已连接校园网或VPN\n2. 在设置中配置了正确的代理",
+                "No PDF was available from any source.\n\nIf you have an institutional subscription, check your campus network or VPN connection and the proxy in Settings."))
             
         except Exception as e:
             logger.error(f"Download error: {e}")
@@ -189,7 +192,7 @@ class DownloadThread(QThread):
                 content.extend(chunk)
                 if total_size > 0:
                     progress = 50 + int((len(content) / total_size) * 50)
-                    self.progress.emit(progress, f"下载中... {len(content) // 1024}KB")
+                    self.progress.emit(progress, tr("下载中... {0}KB", "Downloading… {0} KB").format(len(content) // 1024))
 
         # 登录页和错误页可能也带有 application/pdf 响应头。
         return bytes(content) if content.startswith(b'%PDF-') else None
@@ -205,7 +208,7 @@ class DownloadThread(QThread):
                 if best_oa:
                     pdf_url = best_oa.get('url_for_pdf') or best_oa.get('url')
                     if pdf_url:
-                        self.progress.emit(60, "找到开放获取链接...")
+                        self.progress.emit(60, tr("找到开放获取链接...", "Found an open access link…"))
                         return self._try_download(pdf_url, proxies, "Open Access")
         except Exception as e:
             logger.warning(f"Unpaywall failed: {e}")
@@ -299,7 +302,7 @@ class AddPaperDialog(QDialog):
         self._cancelled = False
         self._download_on_selection = True
         
-        self.setWindowTitle("添加论文")
+        self.setWindowTitle(tr("添加论文", "Add paper"))
         self.setMinimumSize(700, 600)
         self._setup_ui()
     
@@ -309,7 +312,7 @@ class AddPaperDialog(QDialog):
         for worker in (self.search_thread, self.download_thread):
             if worker and worker.isRunning():
                 worker.requestInterruption()
-                self.cancel_btn.setText("正在取消…")
+                self.cancel_btn.setText(tr("正在取消…", "Canceling…"))
                 self.cancel_btn.setEnabled(False)
                 QTimer.singleShot(50, self.reject)
                 return
@@ -320,24 +323,24 @@ class AddPaperDialog(QDialog):
         layout.setSpacing(15)
         
         # 搜索区域
-        search_group = QGroupBox("搜索论文")
+        search_group = QGroupBox(tr("搜索论文", "Find a paper"))
         search_layout = QVBoxLayout()
         
-        hint_label = QLabel("输入 DOI 或标题检索，也可直接在下方填写论文详情。")
+        hint_label = QLabel(tr("输入 DOI 或标题检索，也可直接在下方填写论文详情。", "Search by DOI or title, or fill in the paper details below."))
         hint_label.setStyleSheet("color: gray; font-size: 11px;")
         search_layout.addWidget(hint_label)
         
         search_input_layout = QHBoxLayout()
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("输入DOI或论文标题...")
+        self.search_input.setPlaceholderText(tr("输入DOI或论文标题...", "Enter a DOI or paper title…"))
         self.search_input.returnPressed.connect(self._on_search)
         search_input_layout.addWidget(self.search_input)
         
-        self.search_btn = QPushButton("搜索")
+        self.search_btn = QPushButton(tr("搜索", "Search"))
         self.search_btn.clicked.connect(self._on_search)
         search_input_layout.addWidget(self.search_btn)
 
-        self.manual_btn = QPushButton("清空并手动录入")
+        self.manual_btn = QPushButton(tr("清空并手动录入", "Clear and enter manually"))
         self.manual_btn.clicked.connect(self._manual_entry)
         search_input_layout.addWidget(self.manual_btn)
         
@@ -351,12 +354,12 @@ class AddPaperDialog(QDialog):
         layout.addWidget(search_group)
         
         # 搜索结果表格
-        results_group = QGroupBox("搜索结果（点击选择）")
+        results_group = QGroupBox(tr("搜索结果（点击选择）", "Results (click to select)"))
         results_layout = QVBoxLayout()
         
         self.results_table = QTableWidget()
         self.results_table.setColumnCount(4)
-        self.results_table.setHorizontalHeaderLabels(["标题", "作者", "年份", "期刊/会议"])
+        self.results_table.setHorizontalHeaderLabels([tr("标题", "Title"), tr("作者", "Authors"), tr("年份", "Year"), tr("期刊/会议", "Journal / conference")])
         self.results_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.results_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.results_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -371,23 +374,23 @@ class AddPaperDialog(QDialog):
         layout.addWidget(results_group)
         
         # 论文详情（可编辑）
-        self.detail_group = QGroupBox("论文详情")
+        self.detail_group = QGroupBox(tr("论文详情", "Paper details"))
         detail_layout = QFormLayout()
         detail_layout.setSpacing(8)
         
         self.title_edit = QLineEdit()
-        detail_layout.addRow("标题:", self.title_edit)
+        detail_layout.addRow(tr("标题:", "Title"), self.title_edit)
         
         self.authors_edit = QLineEdit()
-        self.authors_edit.setPlaceholderText("作者1; 作者2; ...")
-        detail_layout.addRow("作者:", self.authors_edit)
+        self.authors_edit.setPlaceholderText(tr("作者1; 作者2; ...", "Author 1; Author 2; …"))
+        detail_layout.addRow(tr("作者:", "Authors"), self.authors_edit)
         
         self.year_edit = QLineEdit()
         self.year_edit.setMaximumWidth(100)
-        detail_layout.addRow("年份:", self.year_edit)
+        detail_layout.addRow(tr("年份:", "Year"), self.year_edit)
         
         self.venue_edit = QLineEdit()
-        detail_layout.addRow("期刊/会议:", self.venue_edit)
+        detail_layout.addRow(tr("期刊/会议:", "Journal / conference"), self.venue_edit)
         
         self.doi_edit = QLineEdit()
         detail_layout.addRow("DOI:", self.doi_edit)
@@ -399,14 +402,14 @@ class AddPaperDialog(QDialog):
         layout.addWidget(self.detail_group)
         
         # PDF下载选项
-        download_group = QGroupBox("PDF下载")
+        download_group = QGroupBox(tr("PDF下载", "PDF download"))
         download_layout = QVBoxLayout()
         
-        self.download_check = QCheckBox("尝试下载PDF到文献库根目录")
+        self.download_check = QCheckBox(tr("尝试下载PDF到文献库根目录", "Try to download the PDF to the library root folder"))
         self.download_check.clicked.connect(self._remember_download_choice)
         download_layout.addWidget(self.download_check)
         
-        download_hint = QLabel("注意：PDF下载依赖开放获取源，部分论文可能无法下载")
+        download_hint = QLabel(tr("注意：PDF下载依赖开放获取源，部分论文可能无法下载", "Some papers may be unavailable from open access sources."))
         download_hint.setStyleSheet("color: gray; font-size: 11px;")
         download_layout.addWidget(download_hint)
         
@@ -425,14 +428,14 @@ class AddPaperDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         
-        self.add_btn = QPushButton("添加论文")
+        self.add_btn = QPushButton(tr("添加论文", "Add paper"))
         self.add_btn.setEnabled(False)
         self.add_btn.clicked.connect(self._on_add_paper)
         self.title_edit.textChanged.connect(self._on_identity_changed)
         self.doi_edit.textChanged.connect(self._on_identity_changed)
         btn_layout.addWidget(self.add_btn)
         
-        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn = QPushButton(tr("取消", "Cancel"))
         self.cancel_btn.clicked.connect(self.reject)
         btn_layout.addWidget(self.cancel_btn)
         
@@ -485,18 +488,18 @@ class AddPaperDialog(QDialog):
             return
         query = self.search_input.text().strip()
         if not query:
-            QMessageBox.warning(self, "提示", "请输入DOI或论文标题")
+            QMessageBox.warning(self, tr("提示", "Note"), tr("请输入DOI或论文标题", "Enter a DOI or paper title."))
             return
         try:
             _search_doi(query)
         except ValueError as exc:
-            QMessageBox.warning(self, "提示", str(exc))
+            QMessageBox.warning(self, tr("提示", "Note"), str(exc))
             return
         
         self._set_busy(True)
         if self.selected_paper:
             self._fill_details(None)
-        self.search_status.setText("搜索中...")
+        self.search_status.setText(tr("搜索中...", "Searching…"))
         self.search_status.setStyleSheet("color: blue;")
         self.results_table.setRowCount(0)
         self.search_results = []
@@ -520,11 +523,11 @@ class AddPaperDialog(QDialog):
         ]
         
         if not results:
-            self.search_status.setText("未找到匹配的论文，可在下方手动填写。")
+            self.search_status.setText(tr("未找到匹配的论文，可在下方手动填写。", "No matches. You can enter the details below."))
             self.search_status.setStyleSheet("color: orange;")
             return
         
-        self.search_status.setText(f"找到 {len(results)} 条结果")
+        self.search_status.setText(tr("找到 {0} 条结果", "Results found: {0}").format(len(results)))
         self.search_status.setStyleSheet("color: green;")
         
         # 填充表格
@@ -547,7 +550,7 @@ class AddPaperDialog(QDialog):
         if self._cancelled:
             return
         self._set_busy(False)
-        self.search_status.setText(f"搜索失败: {error}")
+        self.search_status.setText(tr("搜索失败: {0}", "Search failed: {0}").format(error))
         self.search_status.setStyleSheet("color: red;")
     
     def _on_result_selected(self):
@@ -580,22 +583,22 @@ class AddPaperDialog(QDialog):
         if self._cancelled or not self.search_btn.isEnabled():
             return
         if not self.db:
-            QMessageBox.warning(self, "错误", "数据库未连接")
+            QMessageBox.warning(self, tr("错误", "Error"), tr("数据库未连接", "Database disconnected"))
             return
         
         title = self.title_edit.text().strip()
         if not title:
-            QMessageBox.warning(self, "提示", "请输入论文标题")
+            QMessageBox.warning(self, tr("提示", "Note"), tr("请输入论文标题", "Enter the paper title."))
             return
         raw_doi = self.doi_edit.text().strip()
         doi = valid_doi(raw_doi)
         if raw_doi and not doi:
-            QMessageBox.warning(self, "提示", _DOI_ERROR)
+            QMessageBox.warning(self, tr("提示", "Note"), _DOI_ERROR)
             self.doi_edit.setFocus()
             return
         year = self.year_edit.text().strip()
         if year and not re.fullmatch(r"[12][0-9]{3}", year):
-            QMessageBox.warning(self, "提示", "年份应为四位数字，也可以留空。")
+            QMessageBox.warning(self, tr("提示", "Note"), tr("年份应为四位数字，也可以留空。", "Enter a four-digit year or leave it blank."))
             self.year_edit.setFocus()
             return
         
@@ -633,7 +636,7 @@ class AddPaperDialog(QDialog):
                 if not self._already_added(paper_data['doi']):
                     self._start_download(paper_data)
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"无法添加论文: {e}")
+                QMessageBox.critical(self, tr("错误", "Error"), tr("无法添加论文: {0}", "Could not add paper: {0}").format(e))
         else:
             self._save_paper(paper_data)
     
@@ -644,8 +647,8 @@ class AddPaperDialog(QDialog):
         if not existing:
             return False
         QMessageBox.information(
-            self, "文献已存在",
-            f"该 DOI 已收录：{existing.get('title') or doi}\n可在列表中编辑已有条目或右键绑定 PDF。"
+            self, tr("文献已存在", "Paper already exists"),
+            tr("该 DOI 已收录：{0}\n可在列表中编辑已有条目或右键绑定 PDF。", "This DOI is already in your library: {0}\nEdit the existing entry or right-click it to link a PDF.").format(existing.get('title') or doi)
         )
         return True
 
@@ -655,7 +658,7 @@ class AddPaperDialog(QDialog):
         self.download_progress.setVisible(True)
         self.download_progress.setValue(0)
         self.download_status.setVisible(True)
-        self.download_status.setText("准备下载...")
+        self.download_status.setText(tr("准备下载...", "Preparing download…"))
         
         self.download_thread = DownloadThread(
             doi=paper_data.get('doi'),
@@ -677,7 +680,7 @@ class AddPaperDialog(QDialog):
         if self._cancelled:
             return
         self._set_busy(False)
-        self.download_status.setText(f"下载成功: {os.path.basename(pdf_path)}")
+        self.download_status.setText(tr("下载成功: {0}", "Downloaded {0}").format(os.path.basename(pdf_path)))
         self.download_status.setStyleSheet("color: green;")
         
         # 关联PDF文件
@@ -691,13 +694,13 @@ class AddPaperDialog(QDialog):
         if self._cancelled:
             return
         self._set_busy(False)
-        self.download_status.setText(f"下载失败: {error}")
+        self.download_status.setText(tr("下载失败: {0}", "Download failed: {0}").format(error))
         self.download_status.setStyleSheet("color: orange;")
         
         # 询问是否仍然添加论文（不带PDF）
         reply = QMessageBox.question(
-            self, "下载失败",
-            f"PDF下载失败: {error}\n\n是否仍然添加论文条目（不带PDF文件）？",
+            self, tr("下载失败", "Download failed"),
+            tr("PDF下载失败: {0}\n\n是否仍然添加论文条目（不带PDF文件）？", "PDF download failed: {0}\n\nAdd the paper without a PDF?").format(error),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes
         )
@@ -735,11 +738,11 @@ class AddPaperDialog(QDialog):
             paper_data['id'] = paper_id
             self.paper_added.emit(paper_data)
             
-            QMessageBox.information(self, "成功", 
-                f"论文已添加: {paper_data.get('title', '')[:50]}...")
+            QMessageBox.information(self, tr("成功", "Success"),
+                tr("论文已添加: {0}...", "Paper added: {0}…").format(paper_data.get('title', '')[:50]))
             self.accept()
             
         except Exception as e:
             logger.error(f"Failed to save paper: {e}")
-            QMessageBox.critical(self, "错误", f"保存失败: {e}")
+            QMessageBox.critical(self, tr("错误", "Error"), tr("保存失败: {0}", "Could not save: {0}").format(e))
             self._update_add_state()

@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import Qt, QThread
 from PySide6.QtWidgets import QLabel, QMessageBox
 
+from core.i18n import tr
 from core.import_services import target_id
 
 
@@ -20,23 +21,23 @@ def show_certificate_result(panel, applied, skipped, missing, hint=""):
     """补空后在当前面板反馈。只显示字段名称，不展示证件原文或覆盖已有值。"""
     messages = []
     if applied:
-        messages.append(f"已补充 {len(applied)} 项，请核对后保存。")
+        messages.append(tr("已补充 {0} 项，请核对后保存。", "Fields filled: {0}. Review and save.").format(len(applied)))
     if skipped:
-        messages.append(f"{len(skipped)} 项已有内容，已保留。")
+        messages.append(tr("{0} 项已有内容，已保留。", "Existing fields kept: {0}.").format(len(skipped)))
     if not messages:
-        messages.append("未能识别有效字段，请核对证书原文。")
-    panel.status_label.setText("".join(messages) + hint)
+        messages.append(tr("未能识别有效字段，请核对证书原文。", "No usable fields found. Check the original certificate."))
+    panel.status_label.setText(tr("", " ").join(messages + ([hint] if hint else [])))
     panel.status_label.setStyleSheet("color: green;" if applied else "color: orange;")
     panel.status_label.setToolTip("\n".join(
-        label + "　" + "、".join(fields)
-        for label, fields in (("已补充", applied), ("已保留", skipped), ("未识别", missing)) if fields
+        label + "　" + tr("、", ", ").join(fields)
+        for label, fields in ((tr("已补充", "Filled"), applied), (tr("已保留", "Kept"), skipped), (tr("未识别", "Not recognized"), missing)) if fields
     ))
 
 
 def _destination(config):
     host = urlsplit(config[0]).netloc
-    model = config[2] if len(config) == 3 else "同步接口"
-    return f"仅发送首页图片至 {host} · {model}，可能消耗额度。"
+    model = config[2] if len(config) == 3 else tr("同步接口", "Synchronous API")
+    return tr("仅发送首页图片至 {0} · {1}，可能消耗额度。", "Sends only the first page image to {0} · {1}. Charges may apply.").format(host, model)
 
 
 def refresh_ocr_action(panel):
@@ -45,9 +46,9 @@ def refresh_ocr_action(panel):
     if panel.ocr_in_progress:
         return
     cloud = ocr_mode() == "cloud"
-    panel.ocr_btn.setText("在线 OCR" if cloud else "本地 OCR")
+    panel.ocr_btn.setText(tr("在线 OCR", "Online OCR") if cloud else tr("本地 OCR", "Local OCR"))
     panel.ocr_target = None
-    text = "仅在本机识别附件首页，不上传。"
+    text = tr("仅在本机识别附件首页，不上传。", "Recognize the first page locally. Nothing is uploaded.")
     if cloud:
         config = get_cloud_config()
         error = cloud_config_error(*config)
@@ -63,7 +64,7 @@ def refresh_ocr_action(panel):
 def _direct_click(panel, config):
     # 仅对用户主动点击、展示内容与本次请求一致的在线按钮省略重复确认。
     return (panel.sender() is panel.ocr_btn and panel.ocr_btn.isVisible()
-            and panel.ocr_btn.text() == "在线 OCR" and panel.ocr_notice.isVisible()
+            and panel.ocr_btn.text() == tr("在线 OCR", "Online OCR") and panel.ocr_notice.isVisible()
             and panel.ocr_notice.text() == _destination(config)
             and panel.ocr_target == (target_id(config[0]), config[2:]))
 
@@ -86,7 +87,7 @@ class OCRThread(QThread):
             else:
                 self.result = ocr_pdf_page(self.pdf_path, page_num=0)
         except Exception:
-            self.result = "[OCR Error] 识别失败，请检查文件或在扫描设置中测试 OCR。"
+            self.result = tr("[OCR Error] 识别失败，请检查文件或在扫描设置中测试 OCR。", "[OCR Error] Recognition failed. Check the file or test OCR in Scan settings.")
         finally:
             self.cloud_config = None
 
@@ -101,26 +102,26 @@ def start_ocr(panel, record):
 
     worker = OCRThread(panel, record)
     if not worker.pdf_path:
-        panel.status_label.setText("请先到文献库检查中重新定位附件")
+        panel.status_label.setText(tr("请先到文献库检查中重新定位附件", "Relocate the attachment in Library check first."))
         return
     cloud = ocr_mode() == "cloud"
     if not is_ocr_configured():
-        panel.status_label.setText("OCR 暂不可用，请检查扫描设置。")
-        message = ("请在“设置 → 扫描设置”填写服务地址和密钥，或切换到本地 OCR。"
-                   if cloud else "请在“设置 → 扫描设置”检查中英文语言包目录。桌面版可留空使用内置语言包。")
-        QMessageBox.warning(panel, "OCR 暂不可用", message)
+        panel.status_label.setText(tr("OCR 暂不可用，请检查扫描设置。", "OCR unavailable. Check Scan settings."))
+        message = (tr("请在“设置 → 扫描设置”填写服务地址和密钥，或切换到本地 OCR。", "Enter the endpoint and key in Settings → Scan settings or switch to local OCR.")
+                   if cloud else tr("请在“设置 → 扫描设置”检查中英文语言包目录。桌面版可留空使用内置语言包。", "Check the Chinese and English language pack folder in Settings → Scan settings. Leave blank to use built-in desktop languages."))
+        QMessageBox.warning(panel, tr("OCR 暂不可用", "OCR unavailable"), message)
         return
     # 固定用户确认的服务，防止在确认窗口打开或任务排队时切换配置。
     config = get_cloud_config() if cloud else ()
     if cloud:
         error = cloud_config_error(*config)
         if error:
-            QMessageBox.warning(panel, "OCR 暂不可用", error)
+            QMessageBox.warning(panel, tr("OCR 暂不可用", "OCR unavailable"), error)
             return
         if not _direct_click(panel, config):
             refresh_ocr_action(panel)
             if QMessageBox.question(
-                panel, "使用在线 OCR", _destination(config) + "是否继续？",
+                panel, tr("使用在线 OCR", "Use online OCR"), _destination(config) + tr("是否继续？", " Continue?"),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             ) != QMessageBox.Yes:
                 return
@@ -128,11 +129,11 @@ def start_ocr(panel, record):
     panel.ocr_thread = worker
     panel.ocr_in_progress = True
     panel.ocr_btn.setEnabled(False)
-    panel.ocr_btn.setText("识别中...")
-    hint = f"正在等待 {config[2]} 返回识别结果…" if len(config) == 3 else "OCR 识别中，请稍候…"
+    panel.ocr_btn.setText(tr("识别中...", "Recognizing…"))
+    hint = tr("正在等待 {0} 返回识别结果…", "Waiting for {0}…").format(config[2]) if len(config) == 3 else tr("OCR 识别中，请稍候…", "OCR in progress. Please wait…")
     panel.status_label.setText(hint)
     panel.status_label.setStyleSheet("")
-    panel.ocr_result.setPlainText("正在使用在线 OCR…" if cloud else "正在本机识别…")
+    panel.ocr_result.setPlainText(tr("正在使用在线 OCR…", "Running online OCR…") if cloud else tr("正在本机识别…", "Running local OCR…"))
     worker.finished.connect(panel._on_ocr_finished, Qt.QueuedConnection)
     worker.start()
 

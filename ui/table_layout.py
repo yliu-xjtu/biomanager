@@ -141,7 +141,8 @@ class TableLayout(QObject):
             action.setEnabled(i >= 2)
             action.triggered.connect(lambda checked, col=i: self._toggle(col, checked))
         menu.addSeparator()
-        menu.addAction("恢复默认列布局", self._reset)
+        from core.i18n import tr
+        menu.addAction(tr("恢复默认列布局", "Reset column layout"), self._reset)
         return menu
 
     def _show_menu(self, pos):
