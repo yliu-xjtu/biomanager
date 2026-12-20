@@ -54,8 +54,9 @@ def _label(idea):
 
 
 class IdeasPage(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, db=None):
         super().__init__(parent)
+        self.db = self._bound_db = db
         self.setAcceptDrops(True)
         self._timer = QTimer(self, interval=450, singleShot=True)
         self._timer.timeout.connect(self.finish_edit)
@@ -89,6 +90,11 @@ class IdeasPage(QWidget):
         saving.setWordWrap(True)
         saving.setToolTip(tr("可在“设置 → 高级功能 → 保存与备份”中导出。素材原件需单独备份。",
                              "Export via Settings → Advanced Features → Saving and backup. Back up originals separately."))
+        if db is not None:
+            saving.setText(tr("笔记自动保存到当前文献库。素材只保存路径或链接，原件需另行备份。",
+                              "Notes save to this library. Sources are links only. Back up originals separately."))
+            saving.setToolTip(tr("换电脑后，若路径不同，请在“素材操作”中重新关联。",
+                                 "If the path changes on another computer, use Sources to relink the original."))
         left_layout.addWidget(saving)
 
         self.editor = QWidget()
@@ -130,6 +136,9 @@ class IdeasPage(QWidget):
         menu.addAction(tr("本机文件…", "Local files…"), self._choose_files)
         menu.addAction(tr("本机文件夹…", "Local folder…"), self._choose_folder)
         menu.addAction(tr("网页链接…", "Web link…"), self._add_link)
+        menu.addSeparator()
+        self.relink_file = menu.addAction(tr("重新关联文件…", "Relink file…"), lambda: self._relink(False))
+        self.relink_folder = menu.addAction(tr("重新关联文件夹…", "Relink folder…"), lambda: self._relink(True))
         self.add_button.setMenu(menu)
         self.excerpt = QPushButton(tr("摘录…", "Excerpt…"))
         self.excerpt.setToolTip(tr("从选中的 PDF、TXT 或 Markdown 文档摘录文字到笔记",
@@ -167,10 +176,24 @@ class IdeasPage(QWidget):
         self.reload()
 
     def reload(self):
+        # Any pending edit belongs to the previous store, even if the parent has switched db.
         if not self.finish_edit():
             return False
+        if self._bound_db is not self.db:
+            self._bound_db = self.db
+            self._active = self.store = None
+            self._query = ""
+            with QSignalBlocker(self.search), QSignalBlocker(self.list):
+                self.search.clear()
+                self.list.clear()
+                self.count.clear()
+            with QSignalBlocker(self.title), QSignalBlocker(self.note), QSignalBlocker(self.stage):
+                self.title.setText("")
+                self.note.setPlainText("")
+                self.stage.setCurrentIndex(0)
+            self._show_materials()
         try:
-            self.store = IdeaStore()
+            self.store = IdeaStore(db=self.db)
         except (OSError, ValueError) as exc:
             self._active = None
             self.new_button.setEnabled(False)
@@ -297,7 +320,8 @@ class IdeasPage(QWidget):
             self._row(item, idea)
         self._buttons()
         self.discard.hide()
-        self.status.setText(tr("已保存到本机", "Saved locally"))
+        self.status.setText(tr("已保存到当前文献库", "Saved to this library")
+                            if self.db is not None else tr("已保存到本机", "Saved locally"))
         return True
 
     def hideEvent(self, event):
@@ -306,7 +330,7 @@ class IdeasPage(QWidget):
 
     def _discard(self):
         if QMessageBox.question(self, tr("放弃更改", "Discard changes"),
-                                tr("放弃尚未保存的修改并重新加载本机记录？", "Discard unsaved edits and reload the local copy?"),
+                                tr("放弃尚未保存的修改并重新加载记录？", "Discard unsaved edits and reload the saved copy?"),
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             self._active = None
             self.reload()
@@ -363,15 +387,44 @@ class IdeasPage(QWidget):
                                      if sources else tr("素材 · 可拖入文件或文件夹", "Drop files or folders"))
         for source in sources:
             item = QListWidgetItem(source, self.materials)
-            item.setToolTip("<qt>" + escape(source) + "</qt>")
+            tip = escape(source)
+            if not local_path(source) and not web_link(source):
+                tip += "<br>" + tr("其他系统的路径。请在“素材操作”中重新关联本机原件。",
+                                   "Path from another system. Relink the local original in Sources.")
+            item.setToolTip("<qt>" + tip + "</qt>")
         self._material_state()
 
     def _material_state(self):
         from ui.idea_excerpt import can_excerpt
         item = self.materials.currentItem()
+        file_selected = bool(item and not web_link(item.text()))
+        self.add_button.setText(tr("素材操作", "Sources") if file_selected else tr("添加素材", "Add source"))
+        self.relink_file.setVisible(file_selected)
+        self.relink_folder.setVisible(file_selected)
         self.reveal.setEnabled(bool(item and local_path(item.text())))
         self.excerpt.setEnabled(bool(item and can_excerpt(item.text())))
         self.unlink.setEnabled(item is not None)
+
+    def _relink(self, folder):
+        index = self.materials.currentRow()
+        if index < 0 or not self.finish_edit():
+            return
+        sources = self._active.sources
+        if folder:
+            path = QFileDialog.getExistingDirectory(self, tr("重新关联文件夹", "Relink folder"))
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, tr("重新关联文件", "Relink file"))
+        if not path or path == sources[index]:
+            return
+        exists = os.path.isdir if folder else os.path.isfile
+        if not local_path(path) or not exists(path) or path in sources:
+            QMessageBox.warning(self, tr("无法重新关联", "Could not relink"),
+                                tr("请选择存在且尚未关联的本机原件。", "Choose an existing, unlinked local item."))
+            return
+        self._active = replace(self._active, sources=sources[:index] + (path,) + sources[index + 1:])
+        self._show_materials()
+        self.materials.setCurrentRow(index)
+        self.finish_edit()
 
     def _excerpt(self):
         from ui.idea_excerpt import choose_excerpt
@@ -407,9 +460,12 @@ class IdeasPage(QWidget):
         return True
 
     def _add_sources(self, paths):
+        paths = list(paths)
         if not paths:
             return
         try:
+            if any(not local_path(path) and not web_link(path) for path in paths):
+                raise ValueError("请添加本机文件、文件夹或 HTTP(S) 网页链接。")
             sources = tuple(dict.fromkeys((*self._active.sources, *paths)))
             self._active = replace(self._active, sources=sources)
         except ValueError as exc:
@@ -437,7 +493,11 @@ class IdeasPage(QWidget):
         elif local_path(value) and os.path.exists(value):
             opened = _launch(value, reveal)
         else:
-            opened = False
+            QMessageBox.warning(self, tr("素材路径不可用", "Source unavailable"),
+                                tr("原件可能在另一台电脑或已移动。请在“素材操作”中重新关联本机文件或文件夹。",
+                                   "The original may be on another computer or have moved. "
+                                   "Use Sources to relink a local file or folder."))
+            return
         if not opened:
             QMessageBox.warning(self, tr("无法打开素材", "Could not open source"), tr("请检查原件是否已移动，或系统是否已设置默认打开程序。",
                                         "Check whether the original has moved and a default application is set."))

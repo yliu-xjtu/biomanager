@@ -95,7 +95,8 @@ def smoke_test(*, english=False):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         configure_logging()
         try:
-            write_preferences({"dark_mode": english, "language": "en" if english else "zh"})
+            write_preferences({"dark_mode": english, "language": "en" if english else "zh", "show_ideas": True})
+            from core.ideas import IdeaStore
             from ui.main_window import MainWindow
 
             app = create_app()
@@ -126,7 +127,9 @@ def smoke_test(*, english=False):
                 raise RuntimeError("未加载保存的界面语言")
             if window.detail_panel.title_edit.text() != "测试文献" or not window.isVisible():
                 raise RuntimeError("无法显示文献详情")
-            window.close()
+            window.ideas_page.note.setPlainText("测试想法")
+            if not window.close() or [item.note for item in IdeaStore(db=db).entries.values()] != ["测试想法"]:
+                raise RuntimeError("研究想法未随文献库保存")
             return 0
         except Exception:
             logger.exception("启动自检失败")

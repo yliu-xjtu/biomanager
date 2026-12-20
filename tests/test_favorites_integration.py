@@ -105,7 +105,7 @@ class FavoritesIntegrationTests(unittest.TestCase):
             self.assertFalse(self.drop([]))
             self.assertFalse(self.drop([target], Qt.MoveAction))
             self.assertTrue(self.drop([self.directory, self.file, self.file]))
-            self.assertEqual([row.path for row in Favorites(key).entries], [str(target)])
+            self.assertEqual([row.path for row in Favorites(key, db=self.db).entries], [str(target)])
             w.refresh_action.trigger()
         self.scan.assert_not_called()
         self.assertEqual(self.db.get_all_papers()[0]["title"], "工作总结")

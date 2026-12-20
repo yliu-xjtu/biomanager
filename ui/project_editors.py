@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.favorites import local_path
 from core.i18n import tr
 from db.projects import Project, Task
 
@@ -177,8 +178,9 @@ class ProjectEditor(_Editor):
         self.name.setFocus()
 
     def _browse(self):
-        path = QFileDialog.getExistingDirectory(self, tr("选择项目文件夹", "Choose project folder"), self.folder.text(),
-                                                QFileDialog.DontResolveSymlinks)
+        current = self.folder.text()
+        path = QFileDialog.getExistingDirectory(self, tr("选择项目文件夹", "Choose project folder"),
+                                                current if local_path(current) else "", QFileDialog.DontResolveSymlinks)
         if path:
             self.folder.setText(path)
 

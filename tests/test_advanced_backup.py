@@ -4,7 +4,7 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -17,7 +17,9 @@ from core.directions import DirectionStore
 from core.favorites import Favorites
 from core.i18n import language, set_language
 from core.ideas import Idea, IdeaStore
-from ui.advanced_backup import AdvancedBackupDialog, show_advanced_backup
+from db.advanced import AdvancedStore
+from db.database import Database
+from ui.advanced_backup import AdvancedBackupDialog, import_legacy, show_advanced_backup
 from ui.directions import DirectionsPage
 from ui.favorites import FavoritesPage
 from ui.ideas import IdeasPage
@@ -189,3 +191,129 @@ class AdvancedBackupTests(unittest.TestCase):
             show_advanced_backup(window)
             show.assert_not_called()
         warning.assert_called_once()
+
+    def library_window(self):
+        window = QWidget()
+        self.addCleanup(window.deleteLater)
+        window.db = Database(str(self.root / "current.db"))
+        window._favorite_pages = {"files": FavoritesPage("files", window, db=window.db)}
+        window.directions_page = DirectionsPage(window, db=window.db)
+        window.ideas_page = IdeasPage(window, db=window.db)
+        window._refresh_legacy_notice = Mock()
+        self.question = self.enterContext(patch.object(QMessageBox, "question", return_value=QMessageBox.Yes))
+        self.info = self.enterContext(patch.object(QMessageBox, "information"))
+        self.warning = self.enterContext(patch.object(QMessageBox, "warning"))
+        return window
+
+    def test_legacy_import_is_explicit_preserves_old_data_and_refreshes_library_pages(self):
+        self.fill()
+        previous = snapshot()
+        originals = {p: p.read_bytes() for p in self.config.glob("*.json")}
+        window = self.library_window()
+        store = AdvancedStore(window.db)
+        dialog = AdvancedBackupDialog(window)
+        self.assertEqual(dialog.location.text(), window.db.db_path)
+        self.assertFalse(store.initialized())
+        self.question.return_value = QMessageBox.No
+        self.assertFalse(import_legacy(window))
+        self.assertEqual(self.question.call_args.args[-1], QMessageBox.No)
+        self.assertIn(window.db.db_path, self.question.call_args.args[2])
+        self.assertFalse(store.initialized())
+        self.question.return_value = QMessageBox.Yes
+        dialog.legacy_button.click()
+        self.warning.assert_not_called()
+        self.assertEqual(store.snapshot(), previous)
+        window._refresh_legacy_notice.assert_called_once()
+        self.assertEqual(window.directions_page.tree.topLevelItemCount(), 1)
+        self.assertEqual(window.directions_page.tree.topLevelItem(0).childCount(), 2)
+        self.assertEqual(window.ideas_page.list.count(), 1)
+        self.assertEqual(window._favorite_pages["files"].store.entries[0].path, str(self.original))
+        self.assertEqual({p: p.read_bytes() for p in self.config.glob("*.json")}, originals)
+        backups = list(self.root.glob("current_before_advanced_*.db"))
+        self.assertEqual(len(backups), 1)
+        self.assertFalse(AdvancedStore(Database(str(backups[0]))).initialized())
+        # The old data remains available but cannot overwrite current records.
+        IdeaStore().save(Idea(title="Legacy change"))
+        self.assertFalse(import_legacy(window))
+        self.assertEqual(self.question.call_count, 2)
+        self.assertEqual(store.snapshot(), previous)
+
+    def test_no_legacy_source_or_changed_preview_cannot_replace_library(self):
+        window = self.library_window()
+        self.assertFalse(import_legacy(window))
+        self.question.assert_not_called()
+        DirectionStore().add_direction("No students")
+        store = AdvancedStore(window.db)
+
+        def changed_local(*args):
+            IdeaStore().save(Idea(title="From another window"))
+            return QMessageBox.Yes
+
+        self.question.side_effect = changed_local
+        self.assertFalse(import_legacy(window))
+        self.assertFalse(store.initialized())
+        self.warning.assert_called_once()
+
+        def changed_destination(*args):
+            IdeaStore(window.db).save(Idea(title="Started here"))
+            return QMessageBox.Yes
+
+        self.question.side_effect = changed_destination
+        self.assertFalse(import_legacy(window))
+        self.assertEqual(next(iter(IdeaStore(window.db).entries.values())).title, "Started here")
+        self.assertFalse(list(self.root.glob("current_before_advanced_*.db")))
+
+    def test_json_export_and_restore_use_open_database_even_with_broken_local_files(self):
+        self.fill()
+        old_json = export_backup(self.export)
+        (self.config / "favorites.json").write_text("broken")
+        window = self.library_window()
+        window.ideas_page.new_button.click()
+        window.ideas_page.note.setPlainText("library only")
+        target = self.root / "library-export.json"
+        self.enterContext(patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "")))
+        self.enterContext(patch.object(QFileDialog, "getOpenFileName", return_value=(str(self.export), "")))
+
+        def interact(dialog):
+            dialog._export()
+            data = read_backup(target)
+            self.assertEqual(data, AdvancedStore(window.db).snapshot())
+            self.assertEqual(data["research_ideas.json"]["ideas"][0]["note"], "library only")
+            self.assertEqual(data["favorites.json"], {})
+            dialog._restore()
+            self.assertEqual(AdvancedStore(window.db).snapshot(), old_json)
+            self.assertEqual(window.ideas_page.note.toPlainText(), "note")
+            self.assertEqual((self.config / "favorites.json").read_text(), "broken")
+            undo = next(self.root.glob("current_before_advanced_*.db"))
+            self.assertEqual(AdvancedStore(Database(str(undo))).snapshot(), data)
+            self.assertIn(str(undo), self.info.call_args.args[2])
+
+        with patch.object(AdvancedBackupDialog, "exec", interact):
+            show_advanced_backup(window)
+        self.warning.assert_not_called()
+        window._refresh_legacy_notice.assert_called_once()
+
+    def test_empty_json_and_window_switch_cannot_clear_or_redirect_current_data(self):
+        export_backup(self.export)
+        window = self.library_window()
+        store = AdvancedStore(window.db)
+        DirectionStore(window.db).add_direction("Existing")
+        current = store.snapshot()
+        dialog = AdvancedBackupDialog(window)
+        self.enterContext(patch.object(QFileDialog, "getOpenFileName", return_value=(str(self.export), "")))
+        dialog._restore()
+        self.question.assert_not_called()
+        self.assertEqual(store.snapshot(), current)
+        self.export.unlink()
+        self.fill()
+        export_backup(self.export)
+
+        def switch(*args):
+            window.db = Database(str(self.root / "other.db"))
+            return QMessageBox.Yes
+
+        self.question.side_effect = switch
+        dialog._restore()
+        self.assertEqual(self.warning.call_count, 2)
+        self.assertEqual(store.snapshot(), current)
+        self.assertFalse(AdvancedStore(window.db).initialized())

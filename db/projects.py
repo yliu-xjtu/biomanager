@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import PurePosixPath, PureWindowsPath
 from uuid import uuid4
 
+from core.sync_paths import PREFIX, decode_paths, encode_paths
 from db.maintenance import library_file, maintenance_transaction, read_snapshot
 
 
@@ -55,8 +56,10 @@ _STALE = "记录已变更或删除，请刷新项目台账后重试。"
 
 
 def _schema_version(conn):
-    # SQLite 原地恢复备份时文件标识可能不变，但目标库的 schema_version 会递增。
-    return conn.execute("PRAGMA schema_version").fetchone()[0]
+    # First use of another advanced tab creates this optional table without changing projects.
+    version = conn.execute("PRAGMA schema_version").fetchone()[0]
+    optional = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='advanced_data'")
+    return version - optional.fetchone()[0]
 
 
 def _has_tables(conn):
@@ -111,9 +114,11 @@ def _task(new):
                    completed=_day(new.completed), notes=_clean(new.notes, multiline=True))
 
 
-def _record(kind, row):
+def _record(kind, row, library):
     values = dict(row)
     if kind is Project:
+        if isinstance(values["folder"], str) and values["folder"].startswith(PREFIX):
+            values = decode_paths({"projects": [values]}, library.path.parent)["projects"][0]
         if values["archived"] not in (0, 1):
             raise ValueError("项目归档状态无效。")
         values["archived"] = bool(values["archived"])
@@ -126,10 +131,10 @@ def _record(kind, row):
     return record
 
 
-def _check_original(conn, original):
+def _check_original(conn, original, library):
     table = _TABLES[type(original)]
     row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (original.id,)).fetchone()
-    if not row or _record(type(original), row) != original:
+    if not row or _record(type(original), row, library) != original:
         raise ValueError(_STALE)
 
 
@@ -152,12 +157,14 @@ class ProjectStore:
     def __init__(self, db):
         self.db = db
         self.library = library_file(db)
+        self._restore_count = getattr(db, "_restore_count", 0)
         with read_snapshot(db) as conn:
             self._version = _schema_version(conn)
             self._check_library(conn)
 
     def _check_library(self, conn):
-        if self.library != library_file(self.db) or self._version != _schema_version(conn):
+        if (self.library != library_file(self.db) or self._version != _schema_version(conn)
+                or self._restore_count != getattr(self.db, "_restore_count", 0)):
             raise ValueError("文献库已切换或更新，请刷新项目台账后重试。")
 
     def snapshot(self) -> tuple[list[Project], list[Task]]:
@@ -165,8 +172,8 @@ class ProjectStore:
             self._check_library(conn)
             if not _has_tables(conn):
                 return [], []
-            projects = [_record(Project, r) for r in conn.execute("SELECT * FROM research_projects ORDER BY rowid")]
-            tasks = [_record(Task, r) for r in conn.execute("SELECT * FROM project_tasks ORDER BY rowid")]
+            projects = [_record(Project, r, self.library) for r in conn.execute("SELECT * FROM research_projects ORDER BY rowid")]
+            tasks = [_record(Task, r, self.library) for r in conn.execute("SELECT * FROM project_tasks ORDER BY rowid")]
             ids = {p.id for p in projects}
             if any(task.project_id not in ids for task in tasks):
                 raise ValueError("存在未关联项目的任务，请检查文献库。")
@@ -197,9 +204,16 @@ class ProjectStore:
 
         with self._write() as conn:
             if original:
-                _check_original(conn, original)
+                _check_original(conn, original, self.library)
             values = asdict(new)
             if isinstance(new, Project):
+                # Keep legacy absolute paths usable on shares without a portable library root.
+                try:
+                    values = encode_paths({"projects": [values]}, self.library.path.parent)["projects"][0]
+                except ValueError:
+                    pass
+                # Return exactly the decoded snapshot used for subsequent optimistic checks.
+                new = _record(Project, values, self.library)
                 # SQLite 允许 UNIQUE 字段存在多个 NULL，即多个项目可以暂不关联标签。
                 values["tag"] = new.tag or None
                 same = conn.execute("""SELECT name FROM research_projects
@@ -232,7 +246,7 @@ class ProjectStore:
             pending.append(_task(task))
         added = []
         with self._write() as conn:
-            _check_original(conn, project)
+            _check_original(conn, project, self.library)
             _active_project(conn, project.id)
             # 取得写锁后再核对现有待办，避免与另一窗口同时粘贴产生重复项。
             known = {tuple(row) for row in conn.execute(
@@ -248,7 +262,7 @@ class ProjectStore:
 
     def remove_task(self, original: Task):
         with self._write() as conn:
-            _check_original(conn, original)
+            _check_original(conn, original, self.library)
             _active_project(conn, original.project_id)
             # 不允许用户自定义表通过级联删除丢失数据。
             if conn.execute("""SELECT 1 FROM sqlite_master m, pragma_foreign_key_list(m.name) f

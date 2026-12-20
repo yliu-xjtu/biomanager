@@ -69,8 +69,10 @@ class DirectionsPage(QWidget):
     FIELDS = ("name", "goal", "progress", "degree")
     DEGREE_COLUMN = FIELDS.index("degree")
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, db=None):
         super().__init__(parent)
+        self.db = db
+        self._shown_db = db
         self.store = None
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
@@ -130,11 +132,16 @@ class DirectionsPage(QWidget):
 
     def reload(self):
         self.finish_edit()
+        if self.db is not self._shown_db:
+            # 两个库可能来自同一份备份，不能沿用旧库里的选择和折叠状态。
+            with QSignalBlocker(self.tree):
+                self.tree.clear()
+            self._shown_db = self.db
         try:
-            self.store = DirectionStore()
+            self.store = DirectionStore(self.db)
         except (OSError, ValueError) as exc:
             self.store = None
-            self.hint.setText(tr(f"{exc}  请检查后使用“刷新研究方向”重试。", f"{exc}  Check the file and refresh this tab."))
+            self.hint.setText(tr(f"{exc}  请检查后使用“刷新研究方向”重试。", f"{exc}  Check the data and refresh this tab."))
             self.tree.clear()
             self.summary.clear()
             self.add_group.setEnabled(False)
@@ -161,7 +168,12 @@ class DirectionsPage(QWidget):
         else:
             hint = tr("双击编辑或选择培养层次，回车或点别处保存。学生和方向均可上移、下移。",
                       "Double-click to edit or choose a degree. Press Enter or click away to save. Use Up or Down to reorder.")
-        self.hint.setText(tr("自动保存到本机，所有文献库共用。", "Auto-saved locally across libraries. ") + hint)
+        if self.db is None:
+            saved = tr("自动保存到本机配置目录。", "Auto-saved in the local settings folder. ")
+        else:
+            saved = tr("自动保存到当前文献库（.db），随文献库一起备份。",
+                       "Auto-saved in the current library (.db) and included in its backups. ")
+        self.hint.setText(saved + hint)
         selected = None
         with QSignalBlocker(tree):
             tree.clear()

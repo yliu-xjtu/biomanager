@@ -143,7 +143,7 @@ class ResearchWorkflows(unittest.TestCase):
         self.assertFalse(read_preferences()["show_ideas"])
         w.ideas_action.trigger()
         self.assertIn("选中的原文", w.ideas_page.note.toPlainText())
-        self.assertEqual(len(IdeaStore().entries), 1)
+        self.assertEqual(len(IdeaStore(db=self.db).entries), 1)
         self.assertEqual(path.read_bytes(), b"test")
         self.warning.assert_not_called()
 
@@ -160,7 +160,7 @@ class ResearchWorkflows(unittest.TestCase):
             self.assertFalse(w.close())
             self.assertEqual(page.note.toPlainText(), "保留草稿")
         self.assertTrue(w.close())
-        self.assertEqual(next(iter(IdeaStore().entries.values())).note, "保留草稿")
+        self.assertEqual(next(iter(IdeaStore(db=self.db).entries.values())).note, "保留草稿")
 
     def test_existing_paper_column_layout_preserved(self):
         w = self.window()

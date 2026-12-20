@@ -265,6 +265,7 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._load_theme_setting()
         self.refresh_table()
+        self._refresh_legacy_notice()
     
     def _get_abs_path(self, rel_path):
         if not rel_path:
@@ -283,6 +284,21 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
+        self.legacy_notice = QWidget()
+        notice = QHBoxLayout(self.legacy_notice)
+        notice.setContentsMargins(0, 0, 0, 0)
+        caption = QLabel(tr("检测到旧版本机资料。可将常用项、研究方向和研究想法导入当前文献库。",
+                            "Found local data from an earlier version. Import favorites, research groups and ideas into this library."))
+        caption.setWordWrap(True)
+        notice.addWidget(caption, 1)
+        self.import_legacy_button = QPushButton(tr("查看并导入…", "Review and import…"))
+        self.import_legacy_button.clicked.connect(self._import_legacy)
+        notice.addWidget(self.import_legacy_button)
+        later = QPushButton(tr("暂不导入", "Later"))
+        later.clicked.connect(self.legacy_notice.hide)
+        notice.addWidget(later)
+        self.legacy_notice.hide()
+        layout.addWidget(self.legacy_notice)
         
         toolbar = QHBoxLayout()
         toolbar.setSpacing(4)
@@ -768,6 +784,36 @@ class MainWindow(QMainWindow):
     def _tool_page(self):
         return self.tab_widget.currentWidget() if self.tab_widget.currentIndex() >= 3 else None
 
+    def _refresh_legacy_notice(self):
+        from core.advanced_backup import has_records, snapshot
+        from core.settings import config_dir
+        from db.advanced import AdvancedStore
+
+        self.legacy_notice.hide()
+        try:
+            root = config_dir()
+            if not self.db or not any((root / name).is_file() for name in
+                                      ("favorites.json", "research_directions.json", "research_ideas.json")):
+                return
+            if not AdvancedStore(self.db).initialized() and has_records(snapshot()):
+                self.legacy_notice.show()
+        except (ValueError, OSError):
+            self.statusBar().showMessage(tr("请在“设置 → 高级功能 → 保存与备份”检查旧版资料。",
+                                            "Check previous data in Settings → Advanced Features → Saving and backup."))
+
+    def _import_legacy(self):
+        from ui.advanced_backup import import_legacy
+        import_legacy(self)
+
+    def _finish_advanced_edits(self):
+        # Commit the pending editor against its original library before a switch or snapshot.
+        if self.ideas_page and not self.ideas_page.finish_edit():
+            self._show_ideas()
+            return False
+        if self.directions_page:
+            self.directions_page.finish_edit()
+        return True
+
     def _set_ideas(self, enabled, *, persist=True):
         from ui.ideas import IdeasPage
         if not enabled and self.ideas_page and not self.ideas_page.finish_edit():
@@ -778,7 +824,7 @@ class MainWindow(QMainWindow):
             return
         if enabled:
             if self.ideas_page is None:
-                self.ideas_page = IdeasPage(self.tab_widget)
+                self.ideas_page = IdeasPage(self.tab_widget, db=self.db)
                 self.tab_widget.addTab(self.ideas_page, tr("研究想法", 'Research ideas'))
             if persist:
                 self._show_ideas()
@@ -801,7 +847,7 @@ class MainWindow(QMainWindow):
             return
         if enabled:
             if self.directions_page is None:
-                self.directions_page = DirectionsPage(self.tab_widget)
+                self.directions_page = DirectionsPage(self.tab_widget, db=self.db)
                 index = self.tab_widget.indexOf(self.ideas_page) if self.ideas_page else -1
                 self.tab_widget.insertTab(index, self.directions_page, tr("研究方向", 'Research groups'))
             if persist:
@@ -868,7 +914,7 @@ class MainWindow(QMainWindow):
             return
         if enabled:
             if kind not in self._favorite_pages:
-                page = FavoritesPage(kind, self.tab_widget)
+                page = FavoritesPage(kind, self.tab_widget, db=self.db)
                 self._favorite_pages[kind] = page
                 if kind == "folders":
                     page.allow_projects = self.project_page is not None
@@ -1048,12 +1094,9 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event):
-        if self.ideas_page and not self.ideas_page.finish_edit():
-            self._show_ideas()
+        if not self._finish_advanced_edits():
             event.ignore()
             return
-        if self.directions_page:
-            self.directions_page.finish_edit()
         if self._library_busy() or (self.isVisible() and not self._confirm_discard()):
             event.ignore()
             return
@@ -1335,11 +1378,11 @@ class MainWindow(QMainWindow):
             return
         reply = QMessageBox.question(
             self, tr("重建数据库", 'Rebuild Library'),
-            tr("将先在原目录自动备份，再清空当前库并重新扫描。\n项目、任务、手工修改、标签、笔记和无附件条目需要从备份恢复。\n确定继续吗？",
-               'A backup will be made in the same folder before clearing and rescanning the library.\nTo recover projects, tasks, manual changes, tags, notes or records without files, restore that backup.\nContinue?'),
+            tr("将先在原目录自动备份，再清空当前库并重新扫描。\n常用项、研究方向、研究想法、项目、任务、手工修改、标签、笔记和无附件条目需要从备份恢复。\n确定继续吗？",
+               'A backup will be made in the same folder before clearing and rescanning the library.\nTo recover favorites, research groups, ideas, projects, tasks, manual changes, tags, notes or records without files, restore that backup.\nContinue?'),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
-        if reply != QMessageBox.Yes or not self._confirm_discard():
+        if reply != QMessageBox.Yes or not self._finish_advanced_edits() or not self._confirm_discard():
             return
         try:
             previous = reset_database(self.db)
@@ -1454,7 +1497,7 @@ class MainWindow(QMainWindow):
         from datetime import datetime
         from db.backup import save_backup
 
-        if not self.db or self._scan_in_progress():
+        if not self.db or self._scan_in_progress() or not self._finish_advanced_edits():
             return
         default_name = datetime.now().strftime("literature_backup_%Y%m%d_%H%M%S")
         path, selected = QFileDialog.getSaveFileName(
@@ -1467,8 +1510,8 @@ class MainWindow(QMainWindow):
             path += ".sql" if "*.sql" in selected else ".db"
         try:
             save_backup(self.db, path)
-            QMessageBox.information(self, tr("备份完成", 'Backup complete'), tr(f"数据库已备份到：\n{path}\n请另行备份 PDF 和证书原件。",
-                                          f"Database backed up to\n{path}\nBack up PDFs and original certificates separately."))
+            QMessageBox.information(self, tr("备份完成", 'Backup complete'), tr(f"数据库已备份到：\n{path}\n已包含高级功能资料。请另行备份 PDF、证书和其他文件原件。",
+                                          f"Database backed up to\n{path}\nAdvanced data included. Copy original PDFs, certificates and other files separately."))
         except Exception as e:
             QMessageBox.critical(self, tr("错误", 'Error'), tr(f"备份失败：\n{e}", f"Backup failed\n{e}"))
 
@@ -1488,7 +1531,7 @@ class MainWindow(QMainWindow):
                f"Restore the database from\n{path}\n\nAfter validation, the current library will be backed up and replaced. Original files will be kept. Continue?"),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
-        if reply != QMessageBox.Yes or not self._confirm_discard():
+        if reply != QMessageBox.Yes or not self._finish_advanced_edits() or not self._confirm_discard():
             return
         try:
             def confirm_cleanup(count):
@@ -1618,6 +1661,11 @@ class MainWindow(QMainWindow):
                 self._refresh_list(tab)
 
     def _reload_library(self):
+        for page in (*self._favorite_pages.values(), self.directions_page, self.ideas_page):
+            if page is not None:
+                page.db = self.db
+                page.reload()
+        self._refresh_legacy_notice()
         if self.project_page:
             self.project_page.bind(self.db)
         self._filters.clear()
@@ -1644,7 +1692,7 @@ class MainWindow(QMainWindow):
         from db.database import Database
         from startup_dialog import save_last_db_path
 
-        if self._library_busy() or not self._confirm_discard():
+        if self._library_busy() or not self._finish_advanced_edits() or not self._confirm_discard():
             return
         try:
             if not create and not os.path.isfile(path):

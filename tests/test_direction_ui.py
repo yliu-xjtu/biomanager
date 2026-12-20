@@ -100,11 +100,24 @@ class DirectionUITests(unittest.TestCase):
         w._clear_search()
         w._reset_filters()
         self.assertEqual(w.search_edit.text(), "论文")
+        first_path = w.db_path
+        self.assertIn("自动保存到当前文献库", p.hint.text())
+        self.edit(p, 2, "第一阶段")
         other = Database(str(self.root / "other.db"))
         w._switch_database(other.db_path)
         self.assertEqual(w.db_path, other.db_path)
+        self.assertIs(tabs.currentWidget(), w.directions_page)
+        self.assertEqual(w.directions_page.tree.topLevelItemCount(), 0)
+        self.add(w.directions_page, "仅在第二个库")
+        w._switch_database(first_path)
+        p = w.directions_page
         self.assertIs(tabs.currentWidget(), p)
+        self.assertEqual(p.tree.topLevelItemCount(), 1)
+        p.tree.setCurrentItem(p.tree.topLevelItem(0).child(0))
         self.assertEqual(p.tree.currentItem().text(0), "学生甲")
+        self.assertEqual(p.tree.currentItem().text(2), "第一阶段")
+        self.assertEqual(DirectionStore(other).directions[0].name, "仅在第二个库")
+        self.assertFalse((self.root / "config" / "research_directions.json").exists())
         self.edit(p, 1, "验证原型")
         w.directions_action.trigger()
         self.assertIsNone(w.directions_page)
@@ -125,7 +138,7 @@ class DirectionUITests(unittest.TestCase):
         goal = "验证模型，完成多组对比实验。" * 5
         QTest.keyClick(self.edit(p, 1, goal), Qt.Key_Return)
         self.app.processEvents()
-        self.assertEqual(DirectionStore().directions[0].students[0].goal, goal)
+        self.assertEqual(DirectionStore(w.db).directions[0].students[0].goal, goal)
         self.assertGreater(p.tree.visualItemRect(p.tree.currentItem()).height(), p.fontMetrics().height() * 2)
         QTest.keyClick(self.edit(p, 1, "撤销"), Qt.Key_Escape)
         self.app.processEvents()
@@ -133,11 +146,11 @@ class DirectionUITests(unittest.TestCase):
         self.edit(p, 2, "正在核对数据")
         w.tab_widget.setCurrentIndex(0)
         self.app.processEvents()
-        self.assertEqual(DirectionStore().directions[0].students[0].progress, "正在核对数据")
+        self.assertEqual(DirectionStore(w.db).directions[0].students[0].progress, "正在核对数据")
         w._show_directions()
         self.edit(p, 0, " 小李 ")
         w.close()
-        self.assertEqual(DirectionStore().directions[0].students[0].name, "小李")
+        self.assertEqual(DirectionStore(w.db).directions[0].students[0].name, "小李")
         self.warning.assert_not_called()
 
     def test_rename_reorder_move_and_protect_nonempty_groups(self):
@@ -172,6 +185,28 @@ class DirectionUITests(unittest.TestCase):
         self.assertEqual(p.summary.text(), "1 个方向 · 1 名学生")
         self.assertNotEqual(DirectionStore().directions[0].students[0].id, first.id)
         self.warning.assert_not_called()
+
+    def test_failed_library_switch_clears_previous_students_and_never_falls_back_to_json(self):
+        DirectionStore().add_direction("旧版配置")
+        first = Database(str(self.root / "one.db"))
+        second = Database(str(self.root / "two.db"))
+        p = self.show(DirectionsPage(db=first))
+        self.assertEqual(p.tree.topLevelItemCount(), 0)
+        self.add(p, "方向一")
+        self.add(p, "学生甲", student=True)
+        p.db = second
+        with patch("db.advanced.AdvancedStore.snapshot", side_effect=OSError("不可读")):
+            p.reload()
+        self.assertEqual(p.tree.topLevelItemCount(), 0)
+        self.assertEqual(p.summary.text(), "")
+        self.assertFalse(p.add_group.isEnabled())
+        p.reload()
+        self.assertEqual(p.tree.topLevelItemCount(), 0)
+        self.assertTrue(p.add_group.isEnabled())
+        self.assertEqual([d.name for d in DirectionStore().directions], ["旧版配置"])
+        p.db = first
+        p.reload()
+        self.assertEqual(p.tree.topLevelItem(0).child(0).text(0), "学生甲")
 
     def test_degree_and_reorder_keep_selection_and_values_across_languages(self):
         self.addCleanup(set_language, language())

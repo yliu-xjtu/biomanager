@@ -1,4 +1,4 @@
-"""User-initiated, local backups of the optional tabs, independent of any library."""
+"""Portable JSON backups and access to the optional tabs from pre-library versions."""
 import json
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
@@ -86,7 +86,15 @@ def _current(root):
     return _validate(data)
 
 
+def has_records(data):
+    """A research group without students also counts, even when its tab is hidden."""
+    favorites = data["favorites.json"]
+    return bool(favorites.get("folders") or favorites.get("files")
+                or data["research_directions.json"]["directions"] or data["research_ideas.json"]["ideas"])
+
+
 def snapshot():
+    """Only read the original machine-local data during explicit migration or legacy use."""
     with _locked() as root:
         return _current(root)
 
@@ -95,11 +103,12 @@ def read_backup(path):
     return _validate(_read(Path(path)))
 
 
-def export_backup(path):
+def export_backup(path, *, store=None):
     path = Path(path)
     if path.suffix.lower() != ".json" or path.parent.resolve().is_relative_to(settings.config_dir().resolve()):
         raise ValueError(tr("请在配置目录外另存为 .json 文件。", "Choose a .json file outside the settings folder."))
-    data = snapshot()
+    # Never fall back to another source if reading the active library fails.
+    data = _validate(store.snapshot()) if store is not None else snapshot()
     try:
         settings._write_file(path, data, migrate=True)
     except FileExistsError as exc:

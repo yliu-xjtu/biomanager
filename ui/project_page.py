@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.achievement_export import project_counts
+from core.favorites import local_path
 from core.i18n import tr
 from db.projects import ProjectStore
 from ui.project_editors import ProjectEditor, TaskEditor, project_error
@@ -443,7 +444,7 @@ class ProjectPage(QWidget):
         if not self.project or not self.project.folder:
             return
         path = self.project.folder
-        if not os.path.isabs(path) or not os.path.isdir(path):
+        if not local_path(path) or not os.path.isdir(path):
             QMessageBox.warning(self, tr("项目目录不可用", "Project folder unavailable"), tr("请检查磁盘是否已连接，或编辑项目重新选择目录。",
                                         "Check the disk connection or select a new folder in Edit project."))
         elif not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):

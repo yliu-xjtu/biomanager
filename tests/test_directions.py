@@ -1,4 +1,4 @@
-"""只在临时配置目录读写研究方向和学生。"""
+"""使用临时文献库和隔离的旧版配置目录验证研究方向。"""
 import json
 import os
 import unittest
@@ -10,6 +10,8 @@ from unittest.mock import patch
 from PySide6.QtCore import QLockFile
 
 from core.directions import Direction, DirectionStore, Student
+from db.backup import save_backup
+from db.database import Database
 
 
 class DirectionStoreTests(unittest.TestCase):
@@ -19,6 +21,48 @@ class DirectionStoreTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, BIOMANAGER_DATA_DIR=str(self.config)))
         self.path = self.config / "research_directions.json"
         self.store = DirectionStore()
+
+    def test_library_keeps_the_full_roster_without_local_files(self):
+        db = Database(str(self.root / "甲.db"))
+        store = DirectionStore(db)
+        group = store.add_direction("算法")
+        first = store.add_student(group.id, "小林")
+        second = store.add_student(group.id, "小陈", "master")
+        store.edit_student(second.id, "degree", "phd")
+        store.edit_student(second.id, "goal", "小规模实验")
+        store.edit_student(second.id, "progress", "完成两组")
+        store.reorder_student(second.id, -1)
+        self.assertFalse(self.path.exists())
+        student = Student(second.id, "小陈", "小规模实验", "完成两组", "phd")
+        expected = (Direction(group.id, "算法", (student, first)),)
+        self.assertEqual(DirectionStore(Database(db.db_path)).directions, expected)
+        backup = self.root / "转移" / "备份.db"
+        backup.parent.mkdir()
+        save_backup(db, backup)
+        self.assertEqual(DirectionStore(Database(str(backup))).directions, expected)
+        other = DirectionStore(Database(str(self.root / "乙.db")))
+        self.assertEqual(other.directions, ())
+        other.add_direction("独立方向")
+        self.assertEqual(DirectionStore(db).directions, expected)
+        self.assertEqual(DirectionStore().directions, ())
+
+    def test_stale_library_edits_and_failed_saves_keep_the_previous_snapshot(self):
+        db = Database(str(self.root / "研究.db"))
+        first = DirectionStore(db)
+        group = first.add_direction("方向甲")
+        stale = DirectionStore(Database(db.db_path))
+        student = first.add_student(group.id, "小陈")
+        with self.assertRaises(ValueError):
+            stale.remove_direction(group.id)
+        self.assertEqual(stale.directions, (group,))
+        stale.reload()
+        with patch("db.advanced.AdvancedStore.save", side_effect=OSError), self.assertRaises(OSError):
+            stale.edit_student(student.id, "goal", "未提交")
+        self.assertEqual(stale.directions, first.directions)
+        self.assertEqual(DirectionStore(db).directions, first.directions)
+        stale.edit_student(student.id, "goal", "已提交")
+        self.assertEqual(DirectionStore(db).directions[0].students[0].goal, "已提交")
+        self.assertFalse(self.path.exists())
 
     def test_directions_order_and_immutable_snapshots(self):
         self.assertEqual(self.store.directions, ())
