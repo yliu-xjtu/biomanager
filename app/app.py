@@ -83,7 +83,7 @@ def main():
     return app.exec()
 
 
-def smoke_test():
+def smoke_test(*, english=False):
     """在独立的临时目录验证源代码或发行包，不访问用户文献库和真实偏好。"""
     import fitz
 
@@ -95,9 +95,9 @@ def smoke_test():
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         configure_logging()
         try:
+            write_preferences({"dark_mode": english, "language": "en" if english else "zh"})
             from ui.main_window import MainWindow
 
-            write_preferences({"dark_mode": False})
             app = create_app()
             if app.windowIcon().pixmap(32, 32).isNull():
                 raise RuntimeError("缺少应用图标")
@@ -122,6 +122,8 @@ def smoke_test():
             window.show()
             app.processEvents()
             window.paper_table_view.selectRow(0)
+            if window.tab_widget.tabText(0) != ("Papers" if english else "论文"):
+                raise RuntimeError("未加载保存的界面语言")
             if window.detail_panel.title_edit.text() != "测试文献" or not window.isVisible():
                 raise RuntimeError("无法显示文献详情")
             window.close()
@@ -134,4 +136,4 @@ def smoke_test():
 
 
 if __name__ == "__main__":
-    sys.exit(smoke_test() if "--smoke-test" in sys.argv else main())
+    sys.exit(smoke_test(english="--english" in sys.argv) if "--smoke-test" in sys.argv else main())

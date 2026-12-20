@@ -19,8 +19,10 @@ def self_test(executable):
     # Launch from an unrelated directory, as Finder or Explorer would.
     with TemporaryDirectory(prefix="BioManager test ") as folder:
         run(executable, "--smoke-test", cwd=folder, timeout=120)
+        run(executable, "--smoke-test", "--english", cwd=folder, timeout=120)
         if list(Path(folder).iterdir()):
             raise RuntimeError("Application wrote to the launch directory")
+        print("Verified packaged launch in Chinese and English")
 
 
 def mac_image():

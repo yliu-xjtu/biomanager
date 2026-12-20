@@ -54,6 +54,7 @@ class LanguageTests(unittest.TestCase):
         win = self.show(MainWindow(db, db.db_path))
         self.assertEqual(win.tab_widget.tabText(0), "Papers")
         self.assertEqual(win.paper_model.headerData(1, Qt.Horizontal), "Title")
+        self.assertIn("Click to sort", win.paper_model.headerData(1, Qt.Horizontal, Qt.ToolTipRole))
         self.assertEqual(win.patent_model.headerData(3, Qt.Horizontal), "Patent number")
         self.assertEqual(win.software_model.headerData(1, Qt.Horizontal), "Software name")
         self.assertEqual(win.tab_widget.tabText(3), "Research groups")

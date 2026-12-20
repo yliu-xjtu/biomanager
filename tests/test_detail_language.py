@@ -1,9 +1,9 @@
 """Display translations must never replace stored values or review candidates."""
 import os
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -72,7 +72,7 @@ class DetailLanguageTests(unittest.TestCase):
         self.assertEqual(panel._form()["rights_scope"], "自定义权利")
 
     def test_paper_labels_do_not_translate_title_or_ocr_candidates(self):
-        paper = dict(id=1, title="会议", authors="李明", entry_type="inproceedings")
+        paper = {"id": 1, "title": "会议", "authors": "李明", "entry_type": "inproceedings"}
         panel = DetailPanel()
         self.addCleanup(panel.deleteLater)
         panel.load_paper(paper)

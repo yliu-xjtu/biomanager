@@ -93,7 +93,7 @@ class RecordTableModel(QAbstractTableModel):
         item = self._data[row]
         if column == 0 and item.get("starred"):
             if role == Qt.ToolTipRole:
-                return "已星标，右键可取消星标"
+                return tr("已星标，右键可取消星标", "Starred. Right-click to remove the star.")
             if role == _DISPLAY:
                 return f"★ {row + 1}"
         if role == Qt.ToolTipRole:
@@ -115,7 +115,9 @@ class RecordTableModel(QAbstractTableModel):
         if role == _DISPLAY:
             return label(self.columns[section])
         if role == Qt.ToolTipRole:
-            return ('点击恢复手动顺序' if section == 0 else '点击按此列排序，再次点击切换升降序') + '，右键管理显示列'
+            action = (tr("点击恢复手动顺序", "Click to restore manual order") if section == 0 else
+                      tr("点击按此列排序，再次点击切换升降序", "Click to sort. Click again to reverse the order"))
+            return action + tr("，右键管理显示列", ". Right-click to choose columns.")
         if role == Qt.SizeHintRole:
             return QSize(self.widths[section], 30)
         return None
