@@ -11,16 +11,16 @@ QWidget {
     font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", "Noto Sans CJK SC", sans-serif;
     color: #333333;
 }
-QTableView {
+QTableView, QTreeWidget#directions {
     background-color: white;
     alternate-background-color: #f9f9f9;
     gridline-color: #e0e0e0;
     color: #333333;
 }
-QTableView::item {
+QTableView::item, QTreeWidget#directions::item {
     color: #333333;
 }
-QTableView::item:selected {
+QTableView::item:selected, QTreeWidget#directions::item:selected {
     background-color: #0078d4;
     color: white;
 }
@@ -166,17 +166,17 @@ QWidget {
     color: #e0e0e0;
     font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", "Noto Sans CJK SC", sans-serif;
 }
-QTableView {
+QTableView, QTreeWidget#directions {
     background-color: #252526;
     alternate-background-color: #2d2d30;
     gridline-color: #3e3e42;
     color: #e0e0e0;
     selection-background-color: #264f78;
 }
-QTableView::item {
+QTableView::item, QTreeWidget#directions::item {
     color: #e0e0e0;
 }
-QTableView::item:selected {
+QTableView::item:selected, QTreeWidget#directions::item:selected {
     background-color: #264f78;
     color: white;
 }

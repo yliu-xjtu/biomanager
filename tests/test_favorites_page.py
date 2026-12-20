@@ -78,9 +78,11 @@ class FavoritesPageTests(unittest.TestCase):
         self.assertFalse(p.reveal_button.isEnabled())
         self.assertIn("重复", p.hint.text())
         self.assertIn("类型", p.hint.text())
-        p.table.selectRow(2)
-        p.table.selectionModel().select(p.table.model().index(0, 0),
-                                        QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        # selectRow 会读取其他快捷键测试留下的 Ctrl 状态，导致已选中的第三行被取消。
+        selection = p.table.selectionModel()
+        selection.select(p.table.model().index(2, 0), QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+        selection.select(p.table.model().index(0, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        self.assertEqual([entry.path for entry in p.selected()], [str(self.alpha), str(self.gamma)])
         p.table.setFocus()
         self.app.processEvents()
         QTest.keyClick(p.table, Qt.Key_C, Qt.ControlModifier)

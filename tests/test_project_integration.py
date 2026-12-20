@@ -247,7 +247,7 @@ class ProjectIntegrationTests(unittest.TestCase):
             apply_tags(self.db, selection, {project.tag}, project=project)
         self.assertFalse(self.db.tag_members("paper"))
 
-    def test_archived_project_never_falls_back_to_other_projects_in_brief(self):
+    def test_archived_project_never_falls_back_to_other_projects_in_calendar(self):
         project = self.sample()
         self.w.projects_action.trigger()
         page = self.w.project_page
@@ -255,8 +255,8 @@ class ProjectIntegrationTests(unittest.TestCase):
         other = ProjectStore(self.db)
         other.save_project(replace(project, archived=True), project)
         other.save_project(Project(name="不相关的课题"))
-        with patch("ui.project_brief.ProjectBrief") as dialog:
-            page.brief.click()
+        with patch("ui.project_calendar.ProjectCalendar") as dialog:
+            page.calendar.click()
             dialog.assert_not_called()
         self.warning.assert_called_once()
 

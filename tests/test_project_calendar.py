@@ -1,4 +1,4 @@
-"""只用临时库与测试替身验证周报、日历的预览和保存。"""
+"""只用临时库与测试替身验证截止日历的预览和保存。"""
 import os
 import unittest
 from datetime import date
@@ -7,15 +7,14 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QTabWidget, QWidget
 
-from core.project_agenda import weekly_report
 from db.database import Database
 from db.projects import Project, Task
-from ui.project_brief import ProjectBrief
+from ui.project_calendar import ProjectCalendar
 
 
-class ProjectBriefTests(unittest.TestCase):
+class ProjectCalendarTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
@@ -33,7 +32,7 @@ class ProjectBriefTests(unittest.TestCase):
         ]
         self.tasks = [
             Task("1", "a", "项目验收", "2026-06-01", "张三", "私密备注"),
-            Task("2", "b", "填写周报", "2026-04-03", "李四"),
+            Task("2", "b", "核对数据", "2026-04-03", "李四"),
             Task("3", "a", "修订论文", "2026-04-01", completed="2026-04-02"),
             Task("4", "b", "补充资料", "2026-03-30"),
             Task("5", "a", "待定任务"),
@@ -44,40 +43,30 @@ class ProjectBriefTests(unittest.TestCase):
         self.clipboard = self.enterContext(patch.object(QApplication, "clipboard")).return_value
 
     def dialog(self):
-        dialog = ProjectBrief(self.window, self.db, self.projects, self.tasks, self.today)
+        dialog = ProjectCalendar(self.window, self.db, self.projects, self.tasks, self.today)
         self.addCleanup(dialog.deleteLater)
         self.addCleanup(dialog.close)
         dialog.show()
         self.app.processEvents()
         return dialog
 
-    def test_copy_matches_report_preview_not_calendar_or_unrelated_projects(self):
+    def test_single_project_opens_directly_to_its_own_deadlines(self):
         self.projects = self.projects[:1]
         dlg = self.dialog()
-        self.assertTrue(dlg.copy_button.isVisible())
-        self.assertTrue(dlg.report.isReadOnly())
-        self.assertFalse(dlg.export_button.isVisible())
-        self.clipboard.setText.assert_not_called()
-        preview = dlg.report.toPlainText()
-        self.assertEqual(preview, weekly_report(self.projects, self.tasks, self.today))
-        self.assertIn("修订论文", preview)
-        for hidden in ("填写周报", "项目验收", "归档任务", "跨项目任务", "私密备注", "/private", "项目标签"):
-            self.assertNotIn(hidden, preview)
-        dlg.copy_button.click()
-        self.clipboard.setText.assert_called_once_with(preview)
-        self.picker.assert_not_called()
-        dlg.pages.setCurrentIndex(1)
+        self.assertEqual(dlg.windowTitle(), "截止日历")
+        self.assertFalse(dlg.findChildren(QTabWidget))
+        self.assertTrue(dlg.table.isVisible())
         self.assertEqual(dlg.table.rowCount(), 1)
         self.assertEqual(dlg.table.item(0, 2).text(), "项目验收")
+        self.picker.assert_not_called()
+        self.clipboard.setText.assert_not_called()
 
     def test_calendar_preview_and_saved_bytes_agree_including_overdue_and_later_deadlines(self):
         dlg = self.dialog()
-        dlg.pages.setCurrentIndex(1)
         self.assertIn("重复", dlg.hint.text())
-        self.assertFalse(dlg.copy_button.isVisible())
         self.assertTrue(dlg.export_button.isVisible())
         self.assertEqual(dlg.table.rowCount(), 3)
-        self.assertEqual([dlg.table.item(i, 2).text() for i in range(3)], ["补充资料", "填写周报", "项目验收"])
+        self.assertEqual([dlg.table.item(i, 2).text() for i in range(3)], ["补充资料", "核对数据", "项目验收"])
         self.assertEqual(dlg.table.item(1, 3).text(), "李四")
         self.tasks.clear()
         self.picker.return_value = (str(self.root / "截止日期"), "")
@@ -101,8 +90,8 @@ class ProjectBriefTests(unittest.TestCase):
     def test_no_deadlines_no_picker(self):
         self.tasks = self.tasks[4:]
         dlg = self.dialog()
-        dlg.pages.setCurrentIndex(1)
         self.assertEqual(dlg.table.rowCount(), 0)
+        self.assertIn("设置截止日期", dlg.hint.text())
         self.assertFalse(dlg.export_button.isEnabled())
         dlg.export_button.click()
         self.picker.assert_not_called()
@@ -110,7 +99,6 @@ class ProjectBriefTests(unittest.TestCase):
     def test_cancel_switch_and_protected_file_leave_data_unchanged(self):
         self.db.upsert_pdf_file("附件.ics", "synthetic", 1, 1)
         dlg = self.dialog()
-        dlg.pages.setCurrentIndex(1)
         target = self.root / "目标.ics"
         db = Path(self.db.db_path)
         before = db.read_bytes()
@@ -130,7 +118,6 @@ class ProjectBriefTests(unittest.TestCase):
         target = self.root / "旧日历.ics"
         target.write_bytes(b"original")
         dlg = self.dialog()
-        dlg.pages.setCurrentIndex(1)
         self.picker.return_value = (str(target), "")
         with patch.object(Path, "replace", side_effect=PermissionError("private")):
             dlg.export_button.click()

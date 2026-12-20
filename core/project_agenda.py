@@ -1,41 +1,13 @@
-"""用项目和任务快照生成周报、日历。仅输出名称、任务、负责人及日期。"""
+"""用项目和任务快照生成截止日历。仅输出名称、任务、负责人及日期。"""
 from datetime import UTC, date, datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 
 
-def _active(projects, tasks):
+def calendar_entries(projects, tasks):
+    """预览与导出共用同一范围和顺序，包含已逾期的待办。"""
     names = {p.id: p.name for p in projects if not p.archived}
-    for task in tasks:
-        if task.project_id in names:
-            yield names[task.project_id], task
-
-
-def weekly_report(projects, tasks, today: date) -> str:
-    monday = today - timedelta(days=today.weekday())
-    last = today + min(timedelta(days=6), date.max - today)
-    done, overdue, upcoming = [], [], []
-    undated = 0
-    for name, task in _active(projects, tasks):
-        owner = task.owner.strip() or "待指定"
-        label = " ".join(f"【{name}】{task.title}（负责人 {owner}）".split())
-        if task.completed:
-            if monday <= date.fromisoformat(task.completed) <= today:
-                done.append((task.completed, label))
-        elif not task.due:
-            undated += 1
-        else:
-            due = date.fromisoformat(task.due)
-            if due < today:
-                overdue.append((task.due, label))
-            elif due <= last:
-                upcoming.append((task.due, label))
-
-    lines = [f"项目周报（{monday} 至 {today}）"]
-    for title, entries in (("本周已完成", done), ("已逾期", overdue), (f"未来 7 日到期（{today} 至 {last}）", upcoming)):
-        lines.extend(["", f"{title} · {len(entries)} 项"])
-        lines.extend(f"- {day}  {label}" for day, label in sorted(entries))
-    lines.extend(["", f"未设截止日期的待办 · {undated} 项"])
-    return "\n".join(lines)
+    dated = ((names[t.project_id], t) for t in tasks if t.project_id in names and t.due and not t.completed)
+    return sorted(dated, key=lambda entry: entry[1].due)
 
 
 def _escape(text):
@@ -59,12 +31,12 @@ def _fold(line):
 
 def calendar_bytes(projects, tasks) -> bytes:
     """每个有截止日期的未完成任务生成一个全天事件，不占用会议时段。"""
-    dated = [(name, task) for name, task in _active(projects, tasks) if task.due and not task.completed]
+    dated = calendar_entries(projects, tasks)
     if not dated:
         raise ValueError("没有设置截止日期的未完成任务可导出。")
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//BioManager//Project Deadlines//ZH"]
-    for name, task in sorted(dated, key=lambda entry: entry[1].due):
+    for name, task in dated:
         due = date.fromisoformat(task.due)
         if due == date.max:
             raise ValueError("截止日期过晚，无法生成次日结束的日历事件。")

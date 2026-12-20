@@ -18,12 +18,6 @@ from PySide6.QtWidgets import (
 from db.projects import Task
 from ui.project_editors import _button, _hint
 
-_TEMPLATES = {
-    "项目申报": ("核对申报指南和限项要求", "确认分工和考核指标", "汇总合作单位材料", "复核预算和正文", "提交并留存回执"),
-    "阶段检查": ("对照任务书梳理完成情况", "归集成果和证明材料", "核对经费执行情况", "完成阶段报告和汇报材料"),
-    "论文返修": ("逐条拆解审稿意见", "补充实验并核对数据", "修改正文和图表", "撰写逐条回复", "核对上传文件并提交"),
-}
-
 
 class _RowError(ValueError):
     def __init__(self, line, reason):
@@ -77,7 +71,7 @@ def _parse(text, project_id):
             raise _RowError(line, "缺少任务名称。")
         tasks.append(Task(project_id=project_id, title=title, owner=owner, due=_due(due, line)))
     if not tasks:
-        raise ValueError("请先输入任务，或选择下方模板。")
+        raise ValueError("请先输入或粘贴至少一项待办。")
     return tasks
 
 
@@ -103,12 +97,6 @@ class TaskBatch(QDialog):
         self.text.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.text.setTabStopDistance(self.fontMetrics().horizontalAdvance("示例任务名称") * 2)
         layout.addWidget(self.text, 1)
-        templates = QHBoxLayout()
-        templates.addWidget(QLabel("末尾插入模板"))
-        for label, titles in _TEMPLATES.items():
-            templates.addWidget(_button(label, lambda checked=False, items=titles: self._append(items)))
-        templates.addStretch()
-        layout.addLayout(templates)
         layout.addWidget(_hint("同一项目内，标题、负责人和截止日期均相同的未完成待办会自动跳过。"))
         self.status = _hint("")
         self.status.setVisible(False)
@@ -125,11 +113,6 @@ class TaskBatch(QDialog):
         self.text.setFocus()
         area = self.screen().availableGeometry()
         self.resize(min(630, area.width() - 32), min(430, area.height() - 64))
-
-    def _append(self, titles):
-        self.text.appendPlainText("\n".join(titles))
-        self.text.moveCursor(QTextCursor.End)
-        self.text.setFocus()
 
     def accept(self):
         if self.result() == QDialog.Accepted:

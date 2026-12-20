@@ -252,6 +252,7 @@ class MainWindow(QMainWindow):
         self._filters = {}
         self._favorite_pages = {}
         self.project_page = None
+        self.directions_page = None
         self._details_collapsed = False
         self._setup_ui()
         self._setup_menu()
@@ -607,6 +608,13 @@ class MainWindow(QMainWindow):
         if self.projects_action.isChecked():
             self._set_projects(True, persist=False)
         QShortcut(QKeySequence("Ctrl+6"), self, self._show_projects)
+        self.directions_action = advanced.addAction("研究方向")
+        self.directions_action.setCheckable(True)
+        self.directions_action.setChecked(prefs.get("show_directions") is True)
+        self.directions_action.triggered.connect(self._set_directions)
+        if self.directions_action.isChecked():
+            self._set_directions(True, persist=False)
+        QShortcut(QKeySequence("Ctrl+7"), self, self._show_directions)
         
         settings_menu.addSeparator()
         
@@ -698,6 +706,8 @@ class MainWindow(QMainWindow):
             lines.append(f"常用页    {_key_text('Ctrl+C')} 复制路径，{_key_text('Ctrl+E')} 定位，F2 编辑")
         if self.project_page:
             lines.append(f"{_key_text('Ctrl+6')}    项目台账")
+        if self.directions_page:
+            lines.append(f"{_key_text('Ctrl+7')}    研究方向")
         QMessageBox.information(self, "快捷键", "\n".join(lines))
 
     def _connect_signals(self):
@@ -747,14 +757,37 @@ class MainWindow(QMainWindow):
                 shortcut = QShortcut(QKeySequence(key), table, handler)
                 shortcut.setContext(Qt.WidgetShortcut)
         QShortcut(QKeySequence("Ctrl+S"), self, self._save_current_detail)
-        QShortcut(QKeySequence("Escape"), self, self._clear_search)
-    
+        self.clear_search_shortcut = QShortcut(QKeySequence("Escape"), self, self._clear_search)
+
     def _favorites(self):
         page = self.tab_widget.currentWidget()
         return page if isinstance(page, FavoritesPage) else None
 
     def _tool_page(self):
         return self.tab_widget.currentWidget() if self.tab_widget.currentIndex() >= 3 else None
+
+    def _set_directions(self, enabled, *, persist=True):
+        from ui.directions import DirectionsPage
+        if persist and not _save_preferences(self, {"show_directions": enabled}):
+            self.directions_action.setChecked(not enabled)
+            return
+        if enabled:
+            if self.directions_page is None:
+                self.directions_page = DirectionsPage(self.tab_widget)
+                self.tab_widget.addTab(self.directions_page, "研究方向")
+            if persist:
+                self._show_directions()
+        elif self.directions_page:
+            page = self.directions_page
+            page.finish_edit()
+            self.tab_widget.removeTab(self.tab_widget.indexOf(page))
+            self.directions_page = None
+            page.deleteLater()
+
+    def _show_directions(self):
+        if self.directions_page:
+            self.tab_widget.setCurrentWidget(self.directions_page)
+            self.directions_page.tree.setFocus()
 
     def _set_projects(self, enabled, *, persist=True):
         from ui.project_page import ProjectPage
@@ -765,7 +798,8 @@ class MainWindow(QMainWindow):
             page = self.project_page = ProjectPage(self.tab_widget)
             page.deadlines.connect(self._update_deadlines)
             page.report_requested.connect(lambda project: self._report(project=project))
-            self.tab_widget.addTab(page, "项目台账")
+            index = self.tab_widget.indexOf(self.directions_page) if self.directions_page else -1
+            self.tab_widget.insertTab(index, page, "项目台账")
             page.bind(self.db)
             if persist:
                 self._show_projects()
@@ -825,7 +859,7 @@ class MainWindow(QMainWindow):
 
     def _accept_drop(self, event):
         # Finder 可能建议移动原件。所有页签仅接受本机路径，明确要求源端保留原件。
-        if self.project_page and self.tab_widget.currentWidget() is self.project_page:
+        if self._tool_page() and not self._favorites():
             event.ignore()
             return []
         if event.possibleActions() & Qt.CopyAction:
@@ -864,12 +898,16 @@ class MainWindow(QMainWindow):
 
     def _focus_search(self):
         page = self._tool_page()
+        if page and page is self.directions_page:
+            return
         search = page.search if page else self.search_edit
         search.setFocus()
         search.selectAll()
     
     def _clear_search(self):
         page = self._tool_page()
+        if page and page is self.directions_page:
+            return
         (page.search if page else self.search_edit).clear()
     
     def _save_current_detail(self):
@@ -979,6 +1017,8 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event):
+        if self.directions_page:
+            self.directions_page.finish_edit()
         if self._library_busy() or (self.isVisible() and not self._confirm_discard()):
             event.ignore()
             return
@@ -999,7 +1039,10 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index):
         library = index in range(3)
         projects = self.project_page and self.tab_widget.currentWidget() is self.project_page
-        self.refresh_action.setText("刷新项目台账" if projects else "刷新数据库" if library else "刷新常用项")
+        directions = self.directions_page is not None and self.tab_widget.currentWidget() is self.directions_page
+        self.clear_search_shortcut.setEnabled(not directions)
+        label = self.tab_widget.tabText(index) if projects or directions else "数据库" if library else "常用项"
+        self.refresh_action.setText("刷新" + label)
         for widget in (self.library_toolbar, self.library_actions, self.list_count):
             widget.setVisible(library)
         self.detail_scroll.setVisible(library and not self._details_collapsed)
@@ -1114,6 +1157,8 @@ class MainWindow(QMainWindow):
 
     def _reset_filters(self):
         page = self._tool_page()
+        if page and page is self.directions_page:
+            return
         if page:
             page.reset()
             return

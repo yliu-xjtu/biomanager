@@ -90,7 +90,7 @@ class ProjectPageTests(unittest.TestCase):
         self.assertFalse(p.table.isColumnHidden(1))
         self.assertEqual(self.reminders[-1], (1, 2))
 
-    def test_project_actions_and_brief_ignore_list_filters(self):
+    def test_project_actions_and_calendar_ignore_list_filters(self):
         p = self.page
         self.select_project(self.a)
         opened = []
@@ -105,8 +105,8 @@ class ProjectPageTests(unittest.TestCase):
             p.copy_folder.trigger()
             clipboard.return_value.setText.assert_called_once_with(str(self.root))
         p.search.setText("没有匹配")
-        with patch("ui.project_brief.ProjectBrief") as dialog:
-            p.brief.click()
+        with patch("ui.project_calendar.ProjectCalendar") as dialog:
+            p.calendar.click()
             args = dialog.call_args.args
             self.assertEqual(args[2], [self.a])
             self.assertCountEqual(args[3], [self.late, self.due, self.open, self.done])
@@ -151,7 +151,7 @@ class ProjectPageTests(unittest.TestCase):
         self.assertTrue(p.project.archived)
         self.assertEqual(self.reminders[-1], (0, 1))
         p.table.selectRow(0)
-        for button in (p.brief, p.finish, p.add_task, p.edit_task, p.remove):
+        for button in (p.calendar, p.finish, p.add_task, p.edit_task, p.remove):
             self.assertFalse(button.isEnabled())
         p.show_deadlines()
         self.assertEqual(p.rows, [self.soon])

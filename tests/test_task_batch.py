@@ -77,19 +77,16 @@ class TaskBatchTests(unittest.TestCase):
         dialog.save_button.click()
         self.assertEqual(len(dialog.saved), 2)
 
-    def test_templates_append_after_selection_without_owners_or_dates(self):
+    def test_plain_lines_without_owners_or_dates_save_by_shortcut(self):
         dialog = self.batch()
-        dialog.text.setPlainText("组会分工")
-        for label in ("项目申报", "阶段检查", "论文返修"):
-            dialog.text.selectAll()
-            original = dialog.text.toPlainText()
-            next(b for b in dialog.findChildren(QPushButton) if b.text() == label).click()
-            self.assertTrue(dialog.text.toPlainText().startswith(original + "\n"))
-            self.assertFalse(self.store.snapshot()[1])
+        self.assertCountEqual([b.text() for b in dialog.findChildren(QPushButton)], ["取消", "批量保存"])
+        dialog.text.insertPlainText("组会分工")
         QTest.keyClick(dialog.text, Qt.Key_Return)
         self.assertTrue(dialog.isVisible())
+        dialog.text.insertPlainText("检查数据")
+        self.assertFalse(self.store.snapshot()[1])
         QTest.keyClick(dialog.text, Qt.Key_S, Qt.ControlModifier)
-        self.assertGreater(len(dialog.saved), 9)
+        self.assertEqual([row.title for row in dialog.saved], ["组会分工", "检查数据"])
         self.assertTrue(all(not row.owner and not row.due for row in dialog.saved))
 
     def test_error_keeps_input_and_cancel_rejects_without_creating_any_tasks(self):
@@ -97,6 +94,7 @@ class TaskBatchTests(unittest.TestCase):
         dialog.text.setPlainText("任务名称\t负责人\t截止日期\n\n")
         dialog.save_button.click()
         self.assertTrue(dialog.status.isVisible())
+        self.assertIn("输入或粘贴", dialog.status.text())
         dialog.text.setPlainText("工作一\n工作二")
         with patch.object(self.store, "add_tasks", side_effect=sqlite3.OperationalError("busy")):
             dialog.save_button.click()

@@ -1,9 +1,9 @@
-"""日历和周报仅使用合成的台账快照。"""
+"""日历仅使用合成的台账快照。"""
 import unittest
 from dataclasses import replace
 from datetime import date
 
-from core.project_agenda import calendar_bytes, weekly_report
+from core.project_agenda import calendar_bytes
 from db.projects import Project, Task
 
 
@@ -15,28 +15,9 @@ class ProjectAgendaTests(unittest.TestCase):
         self.task = Task(id="t", project_id="p", title="提交报告", due="2026-12-31",
                          owner="王老师", notes="内部备注")
 
-    def test_week_scope_completion_and_seven_day_boundaries(self):
-        tasks = [
-            replace(self.task, title="周一完成", completed="2026-12-28"),
-            replace(self.task, title="今天完成", completed="2027-01-01"),
-            replace(self.task, title="上周日完成", completed="2026-12-27"),
-            replace(self.task, title="明天完成", completed="2027-01-02"),
-            self.task,
-            replace(self.task, title="末日到期", due="2027-01-07"),
-            replace(self.task, title="今天到期", due="2027-01-01", owner=""),
-            replace(self.task, title="范围之外", due="2027-01-08"),
-            replace(self.task, title="另行安排", due=""),
-            replace(self.task, title="其他项目", project_id="other"),
-            replace(self.task, title="旧项目", project_id="q"),
-        ]
-        report = weekly_report(self.projects, tasks, date(2027, 1, 1))
-        for text in ("本周已完成 · 2 项", "周一完成", "今天完成", "已逾期 · 1 项",
-                     "2026-12-31  【项目甲】提交报告（负责人 王老师）", "待指定",
-                     "2027-01-01 至 2027-01-07） · 2 项", "未设截止日期的待办 · 1 项"):
-            self.assertIn(text, report)
-        self.assertLess(report.index("今天到期"), report.index("末日到期"))
-        for text in ("内部", "其他项目", "旧项目", "另行安排", "范围之外", "上周日完成", "明天完成"):
-            self.assertNotIn(text, report)
+    def test_calendar_rejects_dates_without_a_representable_end(self):
+        with self.assertRaisesRegex(ValueError, "截止日期过晚"):
+            calendar_bytes(self.projects, [replace(self.task, due=date.max.isoformat())])
 
     def test_calendar_excludes_undated_completed_and_out_of_scope(self):
         excluded = [replace(self.task, due=""), replace(self.task, completed="2026-12-31"),

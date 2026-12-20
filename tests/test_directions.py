@@ -1,0 +1,139 @@
+"""只在临时配置目录读写研究方向和学生。"""
+import json
+import os
+import unittest
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from PySide6.QtCore import QLockFile
+
+from core.directions import Direction, DirectionStore, Student
+
+
+class DirectionStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.config = self.root / "配置"
+        self.enterContext(patch.dict(os.environ, BIOMANAGER_DATA_DIR=str(self.config)))
+        self.path = self.config / "research_directions.json"
+        self.store = DirectionStore()
+
+    def test_directions_order_and_immutable_snapshots(self):
+        self.assertEqual(self.store.directions, ())
+        self.assertFalse(self.path.exists())
+        a = self.store.add_direction("  方向甲  ")
+        b = self.store.add_direction("方向乙")
+        self.assertEqual(a.name, "方向甲")
+        self.store.move_direction(a.id, -1)
+        self.assertEqual(self.store.directions, (a, b))
+        self.store.move_direction(b.id, -1)
+        self.store.rename_direction(a.id, " 新方向 ")
+        self.assertEqual(DirectionStore().directions, (b, Direction(a.id, "新方向")))
+        with self.assertRaises(FrozenInstanceError):
+            a.name = "改名"
+        self.store.move_direction(b.id, 1)
+        self.store.remove_direction(a.id)
+        self.assertEqual(DirectionStore().directions, (b,))
+
+    def test_edit_move_and_remove_same_name_students_by_id(self):
+        a = self.store.add_direction("甲")
+        b = self.store.add_direction("乙")
+        first = self.store.add_student(a.id, "小明")
+        second = self.store.add_student(a.id, " 小明 ")
+        self.assertNotEqual(first.id, second.id)
+        with self.assertRaises(FrozenInstanceError):
+            second.goal = "改写"
+        self.store.edit_student(second.id, "goal", "比较两种算法")
+        self.store.edit_student(second.id, "progress", "已完成基线\n还缺一组实验")
+        self.store.move_student(second.id, a.id)
+        self.store.move_student(second.id, b.id)
+        self.store.edit_student(second.id, "name", " 小红 ")
+        expected = Student(second.id, "小红", "比较两种算法", "已完成基线\n还缺一组实验")
+        self.assertEqual(DirectionStore().directions, (
+            Direction(a.id, "甲", (first,)), Direction(b.id, "乙", (expected,))
+        ))
+        self.store.remove_student(first.id)
+        self.store.remove_direction(a.id)
+        self.store.edit_student(second.id, "progress", "")
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(data, {"directions": [{"id": b.id, "name": "乙", "students": [
+            {"id": second.id, "name": "小红", "goal": expected.goal, "progress": ""}
+        ]}]})
+        self.assertEqual(set(self.config.iterdir()), {self.path})
+        if os.name != "nt":
+            self.assertEqual(self.path.stat().st_mode & 0o077, 0)
+
+    def test_invalid_changes_do_not_touch_data(self):
+        s = self.store
+        a, b = s.add_direction("甲"), s.add_direction("乙")
+        student = s.add_student(a.id, "小明")
+        before, saved = s.directions, self.path.read_bytes()
+        for method, args in (
+            (s.add_direction, (" ",)), (s.add_direction, (" 乙 ",)),
+            (s.rename_direction, (a.id, "乙")), (s.move_direction, (b.id, 2)),
+            (s.remove_direction, (a.id,)), (s.add_student, (a.id, " ")),
+            (s.edit_student, (student.id, "name", "")), (s.edit_student, (student.id, "id", "伪造")),
+            (s.edit_student, (student.id, "progress", 50)), (s.move_student, (student.id, "不存在")),
+            (s.remove_student, ("不存在",)),
+        ):
+            with self.subTest(method=method.__name__, args=args), self.assertRaises(ValueError):
+                method(*args)
+        self.assertEqual(s.directions, before)
+        self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_stale_window_must_reload_and_busy_lock_preserves_edits(self):
+        a = self.store.add_direction("甲")
+        stale = DirectionStore()
+        student = self.store.add_student(a.id, "小明")
+        with self.assertRaisesRegex(ValueError, "刷新"):
+            stale.remove_direction(a.id)
+        self.assertEqual(stale.directions, (a,))
+        stale.reload()
+        self.assertEqual(stale.directions, self.store.directions)
+        lock = QLockFile(str(self.path) + ".lock")
+        self.assertTrue(lock.tryLock(100))
+        try:
+            with self.assertRaisesRegex(ValueError, "稍后"):
+                stale.remove_student(student.id)
+        finally:
+            lock.unlock()
+        self.assertEqual(stale.directions, self.store.directions)
+        self.assertEqual(DirectionStore().directions, self.store.directions)
+
+    def test_failed_move_is_atomic(self):
+        a, b = self.store.add_direction("甲"), self.store.add_direction("乙")
+        student = self.store.add_student(a.id, "小明")
+        before = self.store.directions
+        with patch("core.settings.os.replace", side_effect=OSError), self.assertRaisesRegex(OSError, "无法保存"):
+            self.store.move_student(student.id, b.id)
+        self.assertEqual(self.store.directions, before)
+        self.assertEqual(DirectionStore().directions, before)
+        self.assertEqual(set(self.config.iterdir()), {self.path})
+
+    def test_malformed_or_ambiguous_data_cannot_be_overwritten(self):
+        a, b = self.store.add_direction("甲"), self.store.add_direction("乙")
+        self.store.add_student(a.id, "小明")
+        before = self.store.directions
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        data["directions"][1]["students"] = data["directions"][0]["students"]
+        for bad in ("{", "{}", json.dumps(data)):
+            self.path.write_text(bad, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "损坏"):
+                self.store.reload()
+            with self.assertRaisesRegex(ValueError, "损坏"):
+                self.store.remove_direction(b.id)
+            self.assertEqual(self.store.directions, before)
+            self.assertEqual(self.path.read_text(encoding="utf-8"), bad)
+
+    @unittest.skipIf(os.name == "nt", "Windows 创建符号链接需要额外权限")
+    def test_reject_symlink(self):
+        original = self.root / "原件"
+        original.write_text('{"directions":[]}', encoding="utf-8")
+        self.config.mkdir()
+        self.path.symlink_to(original)
+        with self.assertRaisesRegex(ValueError, "符号链接"):
+            self.store.add_direction("甲")
+        self.assertTrue(self.path.is_symlink())
+        self.assertEqual(original.read_text(encoding="utf-8"), '{"directions":[]}')

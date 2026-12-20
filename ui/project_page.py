@@ -110,7 +110,7 @@ class ProjectPage(QWidget):
         body.addLayout(info)
         self.summary = _line(info)
         self.report = _button(info, "成果清单…", self._report)
-        self.brief = _button(info, "周报与日历…", self._brief)
+        self.calendar = _button(info, "截止日历…", self._calendar)
         rule = QFrame()
         rule.setFrameShape(QFrame.HLine)
         body.addWidget(rule)
@@ -129,7 +129,7 @@ class ProjectPage(QWidget):
         searchbar.addWidget(self.search, 1)
         self.add_task = _button(searchbar, "新增待办…", self._add)
         self.batch = _button(searchbar, "批量录入…", lambda: self._add(batch=True))
-        self.batch.setToolTip("粘贴 Excel 中的任务分工，或使用常见科研任务模板")
+        self.batch.setToolTip("每行输入一项待办，也可从 Excel 粘贴任务、负责人和截止日期")
         self.table = table = QTableWidget(0, 5)
         table.setHorizontalHeaderLabels(["任务", "项目", "负责人", "截止日期", "进度"])
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -281,7 +281,7 @@ class ProjectPage(QWidget):
         self.edit_project.setEnabled(not self.archived)
         self.report.setVisible(bool(project))
         self.report.setEnabled(bool(project and project.tag))
-        self.brief.setEnabled(bool(scope) and not self.archived)
+        self.calendar.setEnabled(bool(scope) and not self.archived)
         self.add_task.setEnabled(bool(scope) and not self.archived)
         self.batch.setEnabled(self.add_task.isEnabled())
         if project and project.tag:
@@ -401,7 +401,7 @@ class ProjectPage(QWidget):
         if not project.archived:
             pending = sum(not task.completed for task in self.scoped_tasks)
             answer = QMessageBox.question(
-                self, "归档项目", f"归档当前项目后，{pending} 项待办将退出提醒、周报和日历。"
+                self, "归档项目", f"归档当前项目后，{pending} 项待办将退出提醒和截止日历。"
                 "项目、任务和成果均保留，可随时恢复。继续吗？",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
@@ -507,17 +507,17 @@ class ProjectPage(QWidget):
         if self.project and self.project.tag:
             self.report_requested.emit(self.project)
 
-    def _brief(self):
-        from ui.project_brief import ProjectBrief
+    def _calendar(self):
+        from ui.project_calendar import ProjectCalendar
         scope = self._scope()
         if self.archived or not scope:
             return
-        # 其他窗口可能归档了所选项目。刷新时绝不能把单个项目的周报扩展为全库。
+        # 其他窗口可能归档了所选项目。刷新时绝不能把单个项目的日历扩展为全库。
         self.reload()
         if scope != self._scope():
             QMessageBox.warning(self, "项目范围已变化", "台账已刷新，请确认项目范围后重新打开。")
             return
-        dialog = ProjectBrief(self, self.db, scope, self.scoped_tasks, self.today)
+        dialog = ProjectCalendar(self, self.db, scope, self.scoped_tasks, self.today)
         try:
             dialog.exec()
         finally:
