@@ -23,6 +23,7 @@ class BatchTagsDialog(QDialog):
     def __init__(self, parent, db, tab, records):
         super().__init__(parent)
         self.db = db
+        self.project = None
         self.changed_ids, self.backup = set(), None
         self.setWindowTitle("批量标签")
         area = self.screen().availableGeometry()
@@ -89,6 +90,20 @@ class BatchTagsDialog(QDialog):
         self.save.clicked.connect(self._save)
         self._populate()
 
+    def link_project(self, project):
+        self.setWindowTitle(f"关联项目成果 · {project.name}")
+        if not hasattr(self, "selection"):
+            return
+        self.project = project
+        self.hint.setText("将追加以下项目标签")
+        self.tags.hide()
+        self.add.hide()
+        self.remove.hide()
+        self.new_tags.setReadOnly(True)
+        self.new_tags.setClearButtonEnabled(False)
+        self.new_tags.setText(project.tag)
+        self.save.setText("关联")
+
     def _populate(self):
         remove = self.remove.isChecked()
         self.new_tags.setVisible(not remove)
@@ -138,7 +153,8 @@ class BatchTagsDialog(QDialog):
             return
         try:
             self.changed_ids, self.backup = _Busy(self).run(
-                "正在核对记录并保存标签…", lambda: apply_tags(self.db, self.selection, names, remove=remove))
+                "正在核对记录并保存标签…", lambda: apply_tags(
+                    self.db, self.selection, names, remove=remove, project=self.project))
         except (ValueError, OSError, sqlite3.Error) as exc:
             self.status.setText(f"未保存。{exc}")
             return

@@ -16,6 +16,7 @@ _COLORS = ("#3498db", "#e74c3c", "#f39c12")
 @dataclass(frozen=True)
 class TagSelection:
     library: LibraryFile
+    schema_version: int
     tab: int
     records: dict
     tags: dict
@@ -59,13 +60,14 @@ def prepare_tags(db, tab, rows):
         raise ValueError("请在同一分类中重新选择记录。")
     library = library_file(db)
     with read_snapshot(db) as conn:
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
         tags, members = _read(conn, tab, records)
     if library != library_file(db):
         raise ValueError("文献库已切换，请重新选择。")
-    return TagSelection(library, tab, records, tags, members)
+    return TagSelection(library, version, tab, records, tags, members)
 
 
-def apply_tags(db, selection, names, *, remove=False):
+def apply_tags(db, selection, names, *, remove=False, project=None):
     names = set(names)
     if not remove and any(not name or name != name.strip() or not name.isprintable() or ";" in name for name in names):
         raise ValueError("标签名称不能为空或包含分号、换行等特殊字符。")
@@ -76,8 +78,16 @@ def apply_tags(db, selection, names, *, remove=False):
         raise ValueError("文献库已切换，请重新选择。")
     kind = _KINDS[selection.tab]
     with maintenance_transaction(db, extra_tables=("tags", f"{kind}_tags")) as conn:
-        if library_file(db) != selection.library:
-            raise ValueError("文献库已切换，请重新选择。")
+        if (library_file(db) != selection.library
+                or conn.execute("PRAGMA schema_version").fetchone()[0] != selection.schema_version):
+            raise ValueError("文献库已切换或更新，请重新选择。")
+        if project is not None and (
+            remove or names != {project.tag} or not conn.execute(
+                "SELECT 1 FROM research_projects WHERE id=? AND name=? AND tag=? AND archived=0",
+                (project.id, project.name, project.tag),
+            ).fetchone()
+        ):
+            raise ValueError("项目或成果标签已变更，请刷新台账后重新关联。")
         tags, members = _read(conn, selection.tab, selection.records)
         if members != selection.members or any(tags.get(k) != selection.tags.get(k) for k in names):
             raise ValueError("标签已变更，请重新打开批量标签窗口。")

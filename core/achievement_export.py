@@ -8,6 +8,10 @@ from tempfile import TemporaryDirectory
 from unicodedata import east_asian_width
 from zipfile import BadZipFile, ZipFile
 
+from xlsxwriter import Workbook
+from xlsxwriter.exceptions import XlsxFileError
+
+_KINDS = ("paper", "patent", "software")
 _NAMES = ("论文", "专利", "软著")
 _DATES = ("year", "grant_date", "development_date")
 _BASIS = ("论文按发表年份", "专利按授权日期", "软著按开发完成日期")
@@ -164,9 +168,6 @@ def _stamp(path):
 
 def write_achievements(path, groups) -> None:
     """为选中的类别生成静态工作簿。全部写入成功后才替换目标文件。"""
-    from xlsxwriter import Workbook
-    from xlsxwriter.exceptions import XlsxFileError
-
     target = Path(path)
     if not groups or groups.keys() - {0, 1, 2} or not any(groups.values()):
         raise ValueError("请选择要导出的成果。")
@@ -201,22 +202,48 @@ def write_achievements(path, groups) -> None:
         temporary.replace(target)
 
 
-def report_snapshot(db):
-    """在同一只读事务中取三类清单和标签，不访问附件、笔记或摘要。"""
+def project_counts(db) -> dict[str, tuple[int, int, int]]:
+    """按标签返回论文、专利、软著数量。分开聚合，避免一对多关联导致重复计数。"""
+    from db.maintenance import read_snapshot
+
+    with read_snapshot(db) as conn:
+        counts = {name: [0, 0, 0] for (name,) in conn.execute("SELECT name FROM tags ORDER BY name")}
+        for tab, kind in enumerate(_KINDS):
+            for name, total in conn.execute(f"""
+                    SELECT t.name, COUNT(DISTINCT r.id) FROM {kind}_tags link
+                    JOIN {kind}s r ON r.id=link.{kind}_id
+                    JOIN tags t ON t.id=link.tag_id GROUP BY t.name"""):
+                counts[name][tab] = total
+    return {name: tuple(values) for name, values in counts.items()}
+
+
+def report_snapshot(db, *, tag=None, project_id=None, project_name=None):
+    """在同一只读事务中读取三类成果。项目清单只读取对应记录，不带出其他标签。"""
     from db.maintenance import read_snapshot
 
     groups = {}
     with read_snapshot(db) as conn:
-        for tab, kind in enumerate(("paper", "patent", "software")):
+        # 其他窗口可能已改名或把原标签转给另一个项目。校验与取数必须使用同一快照。
+        if project_id is not None and not conn.execute(
+            "SELECT 1 FROM research_projects WHERE id=? AND name=? AND tag=?",
+            (project_id, project_name, tag),
+        ).fetchone():
+            raise ValueError("项目或成果标签已变更，请刷新项目台账后重试。")
+        for tab, kind in enumerate(_KINDS):
             columns = {"id", "title"} | {key for _, key, _ in _FIELDS[tab]}
-            rows = {}
-            for row in conn.execute(f"SELECT {', '.join(sorted(columns))} FROM {kind}s "
-                                    "ORDER BY sort_order, updated_at DESC, id"):
-                rows[row["id"]] = dict(row, tag_names=[])
-            for record, name in conn.execute(f"""
-                SELECT link.{kind}_id, t.name FROM {kind}_tags link
-                JOIN tags t ON t.id=link.tag_id ORDER BY t.name"""):
-                if record in rows:
-                    rows[record]["tag_names"].append(name)
+            sql = f"SELECT {', '.join(sorted(columns))} FROM {kind}s "
+            params = ()
+            if tag is not None:
+                sql += (f"WHERE id IN (SELECT link.{kind}_id FROM {kind}_tags link "
+                        "JOIN tags t ON t.id=link.tag_id WHERE t.name=? COLLATE BINARY) ")
+                params = (tag,)
+            rows = {row["id"]: dict(row, tag_names=[] if tag is None else [tag])
+                    for row in conn.execute(sql + "ORDER BY sort_order, updated_at DESC, id", params)}
+            if tag is None:
+                for record, name in conn.execute(f"""
+                    SELECT link.{kind}_id, t.name FROM {kind}_tags link
+                    JOIN tags t ON t.id=link.tag_id ORDER BY t.name"""):
+                    if record in rows:
+                        rows[record]["tag_names"].append(name)
             groups[tab] = rows
     return groups

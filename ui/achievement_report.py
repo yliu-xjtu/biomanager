@@ -65,20 +65,34 @@ class _Grid(QAbstractTableModel):
 
 
 class AchievementReport(QDialog):
-    def __init__(self, parent, db, tab, visible, selected, dirty=False):
+    @classmethod
+    def for_project(cls, parent, db, name, tag, dirty=False, *, project_id=None):
+        return cls(parent, db, None, (), (), dirty, project=(name, tag), project_id=project_id)
+
+    def __init__(self, parent, db, tab, visible, selected, dirty=False, *, project=None, project_id=None):
+        if project is not None and (not isinstance(project[1], str) or not project[1].strip()):
+            raise ValueError("请先在项目中设置成果标签。")
         super().__init__(parent)
-        self.setWindowTitle("成果清单与年度汇总")
+        self.setWindowTitle(f"{project[0]} · 项目成果清单" if project else "成果清单与年度汇总")
         self.db, self.tab, self.output, self.total = db, tab, None, 0
         self.library = library_file(db)
-        rows = report_snapshot(db)
-        self.scopes = [
-            {tab: [rows[tab][item["id"]] for item in records]} for records in (selected, visible)
-        ] + [{key: list(group.values()) for key, group in rows.items()}]
+        rows = (report_snapshot(db, tag=project[1], project_id=project_id, project_name=project[0])
+                if project else report_snapshot(db))
+        categories = {key: list(group.values()) for key, group in rows.items()}
+        self.empty_project = project is not None and not any(categories.values())
         self.scope = QComboBox()
-        self.scope.addItems([f"已选{_NAMES[tab]}（{len(selected)} 项）",
-                             f"当前{_NAMES[tab]}列表（{len(visible)} 项）", "全库 · 跨类别统计"])
-        self.scope.setCurrentIndex(0 if selected else 1)
-        self.scope.model().item(0).setEnabled(bool(selected))
+        if project:
+            self.scopes = [categories]
+            self.scope.addItem("本项目 · 跨类别统计")
+            self.scope.setEnabled(False)
+        else:
+            self.scopes = [
+                {tab: [rows[tab][item["id"]] for item in records]} for records in (selected, visible)
+            ] + [categories]
+            self.scope.addItems([f"已选{_NAMES[tab]}（{len(selected)} 项）",
+                                 f"当前{_NAMES[tab]}列表（{len(visible)} 项）", "全库 · 跨类别统计"])
+            self.scope.setCurrentIndex(0 if selected else 1)
+            self.scope.model().item(0).setEnabled(bool(selected))
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -95,18 +109,20 @@ class AchievementReport(QDialog):
         self.start, self.end, self.tag = QComboBox(), QComboBox(), QComboBox()
         self.start.addItem("不限起年")
         self.end.addItem("不限止年")
-        self.tag.addItem("全部标签")
+        self.tag.addItem(project[1] if project else "全部标签")
+        self.tag.setEnabled(project is None)
         self.tag.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.tag.setMinimumWidth(100)
         years, tags = set(), set()
-        for category, records in self.scopes[2].items():
+        for category, records in categories.items():
             for item in records:
                 years.add(report_year(category, item))
                 tags.update(item["tag_names"])
         for year in sorted(years - {0}):
             for box in (self.start, self.end):
                 box.addItem(str(year), year)
-        self.tag.addItems(sorted(tags))
+        if not project:
+            self.tag.addItems(sorted(tags))
         filters = QHBoxLayout()
         filters.addWidget(QLabel("年份"))
         filters.addWidget(self.start)
@@ -130,8 +146,9 @@ class AchievementReport(QDialog):
         detail.setColumnWidth(1, 90)
         detail.setColumnWidth(3, 190)
         detail.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        tag_note = "标签列仅显示本项目标签" if project else "清单包含标签"
         note = QLabel("论文按发表年、专利按授权年、软著按开发完成年统计。限定年份时不计入年份未填的记录。"
-                      "\n清单包含标签，省略私人笔记、摘要和附件路径。")
+                      f"\n{tag_note}，省略私人笔记、摘要和附件路径。")
         note.setWordWrap(True)
         layout.addWidget(note)
         if dirty:
@@ -158,15 +175,16 @@ class AchievementReport(QDialog):
         self._update()
 
     def _update(self):
-        scope = self.scope.currentIndex()
+        scope = self.scopes[self.scope.currentIndex()]
+        multi = len(scope) > 1
         for box in self.kinds:
-            box.setVisible(scope == 2)
+            box.setVisible(multi)
         first, last = self.start.currentData(), self.end.currentData()
         tag = self.tag.currentText() if self.tag.currentIndex() > 0 else None
         self.tag.setToolTip(self.tag.currentText())
         self.groups, detail = {}, []
-        for category, rows in self.scopes[scope].items():
-            if scope == 2 and not self.kinds[category].isChecked():
+        for category, rows in scope.items():
+            if multi and not self.kinds[category].isChecked():
                 continue
             self.groups[category] = items = []
             for row in rows:
@@ -186,7 +204,9 @@ class AchievementReport(QDialog):
         self.pages.setTabText(1, f"导出明细 ({self.total})")
         self.save.setEnabled(bool(self.total))
         self.copy.setEnabled(bool(self.total))
-        if not self.groups:
+        if self.empty_project:
+            note = "当前项目暂无关联成果。请核对项目标签，或在成果列表中为对应记录添加此标签。"
+        elif not self.groups:
             note = "请至少选择一种成果。"
         elif first and last and first > last:
             note = "起始年份不能晚于结束年份。"

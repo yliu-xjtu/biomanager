@@ -251,6 +251,7 @@ class MainWindow(QMainWindow):
         self._list_filter = None
         self._filters = {}
         self._favorite_pages = {}
+        self.project_page = None
         self._details_collapsed = False
         self._setup_ui()
         self._setup_menu()
@@ -344,6 +345,11 @@ class MainWindow(QMainWindow):
         self.btn_import_review.hide()
         self.btn_import_review.clicked.connect(self._review_import)
         self.statusBar().addPermanentWidget(self.btn_import_review)
+        self.deadline_button = QPushButton()
+        self.deadline_button.hide()
+        self.deadline_button.setToolTip("查看已逾期和从今天起 7 天内到期的待办")
+        self.deadline_button.clicked.connect(self._show_deadlines)
+        self.statusBar().addPermanentWidget(self.deadline_button)
         
         self.library_toolbar = QWidget()
         toolbar.setContentsMargins(0, 0, 0, 0)
@@ -594,6 +600,13 @@ class MainWindow(QMainWindow):
             if action.isChecked():
                 self._set_favorite_tab(kind, True, persist=False)
             QShortcut(QKeySequence(f"Ctrl+{number}"), self, lambda key=kind: self._focus_favorites(key))
+        self.projects_action = advanced.addAction("项目台账")
+        self.projects_action.setCheckable(True)
+        self.projects_action.setChecked(prefs.get("show_projects") is True)
+        self.projects_action.triggered.connect(self._set_projects)
+        if self.projects_action.isChecked():
+            self._set_projects(True, persist=False)
+        QShortcut(QKeySequence("Ctrl+6"), self, self._show_projects)
         
         settings_menu.addSeparator()
         
@@ -683,6 +696,8 @@ class MainWindow(QMainWindow):
                 if key in self._favorite_pages:
                     lines.append(f"{_key_text(f'Ctrl+{i}')}    {FAVORITE_LABELS[key]}")
             lines.append(f"常用页    {_key_text('Ctrl+C')} 复制路径，{_key_text('Ctrl+E')} 定位，F2 编辑")
+        if self.project_page:
+            lines.append(f"{_key_text('Ctrl+6')}    项目台账")
         QMessageBox.information(self, "快捷键", "\n".join(lines))
 
     def _connect_signals(self):
@@ -738,6 +753,49 @@ class MainWindow(QMainWindow):
         page = self.tab_widget.currentWidget()
         return page if isinstance(page, FavoritesPage) else None
 
+    def _tool_page(self):
+        return self.tab_widget.currentWidget() if self.tab_widget.currentIndex() >= 3 else None
+
+    def _set_projects(self, enabled, *, persist=True):
+        from ui.project_page import ProjectPage
+        if persist and not _save_preferences(self, {"show_projects": enabled}):
+            self.projects_action.setChecked(not enabled)
+            return
+        if enabled and self.project_page is None:
+            page = self.project_page = ProjectPage(self.tab_widget)
+            page.deadlines.connect(self._update_deadlines)
+            page.report_requested.connect(lambda project: self._report(project=project))
+            self.tab_widget.addTab(page, "项目台账")
+            page.bind(self.db)
+            if persist:
+                self._show_projects()
+        elif not enabled and self.project_page:
+            page = self.project_page
+            self.project_page = None
+            self.deadline_button.hide()
+            self.tab_widget.removeTab(self.tab_widget.indexOf(page))
+            page.deleteLater()
+        if "folders" in self._favorite_pages:
+            self._favorite_pages["folders"].allow_projects = enabled
+
+    def _show_projects(self):
+        if self.project_page:
+            self.tab_widget.setCurrentWidget(self.project_page)
+
+    def _project_from_folder(self, entry):
+        if self.project_page:
+            self._show_projects()
+            self.project_page.project_editor(name=entry.name, folder=entry.path)
+
+    def _show_deadlines(self):
+        if self.project_page:
+            self._show_projects()
+            self.project_page.show_deadlines()
+
+    def _update_deadlines(self, overdue, week):
+        self.deadline_button.setText(f"全部项目  ·  逾期 {overdue}  ·  7 日内到期 {week}")
+        self.deadline_button.setVisible(self.project_page is not None and overdue + week > 0)
+
     def _set_favorite_tab(self, kind, enabled, *, persist=True):
         action = self.favorite_actions[kind]
         if persist and not _save_preferences(self, {"show_" + kind: enabled}):
@@ -747,7 +805,10 @@ class MainWindow(QMainWindow):
             if kind not in self._favorite_pages:
                 page = FavoritesPage(kind, self.tab_widget)
                 self._favorite_pages[kind] = page
-                index = 3 if kind == "folders" else self.tab_widget.count()
+                if kind == "folders":
+                    page.allow_projects = self.project_page is not None
+                    page.project_requested.connect(self._project_from_folder)
+                index = 3 + int(kind == "files" and "folders" in self._favorite_pages)
                 self.tab_widget.insertTab(index, page, FAVORITE_LABELS[kind])
             if persist:
                 self._focus_favorites(kind)
@@ -764,6 +825,9 @@ class MainWindow(QMainWindow):
 
     def _accept_drop(self, event):
         # Finder 可能建议移动原件。所有页签仅接受本机路径，明确要求源端保留原件。
+        if self.project_page and self.tab_widget.currentWidget() is self.project_page:
+            event.ignore()
+            return []
         if event.possibleActions() & Qt.CopyAction:
             paths = local_paths(event.mimeData())
             if not self._favorites():
@@ -799,13 +863,13 @@ class MainWindow(QMainWindow):
         self._scan_directory(self.root_dir, dropped=list(pdf_files), tab=self.tab_widget.currentIndex())
 
     def _focus_search(self):
-        page = self._favorites()
+        page = self._tool_page()
         search = page.search if page else self.search_edit
         search.setFocus()
         search.selectAll()
     
     def _clear_search(self):
-        page = self._favorites()
+        page = self._tool_page()
         (page.search if page else self.search_edit).clear()
     
     def _save_current_detail(self):
@@ -934,13 +998,16 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, index):
         library = index in range(3)
-        self.refresh_action.setText("刷新数据库" if library else "刷新常用项")
+        projects = self.project_page and self.tab_widget.currentWidget() is self.project_page
+        self.refresh_action.setText("刷新项目台账" if projects else "刷新数据库" if library else "刷新常用项")
         for widget in (self.library_toolbar, self.library_actions, self.list_count):
             widget.setVisible(library)
         self.detail_scroll.setVisible(library and not self._details_collapsed)
         for action in self.record_actions:
             action.setEnabled(library)
         if not library:
+            if projects:
+                self.project_page.reload()
             for action in (self.smart_action, self.preview_action, self.tags_action):
                 action.setEnabled(False)
             if self.scan_thread is None:
@@ -1046,7 +1113,7 @@ class MainWindow(QMainWindow):
                                          for box in (self.tag_filter, self.year_filter, self.state_filter)))
 
     def _reset_filters(self):
-        page = self._favorites()
+        page = self._tool_page()
         if page:
             page.reset()
             return
@@ -1129,7 +1196,7 @@ class MainWindow(QMainWindow):
             self._scan_directory(directory)
 
     def _refresh_current_page(self):
-        page = self._favorites()
+        page = self._tool_page()
         if page:
             page.reload()
         else:
@@ -1165,7 +1232,7 @@ class MainWindow(QMainWindow):
             return
         reply = QMessageBox.question(
             self, "重建数据库",
-            "将先在原目录自动备份，再清空当前库并重新扫描。\n手工修改、标签、笔记和无附件条目需要从备份恢复。\n确定继续吗？",
+            "将先在原目录自动备份，再清空当前库并重新扫描。\n项目、任务、手工修改、标签、笔记和无附件条目需要从备份恢复。\n确定继续吗？",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if reply != QMessageBox.Yes or not self._confirm_discard():
@@ -1443,6 +1510,8 @@ class MainWindow(QMainWindow):
                 self._refresh_list(tab)
 
     def _reload_library(self):
+        if self.project_page:
+            self.project_page.bind(self.db)
         self._filters.clear()
         for table in self.tables:
             table.selectionModel().clear()
@@ -1567,7 +1636,7 @@ class MainWindow(QMainWindow):
             widget.setEnabled(n > 0)
 
     def _toggle_detail(self):
-        if self._favorites():
+        if self._tool_page():
             return
         visible = self.detail_scroll.isHidden()
         self._details_collapsed = not visible
@@ -1597,9 +1666,9 @@ class MainWindow(QMainWindow):
                 dialog.deleteLater()
 
     @Slot()
-    def _batch_tags(self):
+    def _batch_tags(self, *, project=None):
         from ui.batch_tags import BatchTagsDialog
-        if self._favorites() or self._library_busy():
+        if self._tool_page() or self._library_busy():
             return
         tab = self.tab_widget.currentIndex()
         records = selected_rows(self.tables[tab])
@@ -1612,6 +1681,8 @@ class MainWindow(QMainWindow):
             return
         dialog = BatchTagsDialog(self, self.db, tab, records)
         try:
+            if project:
+                dialog.link_project(project)
             dialog.exec()
             if dialog.changed_ids:
                 self._refresh_list(tab)
@@ -1621,20 +1692,26 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     @Slot()
-    def _report(self):
+    def _report(self, *, project=None):
         from ui.achievement_report import AchievementReport
-        if self._favorites() or self._library_busy():
+        if self._library_busy():
             return
         tab = self.tab_widget.currentIndex()
-        table = self.tables[tab]
-        if not self._list_filter.is_current(self.db, tab):
+        if not project and tab not in range(3):
+            return
+        if not project and not self._list_filter.is_current(self.db, tab):
             self._refresh_list(tab)
             self.statusBar().showMessage("列表已变化，请核对导出范围后重试。")
             return
         dirty = any(row and panel._form() != panel._baseline
                     for panel, row, _ in (self._editor(i) for i in range(3)))
         try:
-            dialog = AchievementReport(self, self.db, tab, table.model()._data, selected_rows(table), dirty)
+            if project:
+                dialog = AchievementReport.for_project(self, self.db, project.name, project.tag, dirty,
+                                                       project_id=project.id)
+            else:
+                table = self.tables[tab]
+                dialog = AchievementReport(self, self.db, tab, table.model()._data, selected_rows(table), dirty)
         except (KeyError, OSError, sqlite3.Error, ValueError):
             QMessageBox.warning(self, "无法生成清单", "文献库已变化或暂时无法读取，请刷新列表后重试。")
             return
@@ -1739,6 +1816,13 @@ class MainWindow(QMainWindow):
         menu.addAction("复制标题", self._copy_titles)
         menu.addAction("复制引用 (GB/T 7714)", self._copy_selected_citation)
         menu.addAction("批量标签…", self._batch_tags)
+        if self.project_page:
+            projects = [p for p in self.project_page.projects.values() if p.tag and not p.archived]
+            if projects:
+                link = menu.addMenu("关联项目成果")
+                for project in sorted(projects, key=lambda p: p.name.casefold()):
+                    link.addAction(project.name.replace("&", "&&"),
+                                   lambda checked=False, p=project: self._batch_tags(project=p))
         menu.addAction("成果清单…", self._report)
         if item_type == "paper":
             menu.addSeparator()

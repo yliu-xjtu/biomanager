@@ -4,7 +4,7 @@ import sys
 from html import escape
 from unicodedata import normalize
 
-from PySide6.QtCore import QItemSelectionModel, QProcess, QSignalBlocker, Qt, QUrl
+from PySide6.QtCore import QItemSelectionModel, QProcess, QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -119,6 +119,9 @@ class _Editor(QDialog):
 
 
 class FavoritesPage(QWidget):
+    project_requested = Signal(object)
+    allow_projects = False
+
     def __init__(self, kind, parent=None):
         super().__init__(parent)
         self.kind = kind
@@ -413,6 +416,10 @@ class FavoritesPage(QWidget):
         if not self.table.selectionModel().isRowSelected(row):
             self.table.selectRow(row)
         menu = QMenu(self)
+        entries = self.selected()
+        if self.kind == "folders" and self.allow_projects and len(entries) == 1:
+            menu.addAction("从此目录新建项目…", lambda: self.project_requested.emit(entries[0]))
+            menu.addSeparator()
         for button in (self.open_button, self.reveal_button, self.copy_button, None, self.edit_button,
                        self.up_button, self.down_button, None, self.remove_button):
             if button is None:

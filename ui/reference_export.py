@@ -26,7 +26,7 @@ class _UnsafeTarget(ValueError):
 def safe_target(db, path, suffix) -> Path:
     """不允许导出覆盖库、已登记的附件（含暂时丢失的附件）或链接。"""
     target = Path(path)
-    if suffix not in {".bib", ".ris", ".txt", ".csv", ".xlsx"} or not target.name or target.name.endswith("."):
+    if suffix not in {".bib", ".ris", ".txt", ".csv", ".xlsx", ".ics"} or not target.name or target.name.endswith("."):
         raise _UnsafeTarget("请选择有效的导出文件名。")
     if not target.suffix:
         target = target.with_suffix(suffix)
