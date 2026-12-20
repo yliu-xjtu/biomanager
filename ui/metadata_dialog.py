@@ -26,6 +26,7 @@ _TITLES = {
     "format": "规范作者和出版物", "bibkey": "核对 BibTeX 键",
     "pdf": "从 PDF 重新提取题录",
     "online": "联网核对论文题录",
+    "publication": "检查出版信息",
     "model": "用大模型核对论文题录",
     "ocr": "核对识别结果",
     "smart": "智能识别 · 核对论文题录",
@@ -67,9 +68,13 @@ class _Lookup(QThread):
                     result = suggest_pdf(self.db, self.batch, paper, model_settings=self.model_settings)
                 else:
                     result = suggest(paper, self.mode)
+                    if self.mode == "publication" and self.batch and not self.isInterruptionRequested():
+                        from core.publication_update import compare_front
+                        result = compare_front(result, self.batch)
             except Exception as exc:
                 message = "未能提取题录。" if self.mode == "pdf" else "查询失败，请稍后重试。"
-                result = Suggestion(paper, {}, message if self.mode in ("online", "model", "smart") else f"{message}\n{exc}")
+                private = self.mode in ("online", "model", "smart", "publication")
+                result = Suggestion(paper, {}, message if private else f"{message}\n{exc}")
             self.results.append(result)
             self.progress.emit(len(self.results))
         self.model_settings = None
@@ -123,6 +128,8 @@ class MetadataDialog(QDialog):
             hint = "仅在本机读取已关联的 PDF。默认只勾选可补充的空缺字段。"
         elif mode == "online":
             hint = "Crossref / OpenAlex · 优先按 DOI 核对。近似匹配、来源有差异或替换已有值时，需手动勾选。"
+        elif mode == "publication":
+            hint = "只勾选可信的空缺项。已有值需手动选择才会替换。可前往出版社获取新版 PDF，再用「管理 PDF 附件」替换。"
         elif mode == "model":
             hint = "请与原文核对模型建议，逐项勾选。模型不能修改 DOI 或链接。"
         hint += " 写入前自动备份数据库。" if batch else " 应用后仍需在详情中保存。"
@@ -183,11 +190,15 @@ class MetadataDialog(QDialog):
         self.reset = _button("清空选择" if mode in ("model", "ocr") else "仅勾选空缺", self._defaults)
         self.reset.setEnabled(False)
         footer.addWidget(self.reset)
-        if mode == "smart":
+        if mode in ("smart", "publication"):
             self.reset.setText("仅选可靠项")
             self.next_issue = _button("下一篇待核对", self._next_issue)
             self.next_issue.hide()
             footer.addWidget(self.next_issue)
+        if mode == "publication":
+            self.publisher = _button("打开出版社页面", self._open_publisher)
+            self.publisher.setEnabled(False)
+            footer.addWidget(self.publisher)
         self.select_format = _button("勾选全部格式修正", self._all_format)
         self.select_format.setVisible(mode == "format")
         self.select_format.setEnabled(False)
@@ -247,6 +258,11 @@ class MetadataDialog(QDialog):
             self.pending = [i for i, (r, keys) in enumerate(zip(results, self.recommended))
                             if issues({**r.paper, **{k: r.values[k] for k in keys}})]
             self.next_issue.setVisible(bool(self.pending) and len(results) > 1)
+        elif self.mode == "publication":
+            self.recommended = [result.defaults for result in results]
+            self.pending = [i for i, r in enumerate(results)
+                            if r.values.keys() - r.defaults or getattr(r, "pdf_update", False)]
+            self.next_issue.setVisible(bool(self.pending) and len(results) > 1)
         self.checked = self._initial_selection()
         for _ in self.results:
             self.list.addItem("")
@@ -258,12 +274,19 @@ class MetadataDialog(QDialog):
         if self.pending:
             self.list.setCurrentRow(next((i for i in self.pending if i > self.index), self.pending[0]))
 
+    def _open_publisher(self):
+        from ui.publication_update import open_publisher
+        open_publisher(self, self.results[self.index].paper)
+
     def _list_text(self, i):
         paper = self.results[i].paper
         count = len(self.results[i].values)
         status = f"{len(self.checked[i])}/{count}" if count else "跳过"
         if self.mode == "smart":
             status = ("待核对" if i in self.pending else "可补齐") + f" · {len(self.checked[i])} 项"
+        elif self.mode == "publication":
+            stage = getattr(self.results[i], "status", "已跳过")
+            status = ("待核对 · " if i in self.pending else "") + stage + (f" · {status}" if count else "")
         item = self.list.item(i)
         item.setText(f"{status}   #{paper['id']}  {paper.get('title') or '无标题'}")
 
@@ -272,7 +295,7 @@ class MetadataDialog(QDialog):
         self._set_all(self._initial_selection())
 
     def _initial_selection(self):
-        if self.mode == "smart":
+        if self.mode in ("smart", "publication"):
             return [set(fields) for fields in self.recommended]
         return [set() if self.mode == "ocr" else r.defaults for r in self.results]
 
@@ -294,11 +317,14 @@ class MetadataDialog(QDialog):
         result = self.results[index]
         self.title.setText(f"#{result.paper['id']}  {result.paper.get('title') or '无标题'}")
         self.note.setText(result.note)
+        if self.mode == "publication":
+            from core.publication_update import publisher_link
+            self.publisher.setEnabled(bool(publisher_link(result.paper)))
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         for row, (key, value) in enumerate(result.values.items()):
             self.table.insertRow(row)
-            reliable = self.mode == "smart" and key in self.recommended[index]
+            reliable = self.mode in ("smart", "publication") and key in self.recommended[index]
             check = QTableWidgetItem(LABELS[key] + (" · 可靠" if reliable else ""))
             check.setData(Qt.UserRole, key)
             check.setCheckState(Qt.Checked if key in self.checked[index] else Qt.Unchecked)
@@ -339,11 +365,11 @@ class MetadataDialog(QDialog):
         self.summary.setText(f"已选 {len(self.updates)} / {len(self.results)} 篇  ·  补空 {total - replaced} 项"
                              f"  ·  替换已有值 {replaced} 项")
         self.apply_button.setEnabled(bool(total))
-        if self.mode == "smart":
+        if self.mode in ("smart", "publication"):
             self.apply_button.setText(f"写入可靠项 ({total})" if self._only_reliable() else "确认写入…")
 
     def _only_reliable(self):
-        return (self.mode == "smart" and len(self.checked) == len(self.recommended)
+        return (self.mode in ("smart", "publication") and len(self.checked) == len(self.recommended)
                 and all(chosen <= allowed for chosen, allowed in zip(self.checked, self.recommended)))
 
     @Slot()
@@ -357,8 +383,11 @@ class MetadataDialog(QDialog):
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
                 if answer != QMessageBox.Yes:
                     return
+            if self.mode == "publication" and getattr(self.parentWidget(), "db", self.db) is not self.db:
+                QMessageBox.warning(self, "未写入本次修改", "文献库已切换，请重新核对。")
+                return
             try:
-                if self.mode in ("pdf", "model", "online", "smart"):
+                if self.mode in ("pdf", "model", "online", "smart", "publication"):
                     from ui.paper_files_dialog import _Busy
                     self.backup = _Busy(self).run(
                         "正在复核记录、备份文献库并保存题录…",

@@ -117,6 +117,8 @@ def _crossref_paper(item: Dict) -> Dict:
         if name:
             authors.append(name)
     online = _crossref_year(item, 'published-online')
+    printed = (_crossref_year(item, 'published-print')
+               or _crossref_year(_object(item.get('journal-issue')), 'published-print'))
     title = _first_text(item.get('title'))
     subtitle = _first_text(item.get('subtitle'))
     if title and subtitle and normalize_title(subtitle) not in normalize_title(title):
@@ -125,9 +127,8 @@ def _crossref_paper(item: Dict) -> Dict:
         'doi': valid_doi(item.get('DOI')),
         'title': title,
         'authors': normalize_authors('; '.join(authors)),
-        'year': (_crossref_year(item, 'published-print')
-                 or _crossref_year(_object(item.get('journal-issue')), 'published-print') or online
-                 or _crossref_year(item, 'published') or _crossref_year(item, 'issued')),
+        'year': printed or online or _crossref_year(item, 'published') or _crossref_year(item, 'issued'),
+        'year_print': printed,
         'year_online': online,
         'venue': normalize_venue(_first_text(item.get('container-title'))
                                  or _text(_object(item.get('event')).get('name'))),

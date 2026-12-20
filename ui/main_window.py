@@ -253,6 +253,7 @@ class MainWindow(QMainWindow):
         self._favorite_pages = {}
         self.project_page = None
         self.directions_page = None
+        self.ideas_page = None
         self._details_collapsed = False
         self._setup_ui()
         self._setup_menu()
@@ -316,7 +317,7 @@ class MainWindow(QMainWindow):
                            (self.state_filter, "未关联附件")):
             width = self.fontMetrics().horizontalAdvance(label) + 19
             box.setStyleSheet(f"QComboBox {{ min-width: {width}px; padding-right: 8px; }}")
-        self.state_filter.setToolTip("筛选待核对、未标标签或信息不全的记录")
+        self.state_filter.setToolTip("筛选星标、作者身份、待核对或信息不全的记录")
         toolbar.addWidget(self.state_filter)
         self.btn_reset = QPushButton("重置")
         self.btn_reset.setToolTip("清空本页所有筛选条件")
@@ -440,12 +441,15 @@ class MainWindow(QMainWindow):
         self.btn_preview = QPushButton("预览")
         self.btn_preview.setToolTip("按空格快速预览附件")
         self.btn_preview.clicked.connect(self._preview)
+        self.btn_star = QPushButton("☆ 星标")
+        self.btn_star.clicked.connect(self._toggle_star)
         self.btn_tags = QPushButton("批量标签")
         self.btn_tags.clicked.connect(self._batch_tags)
         self.btn_report = QPushButton("成果清单…")
         self.btn_report.setToolTip("按年份和类别统计，导出 Excel")
         self.btn_report.clicked.connect(self._report)
-        for button in (self.btn_preview, self.btn_tags, self.btn_move_up, self.btn_move_down, self.btn_report):
+        for button in (self.btn_preview, self.btn_star, self.btn_tags, self.btn_move_up, self.btn_move_down,
+                       self.btn_report):
             actions.addWidget(button)
         actions.setContentsMargins(0, 0, 0, 0)
         self.library_actions = QWidget()
@@ -527,6 +531,7 @@ class MainWindow(QMainWindow):
         check_action = QAction("文献库检查…", self)
         check_action.triggered.connect(self._show_library_maintenance)
         tools_menu.addAction(check_action)
+        self.publication_action = tools_menu.addAction("检查出版信息更新…", self._check_publications)
         extract_action = QAction("从 PDF 重新提取题录…", self)
         extract_action.triggered.connect(self._review_pdf_metadata)
         tools_menu.addAction(extract_action)
@@ -574,6 +579,7 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(build_index_action)
         
         settings_menu = menubar.addMenu("设置")
+        settings_menu.addAction("本人署名与通讯作者…", self._authorship)
         
         scan_prefs_action = QAction("扫描设置...", self)
         if IS_MACOS:
@@ -615,6 +621,13 @@ class MainWindow(QMainWindow):
         if self.directions_action.isChecked():
             self._set_directions(True, persist=False)
         QShortcut(QKeySequence("Ctrl+7"), self, self._show_directions)
+        self.ideas_action = advanced.addAction("研究想法")
+        self.ideas_action.setCheckable(True)
+        self.ideas_action.setChecked(prefs.get("show_ideas") is True)
+        self.ideas_action.triggered.connect(self._set_ideas)
+        if self.ideas_action.isChecked():
+            self._set_ideas(True, persist=False)
+        QShortcut(QKeySequence("Ctrl+8"), self, self._show_ideas)
         
         settings_menu.addSeparator()
         
@@ -708,6 +721,8 @@ class MainWindow(QMainWindow):
             lines.append(f"{_key_text('Ctrl+6')}    项目台账")
         if self.directions_page:
             lines.append(f"{_key_text('Ctrl+7')}    研究方向")
+        if self.ideas_page:
+            lines.append(f"{_key_text('Ctrl+8')}    研究想法")
         QMessageBox.information(self, "快捷键", "\n".join(lines))
 
     def _connect_signals(self):
@@ -766,6 +781,32 @@ class MainWindow(QMainWindow):
     def _tool_page(self):
         return self.tab_widget.currentWidget() if self.tab_widget.currentIndex() >= 3 else None
 
+    def _set_ideas(self, enabled, *, persist=True):
+        from ui.ideas import IdeasPage
+        if not enabled and self.ideas_page and not self.ideas_page.finish_edit():
+            self.ideas_action.setChecked(True)
+            return
+        if persist and not _save_preferences(self, {"show_ideas": enabled}):
+            self.ideas_action.setChecked(not enabled)
+            return
+        if enabled:
+            if self.ideas_page is None:
+                self.ideas_page = IdeasPage(self.tab_widget)
+                self.tab_widget.addTab(self.ideas_page, "研究想法")
+            if persist:
+                self._show_ideas()
+        elif self.ideas_page:
+            page = self.ideas_page
+            self.tab_widget.removeTab(self.tab_widget.indexOf(page))
+            self.ideas_page = None
+            page.deleteLater()
+
+    def _show_ideas(self):
+        if self.ideas_page:
+            self.tab_widget.setCurrentWidget(self.ideas_page)
+            if not self.ideas_page.title.text() and not self.ideas_page.note.toPlainText():
+                self.ideas_page.title.setFocus()
+
     def _set_directions(self, enabled, *, persist=True):
         from ui.directions import DirectionsPage
         if persist and not _save_preferences(self, {"show_directions": enabled}):
@@ -774,7 +815,8 @@ class MainWindow(QMainWindow):
         if enabled:
             if self.directions_page is None:
                 self.directions_page = DirectionsPage(self.tab_widget)
-                self.tab_widget.addTab(self.directions_page, "研究方向")
+                index = self.tab_widget.indexOf(self.ideas_page) if self.ideas_page else -1
+                self.tab_widget.insertTab(index, self.directions_page, "研究方向")
             if persist:
                 self._show_directions()
         elif self.directions_page:
@@ -798,7 +840,8 @@ class MainWindow(QMainWindow):
             page = self.project_page = ProjectPage(self.tab_widget)
             page.deadlines.connect(self._update_deadlines)
             page.report_requested.connect(lambda project: self._report(project=project))
-            index = self.tab_widget.indexOf(self.directions_page) if self.directions_page else -1
+            after = self.directions_page or self.ideas_page
+            index = self.tab_widget.indexOf(after) if after else -1
             self.tab_widget.insertTab(index, page, "项目台账")
             page.bind(self.db)
             if persist:
@@ -1017,6 +1060,10 @@ class MainWindow(QMainWindow):
         return False
 
     def closeEvent(self, event):
+        if self.ideas_page and not self.ideas_page.finish_edit():
+            self._show_ideas()
+            event.ignore()
+            return
         if self.directions_page:
             self.directions_page.finish_edit()
         if self._library_busy() or (self.isVisible() and not self._confirm_discard()):
@@ -1040,8 +1087,10 @@ class MainWindow(QMainWindow):
         library = index in range(3)
         projects = self.project_page and self.tab_widget.currentWidget() is self.project_page
         directions = self.directions_page is not None and self.tab_widget.currentWidget() is self.directions_page
+        ideas = self.ideas_page is not None and self.tab_widget.currentWidget() is self.ideas_page
+        self.publication_action.setEnabled(index == 0)
         self.clear_search_shortcut.setEnabled(not directions)
-        label = self.tab_widget.tabText(index) if projects or directions else "数据库" if library else "常用项"
+        label = self.tab_widget.tabText(index) if projects or directions or ideas else "数据库" if library else "常用项"
         self.refresh_action.setText("刷新" + label)
         for widget in (self.library_toolbar, self.library_actions, self.list_count):
             widget.setVisible(library)
@@ -1176,12 +1225,18 @@ class MainWindow(QMainWindow):
         table = self.tables[tab]
         if tab != self.tab_widget.currentIndex():
             getter = (self.db.get_all_papers, self.db.get_all_patents, self.db.get_all_softwares)[tab]
-            update_table(table, getter(), keep_selection=True)
+            rows = getter()
+            if tab == 0:
+                from core.authorship import authorship_map
+                self.paper_model.authorship = authorship_map(self.db.db_path, rows)
+            update_table(table, rows, keep_selection=True)
             return
         reload_rows = update_options or not self._list_filter or not self._list_filter.is_current(self.db, tab)
         if reload_rows:
             self._list_filter = ListFilter(self.db, tab)
             table.model().tag_names = self._list_filter.tag_names
+            if tab == 0:
+                self.paper_model.authorship = self._list_filter.authorship
             values = self._filters.get(tab, EMPTY_FILTER) if restore_filters else self._filter_values()
             self._set_filters(values, reload_options=True)
         filters = self._filter_values()
@@ -1230,7 +1285,10 @@ class MainWindow(QMainWindow):
                                       if tab == 0 else "批量补齐证书中可核实的发明人和专利号")
         unit = ("篇", "项", "个")[tab]
         self._selection_status()
-        self.statusBar().showMessage(f"筛选结果: {len(items)} / {len(self._list_filter.items)} {unit}", 4000)
+        if filters[3] in ("第一作者", "通讯作者") and not items:
+            self.statusBar().showMessage("暂无匹配。可在“设置 → 本人署名与通讯作者”填写署名或检查首页。", 8000)
+        else:
+            self.statusBar().showMessage(f"筛选结果: {len(items)} / {len(self._list_filter.items)} {unit}", 4000)
 
     @Slot()
     def _start_scan(self):
@@ -1672,13 +1730,57 @@ class MainWindow(QMainWindow):
         if tab not in range(3):
             return
         table = self.tables[tab]
-        n = len(table.selectionModel().selectedRows())
+        selection = selected_rows(table)
+        n = len(selection)
+        starred = bool(n) and all(row.get("starred") for row in selection)
+        self.btn_star.setEnabled(bool(n))
+        self.btn_star.setText("★ 取消星标" if starred else "☆ 星标")
+        self.btn_star.setToolTip("取消所选成果的星标" if starred else "将所选成果标为星标，可从“全部状态”筛选")
         count = table.model().rowCount()
         text = f"已选 {n} / {count} 项" if n else f"共 {count} 项"
         self.list_count.setText(text)
         self.list_count.setToolTip(text)
         for widget in (self.btn_preview, self.btn_tags, self.preview_action, self.tags_action):
             widget.setEnabled(n > 0)
+
+    def _toggle_star(self):
+        from db.stars import set_starred
+        tab = self.tab_widget.currentIndex()
+        if tab not in range(3) or not self.db or self._library_busy():
+            return
+        rows = selected_rows(self.tables[tab])
+        if not rows:
+            return
+        enabled = not all(r.get("starred") for r in rows)
+        try:
+            count = set_starred(self.db, tab, rows, enabled)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "星标未保存", str(exc))
+            return
+        self._refresh_list(tab)
+        self.statusBar().showMessage(f"已为 {count} 项成果{'添加' if enabled else '取消'}星标", 3000)
+
+    def _authorship(self):
+        from core.authorship import Profile
+        from ui.authorship import AuthorshipDialog
+        if self._library_busy():
+            return
+        configured = bool(Profile.load().aliases)
+        rows = []
+        if self.db and self.tab_widget.currentIndex() == 0:
+            rows = selected_rows(self.paper_table_view) or self.paper_model._data
+        dialog = AuthorshipDialog(self, self.db_path, rows)
+        dialog.exec()
+        if dialog.changed:
+            if not configured and Profile.load().aliases:
+                self.table_layouts[0].show_authorship()
+            self.refresh_table()
+        dialog.deleteLater()
+
+    def _check_publications(self):
+        from ui.publication_update import check_publications
+        if self.tab_widget.currentIndex() == 0 and self.db and not self._library_busy():
+            check_publications(self)
 
     def _toggle_detail(self):
         if self._tool_page():
@@ -1849,6 +1951,8 @@ class MainWindow(QMainWindow):
         menu.addAction("打开文件", lambda: self._open_attachment(record))
         menu.addAction("打开所在文件夹", lambda: self._open_attachment(record, folder=True))
         menu.addAction("快速预览", lambda: self._preview(row=index.row()))
+        if self.ideas_page:
+            menu.addAction("关联附件到研究想法…", lambda: self._link_idea_materials(table_view))
         if self._favorite_pages and record.get("file_path"):
             path = self._get_abs_path(record["file_path"])
             if path:
@@ -1858,8 +1962,16 @@ class MainWindow(QMainWindow):
                         menu.addAction("加入" + FAVORITE_LABELS[kind],
                                        lambda checked=False, p=page, value=destination: self._pin_path(p, value))
         menu.addSeparator()
+        menu.addAction("取消星标" if all(r.get("starred") for r in selected_rows(table_view)) else "添加星标",
+                       self._toggle_star)
         menu.addAction("复制标题", self._copy_titles)
         menu.addAction("复制引用 (GB/T 7714)", self._copy_selected_citation)
+        if item_type == "paper":
+            copies = menu.addMenu("更多复制")
+            for label, mode in (("IEEE 引用", "ieee_copy"), ("BibTeX 条目", "bibtex_copy"),
+                                (r"LaTeX \cite{}", "cite_copy"), ("DOI 链接", "doi_copy"),
+                                ("PDF 文件", "pdf_copy")):
+                copies.addAction(label, lambda checked=False, key=mode: self._export(key))
         menu.addAction("批量标签…", self._batch_tags)
         if self.project_page:
             projects = [p for p in self.project_page.projects.values() if p.tag and not p.archived]
@@ -1871,6 +1983,8 @@ class MainWindow(QMainWindow):
         menu.addAction("成果清单…", self._report)
         if item_type == "paper":
             menu.addSeparator()
+            menu.addAction("本人署名与通讯作者…", self._authorship)
+            menu.addAction("检查出版信息更新…", self._check_publications)
             menu.addAction("管理 PDF 附件…", lambda: self._manage_paper_files(record["id"]))
             menu.addAction("添加 PDF 附件…", lambda: self._context_bind_pdf(table_view, model, paper=record))
             menu.addAction("重命名当前 PDF…", lambda: self._context_rename_pdf(table_view, model, paper=record))
@@ -1887,6 +2001,25 @@ class MainWindow(QMainWindow):
             menu.exec(table_view.viewport().mapToGlobal(pos))
         finally:
             menu.deleteLater()
+
+    def _link_idea_materials(self, table):
+        if not self.ideas_page:
+            return
+        paths = {}
+        for row in selected_rows(table):
+            raw = row.get("file_path")
+            if not raw or raw.startswith(("//", "\\\\")) or "://" in raw:
+                continue
+            try:
+                path = attachment_path(self.root_dir, raw)
+                if path and path.is_file():
+                    paths[str(path)] = None
+            except (OSError, ValueError):
+                continue
+        if not paths:
+            self.statusBar().showMessage("请先选择有可用本地附件的成果。", 4000)
+        elif self.ideas_page.add_from_library(list(paths)):
+            self._show_ideas()
 
     def _pin_path(self, page, path):
         self.tab_widget.setCurrentWidget(page)
@@ -3370,14 +3503,29 @@ class PaperDetailViewDialog(QDialog):
     """论文详情查看对话框"""
     def __init__(self, db, papers, root_dir, parent=None):
         super().__init__(parent)
+        from db.maintenance import library_file
+
         self.db = db
-        self.papers = papers
+        try:
+            self.library = library_file(db)
+        except OSError:
+            self.library = None
+        self.papers = [dict(paper) for paper in papers]
         self.root_dir = root_dir
         self.current_paper = None
+        self._row = -1
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(700)
+        self._timer.timeout.connect(self._save_current)
         self.setWindowTitle("论文详情")
         self.setMinimumWidth(900)
         self.setMinimumHeight(600)
         self._setup_ui()
+        for editor in (self.abstract_edit, self.notes_edit):
+            editor.setAcceptRichText(False)
+            editor.textChanged.connect(self._schedule_save)
+            editor.setEnabled(bool(self.papers))
         self._load_papers()
         
         # Ctrl+S 保存快捷键
@@ -3414,6 +3562,7 @@ class PaperDetailViewDialog(QDialog):
         
         abstract_btn_layout = QHBoxLayout()
         self.extract_abstract_btn = QPushButton("从PDF提取")
+        self.extract_abstract_btn.setAutoDefault(False)
         self.extract_abstract_btn.clicked.connect(self._extract_abstract)
         abstract_btn_layout.addWidget(self.extract_abstract_btn)
         abstract_btn_layout.addStretch()
@@ -3443,8 +3592,15 @@ class PaperDetailViewDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         
-        self.save_btn = QPushButton(f"保存 ({_key_text('Ctrl+S')})")
+        self.discard_btn = QPushButton("放弃未保存的修改并关闭…")
+        self.discard_btn.setAutoDefault(False)
+        self.discard_btn.clicked.connect(self._discard_and_close)
+        self.discard_btn.hide()
+        btn_layout.addWidget(self.discard_btn)
+
+        self.save_btn = QPushButton(f"重试保存 ({_key_text('Ctrl+S')})")
         self.save_btn.clicked.connect(self._save_current)
+        self.save_btn.hide()
         btn_layout.addWidget(self.save_btn)
         
         self.close_btn = QPushButton("关闭")
@@ -3455,7 +3611,8 @@ class PaperDetailViewDialog(QDialog):
         
         # 状态标签
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: gray; font-size: 11px;")
+        self.status_label.setWordWrap(True)
+        self.status_label.setTextFormat(Qt.PlainText)
         right_layout.addWidget(self.status_label)
         
         layout.addWidget(right_panel, 1)
@@ -3486,19 +3643,24 @@ class PaperDetailViewDialog(QDialog):
     def _on_paper_selected(self, row):
         if row < 0 or row >= len(self.papers):
             return
-        
+        if not self._save_current():
+            with QSignalBlocker(self.paper_list):
+                self.paper_list.setCurrentRow(self._row)
+            return
+
+        self._row = row
         self.current_paper = self.papers[row]
-        
-        # 加载摘要和笔记
-        self.abstract_edit.setPlainText(self.current_paper.get('abstract') or '')
-        self.notes_edit.setPlainText(self.current_paper.get('notes') or '')
-        
-        self.status_label.setText(f"当前: {(self.current_paper.get('title') or '(无标题)')[:50]}")
+        with QSignalBlocker(self.abstract_edit), QSignalBlocker(self.notes_edit):
+            self.abstract_edit.setPlainText(self.current_paper.get('abstract') or '')
+            self.notes_edit.setPlainText(self.current_paper.get('notes') or '')
+        self._baseline = self._values()
+        self.status_label.setStyleSheet("")
+        self.status_label.setText("摘要和笔记会自动保存")
     
     def _open_paper_pdf(self, item):
         """双击打开论文PDF"""
         row = item.data(Qt.UserRole)
-        if row is None or row < 0 or row >= len(self.papers):
+        if row is None or row < 0 or row >= len(self.papers) or row != self._row:
             return
         
         paper = self.papers[row]
@@ -3532,22 +3694,13 @@ class PaperDetailViewDialog(QDialog):
         
         self.extract_abstract_btn.setEnabled(False)
         self.extract_abstract_btn.setText("提取中...")
-        QApplication.processEvents()
+        self.extract_abstract_btn.repaint()
         
         try:
             import fitz
-            doc = fitz.open(abs_path)
-            
-            # 尝试从前几页提取摘要
             abstract = None
-            full_text = ""
-            
-            for page_num in range(min(3, len(doc))):
-                page = doc[page_num]
-                text = page.get_text()
-                full_text += text + "\n"
-            
-            doc.close()
+            with fitz.open(abs_path) as doc:
+                full_text = "".join(doc[i].get_text() + "\n" for i in range(min(3, len(doc))))
             
             # 尝试找到Abstract部分
             import re
@@ -3582,16 +3735,19 @@ class PaperDetailViewDialog(QDialog):
                     else:
                         abstract = None
             
-            if abstract:
-                self.abstract_edit.setPlainText(abstract)
-                self.status_label.setText(f"已提取摘要 ({len(abstract)} 字符)")
-                self.status_label.setStyleSheet("color: green;")
-            else:
-                # 如果没找到明确的摘要，取前500字符
-                preview = full_text[:500].strip()
-                self.abstract_edit.setPlainText(preview)
-                self.status_label.setText("未找到明确摘要，已提取前500字符")
-                self.status_label.setStyleSheet("color: orange;")
+            if not abstract:
+                self.status_label.setText("未找到明确摘要，原内容已保留。")
+                return
+            existing = self.abstract_edit.toPlainText()
+            if existing == abstract:
+                return
+            if existing and QMessageBox.question(
+                self, "替换摘要", "是否用从 PDF 提取的摘要替换现有内容？替换后将自动保存。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            ) != QMessageBox.Yes:
+                return
+            self.abstract_edit.selectAll()
+            self.abstract_edit.insertPlainText(abstract)
         
         except Exception as e:
             self.status_label.setText(f"提取失败: {e}")
@@ -3600,26 +3756,50 @@ class PaperDetailViewDialog(QDialog):
             self.extract_abstract_btn.setEnabled(True)
             self.extract_abstract_btn.setText("从PDF提取")
     
+    def _values(self):
+        return {"abstract": self.abstract_edit.toPlainText(), "notes": self.notes_edit.toPlainText()}
+
+    def _schedule_save(self):
+        self._timer.start()
+        self.status_label.setStyleSheet("")
+        self.status_label.setText("正在编辑，稍后自动保存")
+
     def _save_current(self):
-        if not self.current_paper or not self.db:
-            return
-        
+        from db.paper_notes import save_paper_notes
+
+        self._timer.stop()
+        if self.current_paper is None:
+            return True
+        values = self._values()
+        changes = {k: v or None for k, v in values.items() if v != self._baseline[k]}
         try:
-            abstract = self.abstract_edit.toPlainText().strip()
-            notes = self.notes_edit.toPlainText().strip()
-            
-            self.db.update_paper(
-                self.current_paper['id'],
-                abstract=abstract or None,
-                notes=notes or None
-            )
-            
-            # 更新本地数据
-            self.current_paper['abstract'] = abstract
-            self.current_paper['notes'] = notes
-            
-            self.status_label.setText("已保存")
-            self.status_label.setStyleSheet("color: green; font-weight: bold;")
-        except Exception as e:
-            self.status_label.setText(f"保存失败: {e}")
-            self.status_label.setStyleSheet("color: red;")
+            if changes:
+                if getattr(self.parentWidget(), "db", self.db) is not self.db:
+                    raise ValueError("文献库已切换，请重新打开论文详情。")
+                save_paper_notes(self.db, self.library, self.current_paper, changes)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            self.status_label.setText(f"未保存，草稿仍在编辑框中。{exc} 请重试或先复制草稿再关闭。")
+            self.save_btn.show()
+            self.discard_btn.show()
+            return False
+        self.current_paper.update(changes)
+        self._baseline = values
+        self.status_label.setText("已保存")
+        self.save_btn.hide()
+        self.discard_btn.hide()
+        return True
+
+    def done(self, result):
+        if self._save_current():
+            super().done(result)
+
+    def _discard_and_close(self):
+        pending = self._timer.isActive()
+        self._timer.stop()
+        if QMessageBox.question(
+            self, "放弃修改", "未保存的摘要或笔记会丢失，确定放弃并关闭吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        ) == QMessageBox.Yes:
+            super().done(QDialog.Rejected)
+        elif pending:
+            self._timer.start()

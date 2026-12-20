@@ -28,6 +28,14 @@ class TableLayout(QObject):
             widths[key] = h.sectionSize(i)
         self._default = {"order": self._fields, "hidden": hidden, "widths": widths}
         saved = read_preferences().get(self._key)
+        # 旧版论文列表没有署名列。保留已有列顺序、宽度和显隐。
+        if (tab == 0 and isinstance(saved, dict) and isinstance(saved.get("order"), list)
+                and isinstance(saved.get("hidden"), list) and isinstance(saved.get("widths"), dict)
+                and len(saved["order"]) == len(self._fields) - 2
+                and self._fields[-2:] == ["author_rank", "corresponding"]):
+            extra = self._fields[-2:]
+            saved = {"order": saved["order"] + extra, "hidden": saved["hidden"] + extra,
+                     "widths": {**saved["widths"], **{key: widths[key] for key in extra}}}
         self._apply(saved if self._valid(saved) else self._default)
         self._saved = self._state()
         h.setSectionsMovable(True)
@@ -98,6 +106,15 @@ class TableLayout(QObject):
     def _toggle(self, i, visible):
         self._header.setSectionHidden(i, not visible)
         self._timer.start()
+
+    def show_authorship(self):
+        for key in ("author_rank", "corresponding"):
+            i = self._fields.index(key)
+            self._toggle(i, True)
+            previous = "authors" if key == "author_rank" else "author_rank"
+            start = self._header.visualIndex(self._fields.index(previous))
+            old = self._header.visualIndex(i)
+            self._header.moveSection(old, start + int(old > start))
 
     def _reset(self):
         self._apply(self._default)

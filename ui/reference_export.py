@@ -1,11 +1,16 @@
 """为成果清单和参考文献检查保存位置，按界面给出的顺序安全导出。"""
+import re
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
+from PySide6.QtCore import QMimeData, QUrl
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from core import bibtex, export
+from core.citation_aliases import library_keys
+from core.doi import valid_doi
 from core.paths import attachment_path, path_key
 from db.maintenance import read_snapshot
 
@@ -17,6 +22,7 @@ _FORMATS = {
     "softwares_csv": (2, "软著 CSV", "softwares.csv", export.export_softwares_csv),
 }
 _GBT = (bibtex.export_gbt7714, export.export_patents_gbt7714, export.export_softwares_gbt7714)
+_PAPER_COPY = {"bibtex_copy", "cite_copy", "doi_copy", "pdf_copy", "ieee_copy"}
 
 
 class _UnsafeTarget(ValueError):
@@ -70,13 +76,68 @@ def _save(target, content):
         temp.replace(target)
 
 
+def _bibtex_content(db, mode, records):
+    # 即使只复制一条也按全库分配键，避免重名时和先前导出的 .bib 不一致。
+    with read_snapshot(db) as conn:
+        library = [dict(row) for row in conn.execute("SELECT id, created_at, bibtex_key FROM papers")]
+    originals = {row["id"]: row["bibtex_key"] for row in library}
+    if any("id" in r and (r["id"] not in originals or r.get("bibtex_key") != originals[r["id"]]) for r in records):
+        raise _UnsafeTarget("引用键已经变化，请刷新论文列表后重试。")
+    try:
+        resolved = library_keys(db.db_path, library)
+    except (ValueError, OSError, RecursionError) as exc:
+        raise _UnsafeTarget("无法读取或保存引用键后缀，请检查本机配置目录中的 citation-aliases 文件。") from exc
+    keys = [resolved[r["id"]] if "id" in r else bibtex._bibtex_key(r) for r in records]
+    if mode == "cite_copy":
+        if any(re.search(r'[\s\\{},"%#]', key) for key in keys):
+            raise _UnsafeTarget("引用键包含空格或特殊字符，请先在论文详情中修正。")
+        return "\\cite{" + ",".join(keys) + "}"
+    return bibtex.export_bibtex(dict(row, bibtex_key=key) for row, key in zip(records, keys))
+
+
+def _copy_links(window, records, *, pdf):
+    items = {}
+    root = Path(window.db.db_path).absolute().parent
+    for record in records:
+        if pdf:
+            raw = record.get("file_path")
+            if not raw or raw.startswith(("//", "\\\\")) or "://" in raw or not raw.lower().endswith(".pdf"):
+                continue
+            try:
+                path = attachment_path(root, raw)
+                if path and path.is_file():
+                    items.setdefault(path_key(str(path)), QUrl.fromLocalFile(str(path)))
+            except (OSError, ValueError):
+                continue
+        elif doi := valid_doi(record.get("doi")):
+            items.setdefault(doi.casefold(), "https://doi.org/" + quote(doi, safe="/:()"))
+    label = "PDF 文件" if pdf else "DOI 链接"
+    if not items:
+        window.statusBar().showMessage(f"没有可用的 {label}，剪贴板未更改")
+        return
+    if pdf:
+        mime = QMimeData()
+        mime.setUrls(list(items.values()))
+        QApplication.clipboard().setMimeData(mime)
+    else:
+        QApplication.clipboard().setText("\n".join(items.values()))
+    message = f"已复制 {len(items)} 个 {label}"
+    if len(items) < len(records):
+        message += f"（已跳过 {len(records) - len(items)} 项缺失、无效或重复的记录）"
+    window.statusBar().showMessage(message)
+
+
 def export_references(window, mode, tab, records):
     """records 已由主窗口按可见行顺序选好，始终保留这个顺序。"""
-    if tab not in (0, 1, 2) or (mode not in _FORMATS and mode not in ("gbt", "gbt_copy")):
+    if tab not in (0, 1, 2) or (mode not in _FORMATS and mode not in _PAPER_COPY and mode not in ("gbt", "gbt_copy")):
         QMessageBox.warning(window, "未导出", "请选择支持的类别和格式。")
         return
     if mode in ("gbt", "gbt_copy"):
         label, filename, render = "GB/T 7714", "references.txt", _GBT[tab]
+    elif mode in _PAPER_COPY:
+        if tab != 0:
+            QMessageBox.information(window, "提示", "请切换到论文列表后复制。")
+            return
     else:
         required, label, filename, render = _FORMATS[mode]
         if tab != required:
@@ -86,8 +147,16 @@ def export_references(window, mode, tab, records):
         QMessageBox.information(window, "提示", f"没有可导出的{_NAMES[tab]}")
         return
     try:
-        content = render(records)
-        if mode == "gbt_copy":
+        if mode in ("pdf_copy", "doi_copy"):
+            _copy_links(window, records, pdf=mode == "pdf_copy")
+            return
+        if mode in ("bibtex", "bibtex_copy", "cite_copy"):
+            content = _bibtex_content(window.db, mode, records)
+        elif mode == "ieee_copy":
+            content = bibtex.export_ieee(records)
+        else:
+            content = render(records)
+        if mode.endswith("_copy"):
             QApplication.clipboard().setText(content)
             window.statusBar().showMessage(f"已复制 {len(records)} 条引用到剪贴板")
             return

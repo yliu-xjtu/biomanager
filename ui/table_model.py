@@ -5,8 +5,9 @@ import re
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt
 
-COLUMNS = ['序号', '标题', '作者', '年份', '刊物', '文件名', '附件解析', '匹配分', 'DOI', '引用键', '标签']
-COL_WIDTHS = [68, 280, 160, 60, 120, 160, 80, 70, 210, 140, 160]
+COLUMNS = ['序号', '标题', '作者', '年份', '刊物', '文件名', '附件解析', '匹配分', 'DOI', '引用键', '标签',
+           '本人位次', '通讯作者']
+COL_WIDTHS = [68, 280, 160, 60, 120, 160, 80, 70, 210, 140, 160, 90, 90]
 _STATUS = {
     'pending': '等待解析',
     'success': '成功',
@@ -85,6 +86,11 @@ class RecordTableModel(QAbstractTableModel):
         if not (0 <= row < len(self._data) and 0 <= column < len(self.fields)):
             return None
         item = self._data[row]
+        if column == 0 and item.get("starred"):
+            if role == Qt.ToolTipRole:
+                return "已星标，右键可取消星标"
+            if role == _DISPLAY:
+                return f"★ {row + 1}"
         if role == Qt.ToolTipRole:
             value = self._display(item, self.fields[column])
             return value or None
@@ -169,11 +175,34 @@ class RecordTableModel(QAbstractTableModel):
 class PaperTableModel(RecordTableModel):
     columns, widths = COLUMNS, COL_WIDTHS
     fields = ('', 'title', 'authors', 'year', 'venue', 'file_name', 'parse_status', 'confidence',
-              'doi', 'bibtex_key', 'tag_text')
-    optional_fields = ("doi", "bibtex_key", "tag_text")
+              'doi', 'bibtex_key', 'tag_text', 'author_rank', 'corresponding')
+    optional_fields = ("doi", "bibtex_key", "tag_text", "author_rank", "corresponding")
     score_column = 7
 
+    def __init__(self, data=None):
+        super().__init__(data)
+        self.authorship = {}
+
+    def _display(self, item, field):
+        if field in ("author_rank", "corresponding"):
+            values = self.authorship.get(item.get("id"))
+            if values:
+                value = values[0 if field == "author_rank" else 1]
+                return str(value or "")
+        return super()._display(item, field)
+
+    def _key(self, item, field):
+        if field == "author_rank":
+            return _number(self._display(item, field))
+        return super()._key(item, field)
+
     def data(self, index, role=_DISPLAY):
+        if role == Qt.ToolTipRole and index.column() == 2 and 0 <= index.row() < len(self._data):
+            paper = self._data[index.row()]
+            rank, contact = self.authorship.get(paper.get("id"), (None, ""))
+            if rank or contact:
+                return (self._display(paper, "authors") + f"\n本人位次  {rank or '未识别'}"
+                        f"    通讯作者  {contact or '未核实'}")
         if role == Qt.ToolTipRole and index.column() == self.score_column:
             return "在线题录匹配分，不代表 OCR 准确率。破折号表示没有可用的匹配分。"
         if (role in (_DISPLAY, Qt.ToolTipRole) and index.column() == 5

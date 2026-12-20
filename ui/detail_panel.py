@@ -906,12 +906,12 @@ class DetailPanel(QWidget):
         dirty = current["id"] if current and self._form() != self._baseline else None
         try:
             batch = prepare_batch(self.db, (p["id"] for p in papers),
-                                  pdf_rows=papers if mode in ("pdf", "model", "smart") else None)
+                                  pdf_rows=papers if mode in ("pdf", "model", "smart", "publication") else None)
         except Exception as exc:
             QMessageBox.warning(self, "无法读取论文", str(exc))
             return
         options = {}
-        if mode == "smart":
+        if mode in ("smart", "publication"):
             if any(old.get(key) != new.get(key) for old, new in zip(papers, batch.papers)
                    for key in ("id", "title", "authors", "year", "venue", "doi")):
                 QMessageBox.warning(self, "题录已变化", "请刷新后重新选择核对范围。未联网。")
@@ -955,7 +955,7 @@ class DetailPanel(QWidget):
                     self.load_paper(None)
             self.data_changed.emit({"action": "refresh"})
             self.status_label.setText(f"已更新 {len(dialog.updates)} 篇论文")
-            if mode == "smart" and hasattr(self.window(), "statusBar"):
+            if mode in ("smart", "publication") and hasattr(self.window(), "statusBar"):
                 self.window().statusBar().showMessage(
                     f"已更新 {len(dialog.updates)} 篇论文。操作前的备份位于 {dialog.backup}")
             else:

@@ -32,6 +32,9 @@ class ReferenceExportTests(unittest.TestCase):
         self.records = [{"title": "Zulu", "id": 2}, {"title": "Alpha", "id": 1}]
 
     def test_export_all_formats_in_given_order_and_no_success_modal(self):
+        # 按入库顺序的反序导出，用真实的临时库记录核对 BibTeX 键。
+        ids = [self.db.upsert_paper(title=title) for title in ("Alpha", "Zulu")]
+        self.records = [self.db.get_paper_by_id(pid) for pid in reversed(ids)]
         for mode, tab, suffix in (("ris", 0, ".ris"), ("bibtex", 0, ".bib"), ("gbt", 0, ".txt"),
                                   ("gbt", 1, ".txt"), ("gbt", 2, ".txt"),
                                   ("patents_csv", 1, ".csv"), ("softwares_csv", 2, ".csv")):
@@ -50,6 +53,18 @@ class ReferenceExportTests(unittest.TestCase):
         self.save.assert_called()
         self.warning.assert_not_called()
         self.info.assert_not_called()
+
+    def test_bibtex_rejects_missing_row_and_changed_key_before_writing(self):
+        pid = self.db.upsert_paper(title="Alpha", bibtex_key="alpha")
+        before = self.db.get_paper_by_id(pid)
+        self.db.update_paper(pid, bibtex_key="corrected")
+        for row in (before, dict(before, id=pid + 1)):
+            with self.subTest(pid=row["id"]):
+                self.warning.reset_mock()
+                export_references(self.window, "bibtex", 0, [row])
+                self.warning.assert_called_once()
+                self.assertIn("引用键", self.warning.call_args.args[2])
+                self.save.assert_not_called()
 
     def test_new_file_append_extension_and_existing_file_never_implicitly_overwritten(self):
         path = self.root / "out"

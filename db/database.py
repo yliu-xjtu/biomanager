@@ -55,6 +55,8 @@ class Database:
             "patents": {"grant_number": "TEXT", "sort_order": "INTEGER DEFAULT 0"},
             "softwares": {"software_name": "TEXT", "sort_order": "INTEGER DEFAULT 0"},
         }
+        for table in ("papers", "patents", "softwares"):
+            migrations[table]["starred"] = "INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1))"
         with self.connection() as conn:
             tables = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"

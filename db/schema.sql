@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS papers (
     abstract TEXT,
     notes TEXT,
     sort_order INTEGER DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
     created_at REAL DEFAULT (strftime('%s', 'now')),
     updated_at REAL DEFAULT (strftime('%s', 'now'))
 );
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS patents (
     tags TEXT,
     confidence REAL DEFAULT 100,
     sort_order INTEGER DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
     created_at REAL DEFAULT (strftime('%s', 'now')),
     updated_at REAL DEFAULT (strftime('%s', 'now'))
 );
@@ -103,6 +105,7 @@ CREATE TABLE IF NOT EXISTS softwares (
     tags TEXT,
     confidence REAL DEFAULT 100,
     sort_order INTEGER DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
     created_at REAL DEFAULT (strftime('%s', 'now')),
     updated_at REAL DEFAULT (strftime('%s', 'now'))
 );

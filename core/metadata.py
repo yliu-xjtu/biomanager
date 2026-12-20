@@ -25,6 +25,7 @@ BATCH_FIELDS = {
     "impact": ("impact_factor",), "bibkey": ("bibtex_key",),
     "pdf": ("title", "authors", "year", "venue", "volume", "issue", "pages", "doi"),
     "online": ("doi", *CITATION),
+    "publication": ("year", "volume", "issue", "pages"),
     "model": ("title", "authors", "year", "venue"),
     "smart": ("title", "authors", "year", "venue", "volume", "issue", "pages", "doi"),
 }
@@ -87,6 +88,9 @@ def suggest(paper, mode):
     """find 仅用于单篇查找。批量 DOI 查询不会用题名猜测缺失的 DOI。"""
     from core import resolver
 
+    if mode == "publication":
+        from core.publication_update import suggest_publication
+        return suggest_publication(paper)
     if mode == "format":
         return _differences(paper, paper, BATCH_FIELDS[mode], "本地规范化，保留作者顺序。")
     if mode == "bibkey":
@@ -170,9 +174,9 @@ def apply_batch(db, batch: Batch, mode: str, updates: dict[int, dict], *, review
     if not allowed or not updates:
         raise ValueError("未选择有效的更新。")
     originals = {p["id"]: p for p in batch.papers}
-    if mode in ("pdf", "model", "online", "smart"):
+    if mode in ("pdf", "model", "online", "smart", "publication"):
         from core.local_review import check_files, check_links
-        if mode == "online":
+        if mode in ("online", "publication"):
             snapshots = []
             by_id = {r.paper["id"]: r for r in reviewed}
             for pid, fields in updates.items():

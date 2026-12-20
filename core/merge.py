@@ -118,6 +118,7 @@ def merged_fields(comparison: Comparison, keep_id: int, choices: dict[str, int])
     elif _present(extra) and extra != notes:
         notes = f"{notes}\n\n—— 合并自记录 #{other['id']} ——\n{extra}"
     values["notes"] = notes
+    values["starred"] = int(bool(keep.get("starred") or other.get("starred")))
     return values
 
 

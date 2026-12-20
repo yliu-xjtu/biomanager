@@ -30,7 +30,8 @@ class TableModelTests(unittest.TestCase):
     def test_rows_match_headers_and_accessors_after_sort(self):
         for cls, fields, getter in (
             (PaperTableModel, ('title', 'authors', 'year', 'venue', 'file_name',
-                               'parse_status', 'confidence', 'doi', 'bibtex_key', 'tag_text'), 'get_selected_papers'),
+                               'parse_status', 'confidence', 'doi', 'bibtex_key', 'tag_text',
+                               'author_rank', 'corresponding'), 'get_selected_papers'),
             (PatentTableModel, ('title', 'patent_type', 'patent_number', 'inventors',
                                 'application_date', 'grant_date', 'patentee', 'grant_number', 'tag_text'), 'get_selected_patents'),
             (SoftwareTableModel, ('software_name', 'registration_number', 'version', 'copyright_holder',

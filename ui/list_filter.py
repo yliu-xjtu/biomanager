@@ -87,6 +87,9 @@ class ListFilter:
         self.db, self.tab = db, tab
         self.version = _version(db)
         self.items = (db.get_all_papers, db.get_all_patents, db.get_all_softwares)[tab]()
+        if tab == 0:
+            from core.authorship import authorship_map
+            self.authorship = authorship_map(db.db_path, self.items)
         self.tags = db.tag_members(("paper", "patent", "software")[tab])
         self.tag_names = {item["id"]: [] for item in self.items}
         for name in sorted(self.tags):

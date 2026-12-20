@@ -60,15 +60,29 @@ def _authors(text):
             yield from parts
 
 
-def normalize_authors(text: str) -> str:
-    """统一作者分隔符，不拆英文逗号、不改姓名顺序、不按重名去重。"""
-    names = []
+def _clean_authors(text):
     for name in _authors(text):
         if not is_organization(name):
             name = re.sub(r"(?<=[A-Za-z])，(?=\s*[A-Za-z])", ",", name)
             name = re.sub(r"\s*,\s*", ", ", name).strip()
-        names.append(name)
-    return "; ".join(names)
+        yield name
+
+
+def normalize_authors(text: str) -> str:
+    """统一作者分隔符，不拆英文逗号、不改姓名顺序、不按重名去重。"""
+    return "; ".join(_clean_authors(text))
+
+
+def byline(row):
+    """本人署名和引用导出共用同一作者顺序，兼容旧记录中用逗号分隔的中文姓名。"""
+    result = []
+    for part in _clean_authors(row.get("authors")):
+        pieces = re.split(r"[,，]\s*", part)
+        if all(re.fullmatch(r"[\u3400-\u9fff]{2,5}", p) for p in pieces):
+            result.extend(pieces)
+        else:
+            result.append(part)
+    return result
 
 
 def author_key(text: str) -> str:
