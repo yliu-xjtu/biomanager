@@ -4,6 +4,7 @@ from pathlib import Path
 
 from core.doi import normalize_doi
 from core.duplicates import DuplicatePair, pair_for_ids
+from core.names import same_authors
 from db.maintenance import (
     LibraryFile,
     library_file,
@@ -39,7 +40,8 @@ class Comparison:
     def conflicts(self):
         a, b = self.pair.left, self.pair.right
         return tuple(key for key in FIELDS if key != "doi"
-                     and _present(a[key]) and _present(b[key]) and a[key] != b[key])
+                     and _present(a[key]) and _present(b[key]) and a[key] != b[key]
+                     and not (key == "authors" and same_authors(a[key], b[key])))
 
     @property
     def tags(self):
@@ -119,6 +121,18 @@ def merged_fields(comparison: Comparison, keep_id: int, choices: dict[str, int])
         notes = f"{notes}\n\n—— 合并自记录 #{other['id']} ——\n{extra}"
     values["notes"] = notes
     values["starred"] = int(bool(keep.get("starred") or other.get("starred")))
+    # 影响因子的年份和来源跟随所选数值，不能沿用主记录中另一期刊的来源。
+    from core.names import normalize_venue
+    from core.paper_kind import paper_entry, publication_type
+    owner = papers[choices.get("impact_factor", keep_id)]
+    if owner.get("impact_factor") is None:
+        owner = other
+    if (publication_type(paper_entry(values)) == "conference"
+            or normalize_venue(values.get("venue") or "").casefold()
+            != normalize_venue(owner.get("venue") or "").casefold()):
+        values["impact_factor"] = None
+    for field in ("impact_factor_source", "impact_factor_year"):
+        values[field] = owner.get(field) if values["impact_factor"] is not None else None
     return values
 
 

@@ -53,12 +53,26 @@ class SearchTermsTests(unittest.TestCase):
 
     def test_names_and_doi_variants_do_not_edit_source(self):
         before = self.db.get_paper_by_id(self.first)
-        for text in ('"Alice West"', "west, ALICE"):
+        for text in ('"Alice West"', "west, ALICE", '"West, Alice"', '“West，Alice”'):
             self.assertEqual(self.ids(text), {self.first, self.other})
         for text in ("DOI: 10.1234/test-A", "doi：10.1234/test‐a", "https://doi.org/10.1234/Test-A",
                      "alice http://dx.doi.org/10.1234/TEST-A"):
             self.assertEqual(self.ids(text), {self.first})
         self.assertEqual(self.db.get_paper_by_id(self.first), before)
+
+    def test_quoted_author_variants_share_a_single_search_snapshot(self):
+        from core.names import search_author_aliases
+
+        self.db.update_paper(self.other, authors="A. West; Li, Ming")
+        self.index = ListFilter(self.db, 0)
+        with patch.object(self.db, "get_connection", side_effect=AssertionError), \
+                patch("ui.list_filter.search_author_aliases", wraps=search_author_aliases) as aliases:
+            self.assertEqual(self.ids(""), {self.first, self.other})
+            aliases.assert_not_called()
+            for text in ('"West, A."', '"Ming Li"', '"A West" "Li, Ming"', '"Ming Li" rain'):
+                self.assertEqual(self.ids(text), {self.other})
+            self.assertEqual(self.ids('"West Ming"'), set())
+            self.assertEqual(aliases.call_count, len(self.index.items))
 
     def test_patent_numbers_dates_and_filename(self):
         pid = self.db.upsert_patent(title="用于监测的装置", inventors="张 甲;周乙",

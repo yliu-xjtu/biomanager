@@ -1,4 +1,4 @@
-"""查看一篇论文的所有 PDF，添加或仅替换指定关联。始终保留磁盘原件。"""
+"""查看一篇论文的所有 PDF，添加、替换或解除指定关联。始终保留磁盘原件。"""
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -100,6 +100,34 @@ def _check_snapshot(conn, db, snapshot):
         raise ValueError("论文或附件已变更，请刷新后重新选择。")
 
 
+def _detach(conn, paper_id, file_id):
+    removed = conn.execute("DELETE FROM paper_files WHERE paper_id = ? AND pdf_file_id = ?",
+                           (paper_id, file_id))
+    if removed.rowcount != 1:
+        raise ValueError("原附件关联已变更，已取消操作。")
+    # 其他论文仍在使用时保留其正常扫描行为。无主文件保留全文索引，方便手动重新添加。
+    conn.execute("""
+        INSERT INTO detached_pdfs (pdf_file_id, path, sha256)
+        SELECT id, path, sha256 FROM pdf_files
+        WHERE id = ? AND NOT EXISTS (SELECT 1 FROM paper_files WHERE pdf_file_id = ?)
+        ON CONFLICT(pdf_file_id) DO UPDATE SET path = excluded.path, sha256 = excluded.sha256
+    """, (file_id, file_id))
+
+
+def detach_files(db, snapshot: PaperFiles, file_ids) -> Path:
+    """仅解除预览过的关联。写锁内只备份一次，任意一条失败则整批回滚。"""
+    ids = tuple(file_ids)
+    if not ids or len(set(ids)) != len(ids) or not set(ids).issubset(f.id for f in snapshot.files):
+        raise ValueError("请选择本论文已关联的 PDF。")
+    with maintenance_transaction(db, extra_tables=("detached_pdfs",)) as conn:
+        _check_snapshot(conn, db, snapshot)
+        backup = safety_backup(db, "detach")
+        _check_snapshot(conn, db, snapshot)
+        for file_id in ids:
+            _detach(conn, snapshot.paper_id, file_id)
+    return backup
+
+
 def _prepare(conn, db, snapshot, path, replace_id):
     _check_snapshot(conn, db, snapshot)
     if replace_id is not None and not any(f.id == replace_id for f in snapshot.files):
@@ -127,10 +155,14 @@ def _prepare(conn, db, snapshot, path, replace_id):
     digest = compute_sha256(target)
     if state != _file_state(target):
         raise ValueError("所选文件已变更，请重新选择。")
+    # 扫描有时会登记同一论文的多个副本。仅显式恢复先前解除的原件可放行同篇已有的副本。
+    restoring = orphan and conn.execute("""
+        SELECT 1 FROM detached_pdfs WHERE pdf_file_id = ? AND path = ? AND sha256 = ? COLLATE NOCASE
+    """, (reuse_id, stored, digest)).fetchone()
     owner = conn.execute("""
         SELECT pf.paper_id FROM pdf_files f JOIN paper_files pf ON pf.pdf_file_id = f.id
-        WHERE f.sha256 = ? COLLATE NOCASE LIMIT 1
-    """, (digest,)).fetchone()
+        WHERE f.sha256 = ? COLLATE NOCASE AND pf.paper_id IS NOT ? LIMIT 1
+    """, (digest, snapshot.paper_id if restoring else None)).fetchone()
     if owner:
         raise ValueError(f"相同内容的 PDF 已关联论文 #{owner[0]}。若文件已移动，请在文献库检查中重新定位。")
     # 仅允许重新挂接路径与指纹均相同的无主记录，不覆盖原有全文索引。
@@ -148,7 +180,7 @@ def prepare_binding(db, snapshot: PaperFiles, path, *, replace_id=None) -> Bindi
 def apply_binding(db, plan: BindingPlan) -> Path | None:
     """写锁下重新核对，替换关联前备份。保留其他绑定和原件的全文索引。"""
     snapshot = plan.snapshot
-    with maintenance_transaction(db) as conn:
+    with maintenance_transaction(db, extra_tables=("detached_pdfs",)) as conn:
         if _prepare(conn, db, snapshot, plan.new_path, plan.replace_id) != plan:
             raise ValueError("所选文件或关联已变更，请重新选择。")
         backup = None
@@ -167,11 +199,10 @@ def apply_binding(db, plan: BindingPlan) -> Path | None:
             """, (plan.stored_path, target.name, plan.sha256, info.st_size, info.st_mtime)).lastrowid
         conn.execute("INSERT OR ABORT INTO paper_files (paper_id, pdf_file_id) VALUES (?, ?)",
                      (snapshot.paper_id, pdf_id))
+        if plan.reuse_id is not None:
+            conn.execute("DELETE FROM detached_pdfs WHERE pdf_file_id = ?", (pdf_id,))
         if plan.replace_id is not None:
-            removed = conn.execute("DELETE FROM paper_files WHERE paper_id = ? AND pdf_file_id = ?",
-                                   (snapshot.paper_id, plan.replace_id))
-            if removed.rowcount != 1:
-                raise ValueError("原附件关联已变更，已取消替换。")
+            _detach(conn, snapshot.paper_id, plan.replace_id)
         if _file_state(target) != plan.file_state:
             raise ValueError("保存时所选文件发生变化，已取消操作。")
     return backup

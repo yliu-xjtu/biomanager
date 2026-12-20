@@ -3,7 +3,7 @@ from PySide6.QtCore import QItemSelection, QItemSelectionModel, QSignalBlocker
 
 EMPTY_FILTER = ("", None, None, None)
 _GROUPS = (
-    ("待核对", "第一作者", "通讯作者", "缺作者", "缺 DOI", "多份附件"),
+    ("待核对", "已核实", "期刊论文", "会议论文", "类型待确认", "第一作者", "通讯作者", "缺作者", "缺 DOI", "多份附件"),
     ("待核对", "缺发明人", "缺专利号"),
     ("缺登记号", "缺著作权人"),
 )
@@ -20,12 +20,19 @@ def matching(source, filters):
     status = filters[3]
     if status == "已星标":
         return [row for row in rows if row.get("starred")]
+    if status in ("期刊论文", "会议论文", "类型待确认"):
+        from core.paper_kind import paper_entry
+        entry = {"期刊论文": "article", "会议论文": "inproceedings", "类型待确认": ""}[status]
+        return [row for row in rows if paper_entry(row) == entry]
     if status in ("第一作者", "通讯作者"):
         index, value = (0, 1) if status == "第一作者" else (1, "是")
         return [row for row in rows if source.authorship.get(row["id"], (None, ""))[index] == value]
     if status == "待核对":
         ids = source.review_reasons()
         return [row for row in rows if row["id"] in ids]
+    if status == "已核实":
+        source.review_reasons()
+        return [row for row in rows if row["id"] in source.reviewed]
     if status == "未标标签":
         return [row for row in rows if not source.tag_names.get(row["id"])]
     if status == "多份附件":

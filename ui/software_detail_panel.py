@@ -1,15 +1,12 @@
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, 
-                                QTextEdit, QPushButton, QLabel, QMessageBox,
+                                QTextEdit, QPushButton, QLabel,
                                 QGroupBox, QComboBox, QFrame)
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QPainter, QPen, QBrush
 from typing import Dict, Any, Callable, Optional
 import os
-import logging
 
-from ui.ocr_worker import finish_ocr, start_ocr
-
-logger = logging.getLogger(__name__)
+from ui.ocr_worker import finish_ocr, install_ocr_action, show_certificate_result, start_ocr
 
 
 class SoftwareValidationIndicator(QFrame):
@@ -127,18 +124,21 @@ class SoftwareDetailPanel(QWidget):
         ocr_group = QGroupBox("OCR识别")
         ocr_layout = QVBoxLayout()
         
-        self.status_label = QLabel("点击'触发OCR'识别证书内容")
+        self.status_label = QLabel("点击 OCR 按钮识别证书首页")
+        self.status_label.setWordWrap(True)
+        self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setStyleSheet("color: gray; font-size: 12px;")
         ocr_layout.addWidget(self.status_label)
         
         self.ocr_result = QTextEdit()
+        self.ocr_result.textChanged.connect(lambda: self.status_label.setToolTip(""))
         self.ocr_result.setMaximumHeight(150)
         self.ocr_result.setPlaceholderText("OCR识别结果将显示在这里，也可手动粘贴文本进行解析")
         ocr_layout.addWidget(self.ocr_result)
         
         ocr_btn_layout = QHBoxLayout()
         
-        self.ocr_btn = QPushButton("触发OCR")
+        self.ocr_btn = QPushButton()
         self.ocr_btn.clicked.connect(self._trigger_ocr)
         ocr_btn_layout.addWidget(self.ocr_btn)
         
@@ -148,6 +148,7 @@ class SoftwareDetailPanel(QWidget):
         ocr_btn_layout.addWidget(self.parse_btn)
         
         ocr_layout.addLayout(ocr_btn_layout)
+        install_ocr_action(self, ocr_layout)
         ocr_group.setLayout(ocr_layout)
         layout.addWidget(ocr_group)
         
@@ -211,7 +212,7 @@ class SoftwareDetailPanel(QWidget):
             self.status_label.setStyleSheet("color: orange;")
         else:
             char_count = len(result)
-            self.status_label.setText(f"OCR成功，识别 {char_count} 字符，点击'解析文本'")
+            self.status_label.setText(f"OCR 成功，识别 {char_count} 字符")
             self.status_label.setStyleSheet("color: green;")
             self._parse_ocr_text()
     
@@ -242,12 +243,8 @@ class SoftwareDetailPanel(QWidget):
         cleaned_text = re.sub(r'\n\s*\n', '\n', cleaned_text)
         cleaned_text = re.sub(r'^#+\s*', '', cleaned_text, flags=re.MULTILINE)
         
-        logger.info(f"Cleaned OCR text (first 200 chars): {cleaned_text[:200]}")
-        
         result = extract_software_info_from_text(cleaned_text)
         result['software_name'] = result.get('software_name') or result.get('title')
-        
-        logger.info(f"Extracted software info: {result}")
         
         return result
     
@@ -285,7 +282,7 @@ class SoftwareDetailPanel(QWidget):
             if not extracted_value:
                 not_found.append(display_name)
             elif current_value:
-                skipped.append(f"{display_name}(已有: {current_value[:20]}...)")
+                skipped.append(display_name)
             else:
                 if edit_field is self.title_edit:
                     edit_field.setPlainText(extracted_value)
@@ -293,32 +290,13 @@ class SoftwareDetailPanel(QWidget):
                     edit_field.setText(extracted_value)
                 applied.append(display_name)
         
-        messages = []
-        if applied:
-            messages.append(f"已填充: {', '.join(applied)}")
-        if skipped:
-            messages.append(f"已跳过(有值): {', '.join(skipped)}")
-        if not_found:
-            messages.append(f"未识别: {', '.join(not_found)}")
-        
-        if applied:
-            self.status_label.setText(f"已应用 {len(applied)} 个字段，请确认后保存")
-            self.status_label.setStyleSheet("color: green;")
-            QMessageBox.information(self, "应用结果", "\n".join(messages))
-        elif skipped:
-            self.status_label.setText(f"{len(skipped)} 个字段已有值未覆盖")
-            self.status_label.setStyleSheet("color: orange;")
-            QMessageBox.warning(self, "应用结果", "\n".join(messages) + "\n\n如需覆盖已有字段，请先清空对应字段")
-        else:
-            self.status_label.setText("未能从OCR文本中识别出字段信息")
-            self.status_label.setStyleSheet("color: red;")
-            QMessageBox.warning(self, "应用结果", "\n".join(messages) + "\n\n请检查OCR结果是否正确识别了证书内容")
-    
+        show_certificate_result(self, applied, skipped, not_found)
+
     def load_software(self, software: Optional[Dict[str, Any]]):
         self.current_software = software
         self.ocr_result.clear()
         self.parsed_data = None
-        self.status_label.setText("点击'触发OCR'识别证书内容")
+        self.status_label.setText("点击 OCR 按钮识别证书首页")
         self.status_label.setStyleSheet("color: gray;")
         
         if not software:

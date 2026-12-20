@@ -64,6 +64,8 @@ class DesktopTests(unittest.TestCase):
     def test_mac_delete_only_on_focused_list(self):
         w = self.window()
         table = w.paper_table_view
+        # 快捷键被 QShortcut 消费时，离屏 Qt 可能给下一项测试留下按住的 Ctrl。
+        self.addCleanup(QTest.keyRelease, table, Qt.Key_Control)
         table.selectRow(0)
         with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as confirm:
             w.search_edit.setFocus()

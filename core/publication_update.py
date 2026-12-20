@@ -76,14 +76,14 @@ def suggest_publication(paper):
     title = resolver.normalize_title(paper.get("title"))
     if not title:
         return Publication(paper, {}, "请先补全标题再核对。", "缺标题")
-    remote = resolver.query_crossref_by_doi(doi)
+    source, remote = resolver.lookup_doi(paper, doi)
     if not remote or (valid_doi(remote.get("doi")) or "").casefold() != doi.casefold():
         return Publication(paper, {}, "未获得同一 DOI 的记录，请核对 DOI 或稍后重试。", "未查到")
     other = resolver.normalize_title(remote.get("title"))
     exact = title == other
     if (not other or resolver.titles_conflict(title, other)
             or (not exact and resolver.title_similarity(title, other) < 90)):
-        return Publication(paper, {}, f"Crossref 标题不符或缺失，已跳过。{remote.get('title') or ''}", "请核对 DOI")
+        return Publication(paper, {}, f"{source} 标题不符或缺失，已跳过。{remote.get('title') or ''}", "请核对 DOI")
     if remote.get("type", "article") not in ("article", "journal-article", "proceedings-article"):
         return Publication(paper, {}, "该 DOI 未指向期刊或会议论文，请核实正式出版 DOI。", "待核实")
     fields = _citation(remote)
@@ -118,5 +118,5 @@ def suggest_publication(paper):
     if not changes:
         dates.append("没有可更新的字段")
     reliable = bool(exact and not conflict and (assigned or printed))
-    note = " · ".join([f"Crossref {doi}", status, *dates])
+    note = " · ".join([f"{source} {doi}", status, *dates])
     return Publication(paper, changes, note, status, reliable)

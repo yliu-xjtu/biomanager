@@ -47,6 +47,7 @@ class Database:
         migrations = {
             "papers": {
                 "impact_factor": "REAL", "volume": "TEXT", "issue": "TEXT", "pages": "TEXT",
+                "impact_factor_year": "INTEGER", "impact_factor_source": "TEXT",
                 "publication_type": "TEXT DEFAULT 'journal'", "abstract": "TEXT", "notes": "TEXT",
                 "sort_order": "INTEGER DEFAULT 0",
             },
@@ -226,6 +227,13 @@ class Database:
             cursor = conn.execute("SELECT * FROM pdf_files WHERE path = ?", (path,))
             row = cursor.fetchone()
             return dict(row) if row else None
+
+    def is_detached_pdf(self, pdf_file_id: int, path: str, sha256: str) -> bool:
+        with self.connection() as conn:
+            return conn.execute("""
+                SELECT 1 FROM detached_pdfs
+                WHERE pdf_file_id = ? AND path = ? AND sha256 = ? COLLATE NOCASE
+            """, (pdf_file_id, path, sha256)).fetchone() is not None
     
     def upsert_pdf_file(self, path: str, sha256: str, size: int, mtime: float, 
                         parse_status: str = 'pending', parse_error: str = None, filename: str = None,
@@ -269,6 +277,12 @@ class Database:
                     if preserve_existing:
                         return existing['id']
                     doi = existing['doi']
+                    # DOI 冲突更新走 SQL UPSERT，同样不能把旧刊的影响因子带到另一刊。
+                    changes = {"publication_type": publication_type, "entry_type": entry_type}
+                    if venue is not None:
+                        changes["venue"] = venue
+                    if self._invalidates_impact(existing, changes):
+                        self.update_paper(existing['id'], impact_factor=None, connection=conn)
             cursor = conn.execute("""
                 INSERT INTO papers (title, authors, year, venue, doi, url, entry_type, publication_type, bibtex_key, confidence, source, volume, issue, pages, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'))
@@ -297,6 +311,7 @@ class Database:
             conn.execute("""
                 INSERT OR IGNORE INTO paper_files (paper_id, pdf_file_id) VALUES (?, ?)
             """, (paper_id, pdf_file_id))
+            conn.execute("DELETE FROM detached_pdfs WHERE pdf_file_id = ?", (pdf_file_id,))
             # 修复早期版本 lastrowid=0 产生的无效关联，仅处理已经成功重新关联的附件。
             conn.execute("""
                 DELETE FROM paper_files WHERE paper_id = 0 AND pdf_file_id = ?
@@ -350,17 +365,35 @@ class Database:
         with self.connection() as conn:
             conn.execute("DELETE FROM paper_files WHERE paper_id = ?", (paper_id,))
     
+    @staticmethod
+    def _invalidates_impact(row, changes):
+        from core.names import normalize_venue
+        if (changes.get("publication_type") in ("conference", "book")
+                or changes.get("entry_type") in ("inproceedings", "proceedings", "conference")):
+            return True
+        return ("venue" in changes and normalize_venue(changes["venue"] or "").casefold()
+                != normalize_venue(row["venue"] or "").casefold())
+
     def update_paper(self, paper_id: int, *, connection=None, **kwargs):
         allowed = ['title', 'authors', 'year', 'venue', 'doi', 'url', 'entry_type', 'publication_type', 'bibtex_key', 'confidence', 'source', 'impact_factor', 'volume', 'issue', 'pages', 'abstract', 'notes']
+        allowed.extend(("impact_factor_year", "impact_factor_source"))
         kwargs = {k: v for k, v in kwargs.items() if k in allowed}
         if not kwargs:
             return
         if 'doi' in kwargs:
             kwargs['doi'] = normalize_doi(kwargs['doi'])
-        set_clause = ', '.join([f"{k} = ?" for k in kwargs])
-        values = list(kwargs.values())
-        values.append(paper_id)
         with self.connection(connection) as conn:
+            if {"venue", "publication_type", "entry_type"} & kwargs.keys():
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT venue FROM papers WHERE id = ?", (paper_id,)).fetchone()
+                if row and self._invalidates_impact({"venue": row[0]}, kwargs):
+                    kwargs.setdefault("impact_factor", None)
+            if "impact_factor" in kwargs:
+                kwargs.setdefault("impact_factor_year", None)
+                kwargs.setdefault("impact_factor_source", None)
+            set_clause = ', '.join(f"{k} = ?" for k in kwargs)
+            values = [*kwargs.values(), paper_id]
             if kwargs.get('doi'):
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
@@ -533,11 +566,7 @@ class Database:
             return [dict(row) for row in cursor.fetchall()]
     
     def update_paper_impact_factor(self, paper_id: int, impact_factor: float):
-        with self.connection() as conn:
-            conn.execute("""
-                UPDATE papers SET impact_factor = ?, updated_at = strftime('%s', 'now')
-                WHERE id = ?
-            """, (impact_factor, paper_id))
+        self.update_paper(paper_id, impact_factor=impact_factor)
     
     def update_all_papers_impact_factor(self):
         papers = self.get_papers_without_impact_factor()

@@ -176,7 +176,7 @@ class QuickPreviewDialog(QDialog):
                 raise ValueError()
             target = attachment_path(self.root, raw)
             if not target or not target.is_file():
-                self._error("找不到本地附件。请在“工具 → 文献库检查”中重新定位。")
+                self._error("找不到本地附件。请在“文件 → 文献库维护 → 文献库检查”中重新定位。")
                 return
             target = target.resolve(strict=True)
             suffix = target.suffix.lower()

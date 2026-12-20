@@ -126,8 +126,9 @@ class MetadataDialog(QDialog):
             hint = "已勾选可靠的补空和署名修正，可一次写入。其他建议默认保留原值。"
         elif mode == "pdf":
             hint = "仅在本机读取已关联的 PDF。默认只勾选可补充的空缺字段。"
-        elif mode == "online":
-            hint = "Crossref / OpenAlex · 优先按 DOI 核对。近似匹配、来源有差异或替换已有值时，需手动勾选。"
+        elif mode in ("online", "doi", "find"):
+            hint = ("Crossref / OpenAlex · 优先按 DOI 核对。题名一致时会预选可靠的作者补全、"
+                    "刊名规范化和正式出版年。来源有分歧时，请核对原文后勾选。")
         elif mode == "publication":
             hint = "只勾选可信的空缺项。已有值需手动选择才会替换。可前往出版社获取新版 PDF，再用「管理 PDF 附件」替换。"
         elif mode == "model":
@@ -195,7 +196,7 @@ class MetadataDialog(QDialog):
             self.next_issue = _button("下一篇待核对", self._next_issue)
             self.next_issue.hide()
             footer.addWidget(self.next_issue)
-        if mode == "publication":
+        if mode in ("publication", "doi", "find", "online"):
             self.publisher = _button("打开出版社页面", self._open_publisher)
             self.publisher.setEnabled(False)
             footer.addWidget(self.publisher)
@@ -292,7 +293,11 @@ class MetadataDialog(QDialog):
 
     @Slot()
     def _defaults(self):
-        self._set_all(self._initial_selection())
+        choices = self._initial_selection()
+        if self.mode in ("doi", "find", "online"):
+            choices = [{k for k in fields if empty(result.paper.get(k))}
+                       for fields, result in zip(choices, self.results)]
+        self._set_all(choices)
 
     def _initial_selection(self):
         if self.mode in ("smart", "publication"):
@@ -317,14 +322,15 @@ class MetadataDialog(QDialog):
         result = self.results[index]
         self.title.setText(f"#{result.paper['id']}  {result.paper.get('title') or '无标题'}")
         self.note.setText(result.note)
-        if self.mode == "publication":
+        if self.mode in ("publication", "doi", "find", "online"):
             from core.publication_update import publisher_link
             self.publisher.setEnabled(bool(publisher_link(result.paper)))
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         for row, (key, value) in enumerate(result.values.items()):
             self.table.insertRow(row)
-            reliable = self.mode in ("smart", "publication") and key in self.recommended[index]
+            reliable = ((self.mode in ("smart", "publication") and key in self.recommended[index])
+                        or key in getattr(result, "doi_preferred", ()))
             check = QTableWidgetItem(LABELS[key] + (" · 可靠" if reliable else ""))
             check.setData(Qt.UserRole, key)
             check.setCheckState(Qt.Checked if key in self.checked[index] else Qt.Unchecked)

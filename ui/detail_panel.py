@@ -8,9 +8,10 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QSizePolicy
 from typing import Dict
 
+from core.paper_kind import ENTRY_LABELS, impact_tooltip, paper_entry, publication_type
 from ui.file_opener import open_local_path
 from ui.table_model import format_confidence
-from ui.ocr_worker import finish_ocr, start_ocr
+from ui.ocr_worker import finish_ocr, install_ocr_action, start_ocr
 
 class AuthorsDialog(QDialog):
     def __init__(self, parent=None, authors_text=""):
@@ -231,7 +232,7 @@ class DetailPanel(QWidget):
         self.if_btn.clicked.connect(self._query_impact_factor)
         row2.addWidget(self.if_btn)
         
-        form.addRow("年份/期刊/IF:", row2)
+        form.addRow("年份/刊会/IF:", row2)
         
         doi_layout = QHBoxLayout()
         doi_layout.setSpacing(4)
@@ -241,6 +242,7 @@ class DetailPanel(QWidget):
         doi_layout.addWidget(self.doi_edit, 1)
         
         self.doi_query_btn = QPushButton("查询")
+        self.doi_query_btn.setToolTip("按 DOI 查询 Crossref，必要时再查 OpenAlex")
         self.doi_query_btn.setFixedWidth(50)
         self.doi_query_btn.setMinimumHeight(24)
         self.doi_query_btn.clicked.connect(self._query_by_doi)
@@ -277,20 +279,13 @@ class DetailPanel(QWidget):
         entry_layout = QHBoxLayout()
         entry_layout.setSpacing(8)
         self.entry_type_combo = QComboBox()
-        self.entry_type_combo.addItems([
-            'article',       # 期刊论文
-            'inproceedings', # 会议论文
-            'book',          # 专著
-            'proceedings',   # 会议录
-            'phdthesis',     # 博士学位论文
-            'mastersthesis', # 硕士学位论文
-            'misc',          # 其他
-            'techreport',    # 技术报告
-            'unpublished',   # 未发表
-            'patent'         # 专利
-        ])
+        for entry, label in ENTRY_LABELS.items():
+            self.entry_type_combo.addItem(label, entry)
+            index = self.entry_type_combo.count() - 1
+            self.entry_type_combo.setItemData(index, entry or "类型待确认", Qt.ToolTipRole)
         self.entry_type_combo.setMinimumHeight(24)
-        self.entry_type_combo.setToolTip("BibTeX条目类型")
+        self.entry_type_combo.setToolTip("选择论文类型，保存时同步更新 BibTeX 条目类型。会议论文不使用期刊影响因子。")
+        self.entry_type_combo.currentIndexChanged.connect(self._type_changed)
         entry_layout.addWidget(self.entry_type_combo)
         
         self.bibtex_key_edit = QLineEdit()
@@ -304,7 +299,7 @@ class DetailPanel(QWidget):
         self.bibtex_key_btn.clicked.connect(self._regenerate_bibtex_key)
         entry_layout.addWidget(self.bibtex_key_btn)
         
-        form.addRow("类型/BibTeX Key:", entry_layout)
+        form.addRow("类型/引用键:", entry_layout)
         
         # 标签行
         tag_layout = QHBoxLayout()
@@ -349,13 +344,13 @@ class DetailPanel(QWidget):
         
         self.ocr_result = QTextEdit()
         self.ocr_result.setAcceptRichText(False)
-        self.ocr_result.setPlaceholderText("点击“触发OCR”自动识别，或粘贴文本后点击“解析并应用”")
+        self.ocr_result.setPlaceholderText("点击 OCR 按钮识别首页，或粘贴文本后点击“解析并应用”")
         self.ocr_result.setMaximumHeight(100)
         ocr_layout.addWidget(self.ocr_result)
         
         ocr_btn_layout = QHBoxLayout()
         ocr_btn_layout.setSpacing(8)
-        self.ocr_btn = QPushButton("触发OCR")
+        self.ocr_btn = QPushButton()
         self.ocr_btn.setMinimumHeight(24)
         self.ocr_btn.clicked.connect(self._trigger_ocr)
         ocr_btn_layout.addWidget(self.ocr_btn)
@@ -372,6 +367,7 @@ class DetailPanel(QWidget):
         ocr_btn_layout.addWidget(self.ocr_review_btn)
         ocr_btn_layout.addStretch(1)
         ocr_layout.addLayout(ocr_btn_layout)
+        install_ocr_action(self, ocr_layout)
         self.ocr_hint = QLabel()
         self.ocr_hint.setTextFormat(Qt.PlainText)
         self.ocr_hint.setWordWrap(True)
@@ -390,20 +386,20 @@ class DetailPanel(QWidget):
         action_layout.addWidget(self.save_btn)
         
         self.doi_btn = QPushButton("查找 DOI")
-        self.doi_btn.setToolTip("按 DOI 或当前题名、作者、年份在线检索，核对后填入表单")
+        self.doi_btn.setToolTip("向 Crossref 和 OpenAlex 查询 DOI 或题名。作者和年份只在本机比对")
         self.doi_btn.setMinimumHeight(28)
         self.doi_btn.clicked.connect(self._resolve_doi)
         action_layout.addWidget(self.doi_btn)
         
         self.if_update_btn = QPushButton("更新IF")
         self.if_update_btn.setMinimumHeight(28)
-        self.if_update_btn.setToolTip("更新选中文献的影响因子")
+        self.if_update_btn.setToolTip("按年度表更新选中论文的影响因子，未选中时使用当前筛选结果")
         self.if_update_btn.clicked.connect(self._update_selected_impact_factors)
         action_layout.addWidget(self.if_update_btn)
         
         self.doi_update_all_btn = QPushButton("按DOI更新")
         self.doi_update_all_btn.setMinimumHeight(28)
-        self.doi_update_all_btn.setToolTip("按已有 DOI 查询选中论文，预览后勾选要写入的字段")
+        self.doi_update_all_btn.setToolTip("按所选论文的 DOI 查询 Crossref，必要时再查 OpenAlex，预览后写入")
         self.doi_update_all_btn.clicked.connect(self._update_selected_by_doi)
         action_layout.addWidget(self.doi_update_all_btn)
         
@@ -449,13 +445,12 @@ class DetailPanel(QWidget):
         self.volume_edit.setText(paper.get('volume', '') or '')
         self.issue_edit.setText(paper.get('issue', '') or '')
         self.pages_edit.setText(paper.get('pages', '') or '')
-        self.entry_type_combo.setCurrentText(paper.get('entry_type', 'article'))
+        self.entry_type_combo.setCurrentIndex(self.entry_type_combo.findData(paper_entry(paper)))
         
         self.bibtex_key_edit.setText(paper.get('bibtex_key', '') or '')
         self.confidence_edit.setText(format_confidence(paper.get('confidence'), paper.get('source')))
         
-        impact_factor = paper.get('impact_factor')
-        self.impact_factor_edit.setText(str(impact_factor) if impact_factor is not None else "")
+        self._show_impact(paper)
         
         source_map = {
             'pdf': 'PDF元数据',
@@ -662,6 +657,9 @@ class DetailPanel(QWidget):
                 values.pop("doi")
         if titles_conflict(form["title"], values.get("title")):
             raise ValueError("识别的标题与当前论文不符，请检查原文。")
+        from core.names import same_authors
+        if "authors" in values and same_authors(form["authors"], values["authors"]):
+            del values["authors"]
         return {key: str(value) for key, value in values.items() if form[key].strip() != str(value)}
 
     def _apply_ocr_result(self):
@@ -771,28 +769,23 @@ class DetailPanel(QWidget):
             result.update(extra)
         return result
     
-    def _infer_publication_type(self, entry_type: str) -> str:
-        """从entry_type推断publication_type"""
-        mapping = {
-            'article': 'journal',
-            'inproceedings': 'conference',
-            'proceedings': 'conference',
-            'book': 'book',
-            'inbook': 'book',
-            'incollection': 'book',
-            'phdthesis': 'other',
-            'mastersthesis': 'other',
-            'techreport': 'other',
-            'misc': 'other',
-            'unpublished': 'other',
-            'patent': 'other'
-        }
-        return mapping.get(entry_type, 'other')
-    
+    def _type_changed(self):
+        enabled = publication_type(self.entry_type_combo.currentData()) not in ("conference", "book")
+        self.impact_factor_edit.setEnabled(enabled)
+        self.if_btn.setEnabled(enabled)
+        self.impact_factor_edit.setPlaceholderText("IF" if enabled else "—")
+
+    def _show_impact(self, paper):
+        value = paper.get("impact_factor")
+        if publication_type(paper_entry(paper)) in ("conference", "book"):
+            value = None
+        self.impact_factor_edit.setText(str(value) if value is not None else "")
+        self.impact_factor_edit.setToolTip(impact_tooltip(paper))
+
     def _form(self):
         from core.metadata import LABELS
         return {**{key: getattr(self, f"{key}_edit").text() for key in LABELS},
-                "entry_type": self.entry_type_combo.currentText(), "tags": self.tag_edit.text()}
+                "entry_type": self.entry_type_combo.currentData(), "tags": self.tag_edit.text()}
 
     def _save_changes(self):
         if not self.current_paper or not self.db:
@@ -822,7 +815,10 @@ class DetailPanel(QWidget):
                     raise ValueError("影响因子应为非负数。")
                 updates["impact_factor"] = factor
             if "entry_type" in updates:
-                updates["publication_type"] = self._infer_publication_type(updates["entry_type"])
+                updates["publication_type"] = publication_type(updates["entry_type"])
+                updates["entry_type"] = updates["entry_type"] or "article"
+                if updates["publication_type"] in ("conference", "book"):
+                    updates["impact_factor"] = None
             if ({"title", "authors", "year"} & updates.keys()
                     and "bibtex_key" not in updates and not self._baseline["bibtex_key"]):
                 from core.extractor import generate_bibtex_key
@@ -834,6 +830,7 @@ class DetailPanel(QWidget):
             saved = self.db.save_paper_edits(self._original, updates, tags=tags, original_tags=self._tags)
             self.current_paper.update(saved)
             self._original = saved
+            self._show_impact(saved)
             for key in ("doi", "bibtex_key"):
                 if key in updates:
                     getattr(self, f"{key}_edit").setText(saved[key] or "")
@@ -970,13 +967,15 @@ class DetailPanel(QWidget):
         self._query_one("doi")
 
     def _query_impact_factor(self):
-        self._query_one("impact")
+        if self.current_paper and self._can_review():
+            self.window()._update_impact(papers=[self.current_paper])
 
     def _update_selected_by_doi(self):
         self._review_selected("doi")
 
     def _update_selected_impact_factors(self):
-        self._review_selected("impact")
+        if self._can_review():
+            self.window()._update_impact()
 
     def _update_selected_bibkeys(self):
         self._review_selected("bibkey")

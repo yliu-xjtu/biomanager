@@ -31,7 +31,7 @@ class TableModelTests(unittest.TestCase):
         for cls, fields, getter in (
             (PaperTableModel, ('title', 'authors', 'year', 'venue', 'file_name',
                                'parse_status', 'confidence', 'doi', 'bibtex_key', 'tag_text',
-                               'author_rank', 'corresponding'), 'get_selected_papers'),
+                               'author_rank', 'corresponding', 'publication_type', 'impact_factor'), 'get_selected_papers'),
             (PatentTableModel, ('title', 'patent_type', 'patent_number', 'inventors',
                                 'application_date', 'grant_date', 'patentee', 'grant_number', 'tag_text'), 'get_selected_patents'),
             (SoftwareTableModel, ('software_name', 'registration_number', 'version', 'copyright_holder',
@@ -44,13 +44,19 @@ class TableModelTests(unittest.TestCase):
                 for col, field in enumerate(fields, 1):
                     self.assertTrue(model.headerData(col, Qt.Horizontal))
                     records = [{field: '2024'}, {field: '2023'}]
+                    if field == "publication_type":
+                        records = [{field: "journal"}, {field: "conference"}]
                     model.update_data(records)
                     model.sort(col)
                     self.assertEqual(column(model, 0), ['1', '2'])
                     self.assertEqual(getattr(model, getter)([0, -1, 3, 1]), records[::-1])
-                    self.assertEqual(column(model, col), ['2023.0', '2024.0'] if field == 'confidence'
-                                     else ['2023', '2024'])
-                    self.assertEqual(records[0][field], '2024')
+                    if field == 'publication_type':
+                        self.assertEqual(column(model, col), ['会议论文', '期刊论文'])
+                        self.assertEqual(records[0][field], 'journal')
+                    else:
+                        expected = ['2023.0', '2024.0'] if field in ('confidence', 'impact_factor') else ['2023', '2024']
+                        self.assertEqual(column(model, col), expected)
+                        self.assertEqual(records[0][field], '2024')
                 model.sort(0, Qt.DescendingOrder)
                 self.assertTrue(model.is_manual_order())
                 self.assertEqual(getattr(model, getter)([0, 1]), records)

@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import fitz
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction
+from ui.smart_review import SmartReviewDialog
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from core.local_review import exclude_duplicate_dois, suggest_pdf
@@ -186,17 +186,23 @@ class LocalReviewTests(unittest.TestCase):
         def submit(dialog):
             self.finish(dialog)
             self.assertEqual(dialog.updates, {other: {"volume": "7"}})
-            self.assertIn("未保存", next(r.note for r in dialog.results if r.paper["id"] == self.pid))
+            self.assertNotIn(self.pid, [r.paper["id"] for r in dialog.results])
             dialog.table.item(0, 0).setCheckState(Qt.Checked)
             self.assertIn("替换已有值 1", dialog.summary.text())
             dialog.apply_button.click()
             self.assertEqual(dialog.result(), QDialog.Accepted)
             return dialog.result()
 
-        action, = [a for a in w.findChildren(QAction) if a.text() == "从 PDF 重新提取题录…"]
+        def choose_pdf(review):
+            review.method.setCurrentIndex(review.method.findData("pdf"))
+            self.assertIn("未保存", review.hint.text())
+            self.assertEqual([paper["id"] for paper in review.papers], [other])
+            review.start.click()
+            return review.result()
+
         with patch("core.extractor.extract_metadata_from_pdf", return_value=data) as extract, \
-                patch.object(MetadataDialog, "exec", submit):
-            action.trigger()
+                patch.object(SmartReviewDialog, "exec", choose_pdf), patch.object(MetadataDialog, "exec", submit):
+            w.smart_action.trigger()
         extract.assert_called_once()
         self.assertEqual(w.detail_panel.title_edit.text(), "尚未保存的修改")
         self.assertIsNone(self.db.get_paper_by_id(self.pid)["volume"])

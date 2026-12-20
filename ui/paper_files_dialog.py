@@ -1,14 +1,30 @@
-"""查看一篇论文的全部 PDF。新增保留已有附件，替换只影响选中的关联。"""
+"""查看一篇论文的全部 PDF。替换或解除只影响选中的关联。"""
+import sqlite3
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QTableWidget,
-    QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
 )
 
-from core.paper_files import apply_binding, list_paper_files, prepare_binding
+from core.paper_files import (
+    apply_binding,
+    detach_files,
+    list_paper_files,
+    prepare_binding,
+)
 from core.paths import attachment_path
 from ui.file_opener import open_local_path
 from ui.list_filter import _fold, _terms
@@ -72,7 +88,7 @@ def bind_file(parent, db, snapshot, replace=None):
             message = (f"论文 #{snapshot.paper_id}  {snapshot.title or '无标题'}\n\n"
                        f"原附件    {replace.path}\n新附件    {plan.stored_path}\n\n"
                        "只替换此论文的这一条关联。其他附件和磁盘文件会保留，操作前会备份数据库。"
-                       "原文件仍在扫描目录内时，再次扫描可能重新导入它。\n\n确认替换吗？")
+                       "原文件路径和内容未变时，扫描会跳过它。\n\n确认替换吗？")
             if QMessageBox.question(parent, "确认替换 PDF", message,
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return None
@@ -127,7 +143,7 @@ class PaperFilesDialog(QDialog):
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(("文件名", "状态", "大小", "全文索引", "关联论文"))
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
@@ -161,12 +177,15 @@ class PaperFilesDialog(QDialog):
         self.open_button = button("打开 PDF", lambda: self._open())
         self.folder_button = button("打开文件夹", lambda: self._open(folder=True))
         footer.addStretch()
+        self.detach_button = button("解除关联…", self._detach)
+        self.detach_button.setToolTip("可多选。只解除与当前论文的关联，保留原件。")
         self.replace_button = button("替换所选…", self._replace_or_locate)
         self.add_button = button("添加 PDF…", self._add)
         button("关闭", self.accept)
         self._load(keyword=keyword)
 
     def _load(self, *, keyword="", selected_path=None):
+        self.table.clearSelection()
         self.snapshot = list_paper_files(self.db, self.paper_id)
         self.title.setText(self.snapshot.title or "无标题")
         files = self.snapshot.files
@@ -197,12 +216,18 @@ class PaperFilesDialog(QDialog):
             self.table.scrollToItem(self.table.item(match, 0))
         self._selection()
 
+    def _selected_files(self):
+        rows = sorted(i.row() for i in self.table.selectionModel().selectedRows())
+        return [self.snapshot.files[row] for row in rows]
+
     def _selected(self):
-        indexes = self.table.selectionModel().selectedRows()
-        return self.snapshot.files[indexes[0].row()] if indexes else None
+        files = self._selected_files()
+        return files[0] if len(files) == 1 else None
 
     def _selection(self):
-        item = self._selected()
+        files = self._selected_files()
+        self.detach_button.setEnabled(bool(files))
+        item = files[0] if len(files) == 1 else None
         missing = item is not None and not item.available
         self.open_button.setEnabled(bool(item and item.available))
         self.folder_button.setEnabled(bool(item and item.available))
@@ -211,6 +236,10 @@ class PaperFilesDialog(QDialog):
         path = attachment_path(self.root, item.path) if item and item.available else None
         self.path.setText(str(path) if path else (item.path if item else ""))
         self.path.setCursorPosition(0)
+        if len(files) > 1:
+            self.path.setText(f"已选 {len(files)} 份 PDF")
+            self.note.setText("可以一起解除与本论文的关联，保留磁盘原件。打开、替换或重新定位时请单选。")
+            return
         self.note.setText("原路径已失效。可在文献库检查中重新定位，或按文件内容批量查找。"
                           if missing else "添加时保留已有附件，只记录所选文件的位置。外部文件请随文献库一起备份。")
 
@@ -232,9 +261,38 @@ class PaperFilesDialog(QDialog):
     def _add(self, *, replace=None):
         path = bind_file(self, self.db, self.snapshot, replace)
         if path:
-            self.changed = True
-            try:
-                self._load(selected_path=path)
-            except Exception as exc:
-                QMessageBox.warning(self, "已保存关联，但无法刷新附件列表", str(exc))
-                self.accept()
+            self._refresh(path)
+
+    def _detach(self):
+        files = self._selected_files()
+        if not files:
+            return
+        paths = "\n".join(f.path for f in files[:5])
+        if len(files) > 5:
+            paths += f"\n另有 {len(files) - 5} 份"
+        count = len(files)
+        remaining = len(self.snapshot.files) - count
+        message = (f"解除以下 {count} 份 PDF 与论文 #{self.paper_id} 的关联？\n\n{paths}\n\n"
+                   f"论文题录、磁盘文件和其他论文的关联均保留。本篇将剩余 {remaining} 份 PDF。"
+                   "操作前自动备份。原路径下内容未变的文件不会因重扫重新导入，之后可用「添加 PDF」恢复。")
+        if QMessageBox.question(self, "解除 PDF 关联", message,
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            backup = _Busy(self).run("正在备份并解除附件关联…",
+                                     lambda: detach_files(self.db, self.snapshot, [f.id for f in files]))
+        except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
+            QMessageBox.warning(self, "未解除 PDF 关联", str(exc))
+            return
+        if self._refresh():
+            self.note.setText(f"已解除 {count} 份 PDF 的关联，原文件已保留。备份保存在文献库目录的 {backup.name}")
+
+    def _refresh(self, path=None):
+        self.changed = True
+        try:
+            self._load(selected_path=path)
+            return True
+        except Exception as exc:
+            QMessageBox.warning(self, "已保存更改，但无法刷新附件列表", str(exc))
+            self.accept()
+            return False

@@ -13,6 +13,7 @@ from core.ocr import JOB_MODELS, JOB_URL, get_cloud_config
 from core.settings import read_preferences, write_preferences
 from ui.detail_panel import DetailPanel
 from ui.main_window import PreferencesDialog
+from ui.ocr_worker import refresh_ocr_action
 from ui.patent_detail_panel import PatentDetailPanel
 from ui.software_detail_panel import SoftwareDetailPanel
 
@@ -299,6 +300,82 @@ class OCRControlsTests(unittest.TestCase):
                 start.assert_not_called()
                 self.assertEqual(panel.ocr_result.toPlainText(), "existing")
                 self.assertFalse(panel.ocr_in_progress)
+
+    def test_visible_online_buttons_disclose_destination_and_skip_repeated_prompt(self):
+        current = {**self.cloud, "url": JOB_URL, "model": "PP-OCRv6"}
+        write_preferences({"ocr_engines": {"mode": "cloud", "current": current}})
+        before = read_preferences()
+        for kind, loader in ((DetailPanel, "load_paper"), (PatentDetailPanel, "load_patent"),
+                             (SoftwareDetailPanel, "load_software")):
+            with self.subTest(kind=kind.__name__), \
+                    patch("core.ocr.ocr_pdf_page", return_value="[OCR Warning] empty") as request:
+                panel = kind()
+                self.addCleanup(panel.close)
+                getattr(panel, loader)({"id": 1, "title": "A", "file_path": "a.pdf"})
+                panel.show()
+                self.app.processEvents()
+                for attempt in (1, 2):
+                    self.assertEqual(panel.ocr_btn.text(), "在线 OCR")
+                    self.assertTrue(panel.ocr_notice.isVisible())
+                    for text in ("首页图片", "paddleocr.aistudio-app.com", "PP-OCRv6", "额度"):
+                        self.assertIn(text, panel.ocr_notice.text())
+                    self.assertNotIn(current["key"], panel.ocr_notice.text())
+                    panel.ocr_btn.click()
+                    self.assertTrue(panel.ocr_thread.wait(3000))
+                    self.app.processEvents()
+                    self.assertEqual(request.call_count, attempt)
+                    request.assert_called_with("a.pdf", page_num=0, cloud_config=(JOB_URL, current["key"], "PP-OCRv6"))
+                self.question.assert_not_called()
+        self.assertEqual(read_preferences(), before)
+
+    def test_visible_button_rechecks_service_and_model_without_exposing_query(self):
+        panel = PatentDetailPanel()
+        self.addCleanup(panel.close)
+        panel.load_patent({"id": 1, "title": "A", "file_path": "a.pdf"})
+        panel.show()
+        self.app.processEvents()
+        self.assertEqual(panel.ocr_btn.text(), "本地 OCR")
+        self.assertFalse(panel.ocr_notice.isVisible())
+        panel.ocr_result.setPlainText("existing")
+        with patch("ui.ocr_worker.OCRThread.start") as start:
+            for target in (
+                self.cloud,
+                {**self.cloud, "url": self.cloud["url"] + "?hidden=value"},
+                {**self.cloud, "url": JOB_URL, "model": "PP-OCRv6"},
+                {**self.cloud, "url": JOB_URL, "model": "PP-StructureV3"},
+            ):
+                write_preferences({"ocr_engines": {"mode": "cloud", "current": target}})
+                self.question.reset_mock()
+                panel.ocr_btn.click()
+                self.question.assert_called_once()
+                self.assertNotIn("hidden", panel.ocr_notice.text() + self.question.call_args.args[2])
+                self.assertEqual(panel.ocr_result.toPlainText(), "existing")
+            start.assert_not_called()
+        self.assertIn("PP-StructureV3", panel.ocr_notice.text())
+        write_preferences({"ocr_engines": {"mode": "local", "current": self.cloud}})
+        refresh_ocr_action(panel)
+        self.assertEqual(panel.ocr_btn.text(), "本地 OCR")
+        self.assertFalse(panel.ocr_notice.isVisible())
+
+    def test_certificate_results_are_inline_and_preserve_existing_fields(self):
+        for kind, loader, fields, field_name in (
+            (PatentDetailPanel, "load_patent", {"title": "识别名", "inventors": "陈甲;李乙"}, "发明人"),
+            (SoftwareDetailPanel, "load_software", {"software_name": "识别名", "version": "2.1"}, "版本号"),
+        ):
+            with self.subTest(kind=kind.__name__):
+                panel = kind()
+                getattr(panel, loader)({"id": 1, "title": "原名", "software_name": "原名", "file_path": "a.pdf"})
+                panel.ocr_result.setPlainText("sample")
+                panel.parsed_data = fields
+                panel._apply_ocr_result()
+                self.assertIn("已补充 1 项", panel.status_label.text())
+                self.assertIn("已保留", panel.status_label.text())
+                self.assertIn(field_name, panel.status_label.toolTip())
+                self.assertNotIn("原名", panel.status_label.toolTip())
+                panel.ocr_result.clear()
+                self.assertFalse(panel.status_label.toolTip())
+        self.warning.assert_not_called()
+        self.info.assert_not_called()
 
     def test_cloud_request_keeps_the_confirmed_service_and_hides_credentials(self):
         url = self.cloud["url"] + "?session=private-query"

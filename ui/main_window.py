@@ -2,7 +2,7 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                 QTableView, QPushButton, QLabel, QLineEdit, 
                                 QFileDialog, QProgressBar, QMessageBox, QSplitter, QApplication, QInputDialog, QDialog, QGroupBox, QFormLayout, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem, QTabWidget, QStackedWidget, QFrame, QListWidget, QListWidgetItem, QMenu, QTextEdit, QScrollArea)
 from PySide6.QtCore import Qt, QThread, Signal, Slot, QSignalBlocker, QTimer, QItemSelectionModel
-from PySide6.QtGui import QAction, QKeySequence, QShortcut, QIcon
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut, QIcon
 from core.paths import attachment_path
 from core.import_services import DetectedCertificate, ImportSession, Services
 from core.settings import read_preferences, write_preferences
@@ -462,7 +462,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(1, 0)
         splitter.setSizes([max(300, self.width() - 480), 460])
         
-        layout.addWidget(splitter)
+        layout.addWidget(splitter, 1)
     
     def _setup_menu(self):
         menubar = self.menuBar()
@@ -491,24 +491,14 @@ class MainWindow(QMainWindow):
         refresh_db_action.triggered.connect(self._refresh_current_page)
         file_menu.addAction(refresh_db_action)
         
-        rebuild_db_action = QAction("重建数据库", self)
-        rebuild_db_action.triggered.connect(self._rebuild_database)
-        file_menu.addAction(rebuild_db_action)
-        
-        file_menu.addSeparator()
-        
-        backup_db_action = QAction("备份数据库...", self)
-        backup_db_action.triggered.connect(self._backup_database)
-        file_menu.addAction(backup_db_action)
-        
-        restore_db_action = QAction("恢复数据库...", self)
-        restore_db_action.triggered.connect(self._restore_database)
-        file_menu.addAction(restore_db_action)
-        
-        open_db_folder_action = QAction("打开数据库所在文件夹", self)
-        open_db_folder_action.triggered.connect(self._open_database_folder)
-        file_menu.addAction(open_db_folder_action)
-        
+        library_menu = file_menu.addMenu("文献库维护")
+        library_menu.addAction("文献库检查…", self._show_library_maintenance)
+        library_menu.addAction("备份数据库...", self._backup_database)
+        library_menu.addAction("恢复数据库...", self._restore_database)
+        library_menu.addAction("打开数据库所在文件夹", self._open_database_folder)
+        library_menu.addSeparator()
+        library_menu.addAction("建立全文索引...", self._build_fulltext_index)
+        library_menu.addAction("重建数据库", self._rebuild_database)
         file_menu.addSeparator()
         
         add_paper_action = QAction("添加论文...", self)
@@ -521,65 +511,39 @@ class MainWindow(QMainWindow):
         file_menu.addAction(delete_action)
         
         tools_menu = menubar.addMenu("工具")
-        self.preview_action = tools_menu.addAction("快速预览附件", self._preview)
+        self.smart_action = tools_menu.addAction("题录核对…", self._smart_review)
+        self.publication_action = tools_menu.addAction("检查出版信息更新…", self._check_publications)
+        self.impact_action = tools_menu.addAction("更新影响因子…", self._update_impact)
+        self.format_action = tools_menu.addAction("规范作者和出版物…", self._review_paper_names)
+        tools_menu.addSeparator()
         self.tags_action = tools_menu.addAction("批量标签…", self._batch_tags)
         self.tags_action.setShortcut(QKeySequence("Ctrl+Shift+T"))
-        tools_menu.addSeparator()
-        self.smart_action = QAction("智能识别…", self)
-        self.smart_action.triggered.connect(self._smart_review)
-        tools_menu.addAction(self.smart_action)
-        check_action = QAction("文献库检查…", self)
-        check_action.triggered.connect(self._show_library_maintenance)
-        tools_menu.addAction(check_action)
-        self.publication_action = tools_menu.addAction("检查出版信息更新…", self._check_publications)
-        extract_action = QAction("从 PDF 重新提取题录…", self)
-        extract_action.triggered.connect(self._review_pdf_metadata)
-        tools_menu.addAction(extract_action)
-        for title, mode in (("联网核对论文题录…", "online"), ("用大模型核对论文题录…", "model")):
-            action = QAction(title, self)
-            action.triggered.connect(lambda checked=False, key=mode: self._review_pdf_metadata(key))
-            tools_menu.addAction(action)
-        format_action = QAction("规范作者和出版物…", self)
-        format_action.triggered.connect(self._review_paper_names)
-        tools_menu.addAction(format_action)
-        
-        view_menu = tools_menu.addMenu("查看")
-        
-        journal_if_action = QAction("期刊影响因子...", self)
-        journal_if_action.triggered.connect(self._show_journal_impact_factors)
-        view_menu.addAction(journal_if_action)
-        
-        paper_detail_action = QAction("论文详情...", self)
-        paper_detail_action.triggered.connect(self._show_paper_detail_view)
-        view_menu.addAction(paper_detail_action)
-        
-        stats_menu = tools_menu.addMenu("统计报表")
-        
-        yearly_stats_action = QAction("年度发文统计...", self)
-        yearly_stats_action.triggered.connect(self._show_yearly_stats)
-        stats_menu.addAction(yearly_stats_action)
-        
-        journal_dist_action = QAction("期刊分布统计...", self)
-        journal_dist_action.triggered.connect(self._show_journal_distribution)
-        stats_menu.addAction(journal_dist_action)
-        
-        type_dist_action = QAction("类型分布统计...", self)
-        type_dist_action.triggered.connect(self._show_type_distribution)
-        stats_menu.addAction(type_dist_action)
-        
-        tools_menu.addSeparator()
-        
-        fulltext_search_action = QAction("全文搜索...", self)
+        self.preview_action = tools_menu.addAction("快速预览附件", self._preview)
+        fulltext_search_action = tools_menu.addAction("全文搜索...", self._show_fulltext_search)
         fulltext_search_action.setShortcut("Ctrl+Shift+F")
-        fulltext_search_action.triggered.connect(self._show_fulltext_search)
-        tools_menu.addAction(fulltext_search_action)
-        
-        build_index_action = QAction("建立全文索引...", self)
-        build_index_action.triggered.connect(self._build_fulltext_index)
-        tools_menu.addAction(build_index_action)
-        
+        tools_menu.addSeparator()
+        view_menu = tools_menu.addMenu("查看")
+        view_menu.addAction("论文详情...", self._show_paper_detail_view)
+        view_menu.addAction("期刊影响因子...", self._show_journal_impact_factors)
+        stats_menu = tools_menu.addMenu("统计报表")
+        stats_menu.addAction("年度发文统计...", self._show_yearly_stats)
+        stats_menu.addAction("期刊分布统计...", self._show_journal_distribution)
+        stats_menu.addAction("类型分布统计...", self._show_type_distribution)
+
         settings_menu = menubar.addMenu("设置")
         settings_menu.addAction("本人署名与通讯作者…", self._authorship)
+        style_menu = settings_menu.addMenu("作者姓名显示")
+        self.author_styles = QActionGroup(self)
+        saved_style = read_preferences().get("author_style")
+        style = saved_style if saved_style in ("given", "family") else "original"
+        self.paper_model.set_author_style(style)
+        for key, label in (("original", "保留原样"), ("given", "名 姓（Yang Liu）"), ("family", "姓, 名（Liu, Yang）")):
+            action = style_menu.addAction(label)
+            action.setCheckable(True)
+            action.setData(key)
+            self.author_styles.addAction(action)
+            action.setChecked(key == style)
+        self.author_styles.triggered.connect(self._set_author_style)
         
         scan_prefs_action = QAction("扫描设置...", self)
         if IS_MACOS:
@@ -640,33 +604,34 @@ class MainWindow(QMainWindow):
         
         report = file_menu.addAction("成果清单与年度汇总…", self._report)
         report.setShortcut(QKeySequence("Ctrl+Shift+E"))
+        export_menu = file_menu.addMenu("导出题录和清单")
         export_bibtex = QAction("导出 BibTeX", self)
         export_bibtex.triggered.connect(lambda: self._export('bibtex'))
-        file_menu.addAction(export_bibtex)
+        export_menu.addAction(export_bibtex)
         
         export_ris = QAction("导出 RIS (EndNote/Zotero)", self)
         export_ris.triggered.connect(lambda: self._export('ris'))
-        file_menu.addAction(export_ris)
+        export_menu.addAction(export_ris)
         
         export_gbt = QAction("导出 GB/T 7714", self)
         export_gbt.triggered.connect(lambda: self._export('gbt'))
-        file_menu.addAction(export_gbt)
+        export_menu.addAction(export_gbt)
         
         copy_gbt = QAction("复制 GB/T 7714", self)
         copy_gbt.triggered.connect(lambda: self._export('gbt_copy'))
-        file_menu.addAction(copy_gbt)
+        export_menu.addAction(copy_gbt)
         
-        file_menu.addSeparator()
+        export_menu.addSeparator()
         
         export_patents_csv = QAction("导出专利 CSV", self)
         export_patents_csv.triggered.connect(lambda: self._export('patents_csv'))
-        file_menu.addAction(export_patents_csv)
+        export_menu.addAction(export_patents_csv)
         
         export_softwares_csv = QAction("导出软著 CSV", self)
         export_softwares_csv.triggered.connect(lambda: self._export('softwares_csv'))
-        file_menu.addAction(export_softwares_csv)
+        export_menu.addAction(export_softwares_csv)
         self.record_actions = (delete_action, report, export_bibtex, export_ris, export_gbt, copy_gbt,
-                               export_patents_csv, export_softwares_csv, extract_action, format_action)
+                               export_patents_csv, export_softwares_csv)
         
         file_menu.addSeparator()
         
@@ -1088,7 +1053,9 @@ class MainWindow(QMainWindow):
         projects = self.project_page and self.tab_widget.currentWidget() is self.project_page
         directions = self.directions_page is not None and self.tab_widget.currentWidget() is self.directions_page
         ideas = self.ideas_page is not None and self.tab_widget.currentWidget() is self.ideas_page
-        self.publication_action.setEnabled(index == 0)
+        for action in (self.publication_action, self.impact_action, self.format_action):
+            action.setEnabled(index == 0)
+        self.smart_action.setText("智能识别专利…" if index == 1 else "题录核对…")
         self.clear_search_shortcut.setEnabled(not directions)
         label = self.tab_widget.tabText(index) if projects or directions or ideas else "数据库" if library else "常用项"
         self.refresh_action.setText("刷新" + label)
@@ -1280,8 +1247,9 @@ class MainWindow(QMainWindow):
         if tab != 2:
             reasons = self._list_filter.review_reasons()
             count = sum(row["id"] in reasons for row in items)
-            self.btn_smart.setText(f"智能识别 ({count})")
-            self.btn_smart.setToolTip("核对作者、题名、年份或期刊存在疑点的论文"
+            label = "题录核对" if tab == 0 else "智能识别"
+            self.btn_smart.setText(f"{label} ({count})")
+            self.btn_smart.setToolTip("核对当前选区或筛选结果，可选智能识别、PDF、联网或大模型"
                                       if tab == 0 else "批量补齐证书中可核实的发明人和专利号")
         unit = ("篇", "项", "个")[tab]
         self._selection_status()
@@ -1529,7 +1497,7 @@ class MainWindow(QMainWindow):
             return
         reasons = self._list_filter.review_reasons()
         rows = (self.paper_model if tab == 0 else self.patent_model)._data
-        if not any(row["id"] in reasons for row in rows):
+        if not rows or (tab == 1 and not any(row["id"] in reasons for row in rows)):
             QMessageBox.information(self, "智能识别", "当前筛选范围未发现明显疑点。仍可在详情中手动核对。")
             return
         if tab == 1:
@@ -1543,8 +1511,11 @@ class MainWindow(QMainWindow):
         dialog = SmartReviewDialog(self, rows, reasons, selected, dirty)
         try:
             if dialog.exec() == QDialog.Accepted and dialog.papers:
-                panel._review_selected("smart", papers=dialog.papers, smart_options=dialog.options)
+                panel._review_selected(dialog.mode, papers=dialog.papers,
+                                       smart_options=dialog.options if dialog.mode == "smart" else None)
         finally:
+            if dialog.review_changed:
+                self._refresh_list(0)
             dialog.deleteLater()
 
     def _smart_patent(self, rows, reasons):
@@ -1574,15 +1545,6 @@ class MainWindow(QMainWindow):
                         break
         finally:
             dialog.deleteLater()
-
-    @Slot()
-    def _review_pdf_metadata(self, mode="pdf"):
-        if not self.db or self._library_busy():
-            return
-        if self.tab_widget.currentIndex() != 0 or not self.detail_panel.selected_papers:
-            self.statusBar().showMessage("请在论文列表中选择一篇或多篇论文，再重新提取题录。")
-            return
-        self.detail_panel._review_selected(mode or "pdf")
 
     @Slot()
     def _show_library_maintenance(self, *, missing_path=None):
@@ -1777,6 +1739,22 @@ class MainWindow(QMainWindow):
             self.refresh_table()
         dialog.deleteLater()
 
+    def _set_author_style(self, action):
+        try:
+            write_preferences({"author_style": action.data()})
+        except (OSError, ValueError):
+            for option in self.author_styles.actions():
+                option.setChecked(option.data() == self.paper_model.author_style)
+            self.statusBar().showMessage("无法保存姓名显示设置，已保留原来的格式。")
+            return
+        self.paper_model.set_author_style(action.data())
+        self.statusBar().showMessage("已更新作者显示格式，原始署名和引用格式保持不变。")
+
+    def _update_impact(self, *, papers=None):
+        if self.tab_widget.currentIndex() == 0 and self.db and not self._library_busy():
+            from ui.impact_update import update_impact_factors
+            update_impact_factors(self, papers)
+
     def _check_publications(self):
         from ui.publication_update import check_publications
         if self.tab_widget.currentIndex() == 0 and self.db and not self._library_busy():
@@ -1901,6 +1879,9 @@ class MainWindow(QMainWindow):
             return
         dialog = PreferencesDialog(self)
         dialog.exec()
+        from ui.ocr_worker import refresh_ocr_action
+        for panel in (self.detail_panel, self.patent_detail_panel, self.software_detail_panel):
+            refresh_ocr_action(panel)
     
     def _show_literature_settings(self):
         dialog = LiteratureSettingsDialog(self)
@@ -1983,8 +1964,10 @@ class MainWindow(QMainWindow):
         menu.addAction("成果清单…", self._report)
         if item_type == "paper":
             menu.addSeparator()
+            menu.addAction("题录核对…", self._smart_review)
             menu.addAction("本人署名与通讯作者…", self._authorship)
             menu.addAction("检查出版信息更新…", self._check_publications)
+            menu.addAction("更新影响因子…", self._update_impact)
             menu.addAction("管理 PDF 附件…", lambda: self._manage_paper_files(record["id"]))
             menu.addAction("添加 PDF 附件…", lambda: self._context_bind_pdf(table_view, model, paper=record))
             menu.addAction("重命名当前 PDF…", lambda: self._context_rename_pdf(table_view, model, paper=record))
@@ -2579,7 +2562,7 @@ class PreferencesDialog(_ConfigurationDialog):
         hint = ("复杂版面可选 PaddleOCR-VL，证书文字可选 PP-OCRv6，分栏文档可选 PP-StructureV3。"
                 if jobs else "同步接口的模型由服务端指定。点击“改用百度异步接口”可选模型。")
         self.ocr_hint.setText(
-            hint + "\n测试只发送示例图。手动识别需确认发送首页。导入时自动发送需在上方单独勾选。"
+            hint + "\n测试只发送示例图。点击在线 OCR 会发送附件首页图片，可能消耗额度。导入时自动发送需在上方单独勾选。"
         )
     
     def _on_method_changed(self, index):
@@ -3017,7 +3000,7 @@ class JournalImpactDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("期刊影响因子")
-        self.setMinimumWidth(500)
+        self.resize(810, 420)
         self.setMinimumHeight(400)
         self._setup_ui()
         self._load_data()
@@ -3031,11 +3014,12 @@ class JournalImpactDialog(QDialog):
         layout.addWidget(self.stats_label)
         
         self.table = QTableWidget()
-        self.table.setColumnCount(3)
-        self.table.setHorizontalHeaderLabels(["期刊名称", "影响因子", "文献数量"])
+        self.table.setColumnCount(5)
+        self.table.setEditTriggers(QTableView.NoEditTriggers)
+        self.table.setHorizontalHeaderLabels(["期刊名称", "影响因子", "指标年度", "来源", "论文数"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        for column in range(1, 5):
+            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
         self.table.setAlternatingRowColors(True)
         layout.addWidget(self.table)
         
@@ -3050,49 +3034,22 @@ class JournalImpactDialog(QDialog):
         self.setLayout(layout)
     
     def _load_data(self):
+        from core.impact_update import journal_statistics
+
         main_window = self.parent()
         if not main_window or not main_window.db:
             return
-        
-        try:
-            papers = main_window.paper_model._data
-            if not papers:
-                self.stats_label.setText("没有文献数据")
-                return
-            
-            journal_stats = {}
-            for paper in papers:
-                venue = (paper.get('venue') or '').strip()
-                if venue:
-                    if venue not in journal_stats:
-                        journal_stats[venue] = {'count': 0, 'if_list': []}
-                    journal_stats[venue]['count'] += 1
-                    if paper.get('impact_factor'):
-                        journal_stats[venue]['if_list'].append(paper['impact_factor'])
-            
-            sorted_journals = sorted(
-                journal_stats.items(),
-                key=lambda x: max(x[1]['if_list']) if x[1]['if_list'] else 0,
-                reverse=True
-            )
-            
-            self.table.setRowCount(len(sorted_journals))
-            for row, (venue, stats) in enumerate(sorted_journals):
-                self.table.setItem(row, 0, QTableWidgetItem(venue))
-                if stats['if_list']:
-                    max_if = max(stats['if_list'])
-                    self.table.setItem(row, 1, QTableWidgetItem(f"{max_if:.2f}"))
-                else:
-                    self.table.setItem(row, 1, QTableWidgetItem("-"))
-                self.table.setItem(row, 2, QTableWidgetItem(str(stats['count'])))
-            
-            total_journals = len(journal_stats)
-            total_papers = len(papers)
-            if_journals = sum(1 for v in journal_stats.values() if v['if_list'])
-            self.stats_label.setText(f"共 {total_journals} 种期刊，{total_papers} 篇文献，其中 {if_journals} 种期刊有影响因子")
-            
-        except Exception as e:
-            self.stats_label.setText(f"加载失败: {e}")
+        journals = journal_statistics(main_window.paper_model._data)
+        rows = [(group["title"], value, year, source, count)
+                for group in journals for (year, source, value), count in group["metrics"]]
+        self.table.setRowCount(len(rows))
+        for row, fields in enumerate(rows):
+            for column, value in enumerate(fields):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(str(value))
+                self.table.setItem(row, column, item)
+        total = sum(group["count"] for group in journals)
+        self.stats_label.setText(f"当前列表中有刊名的期刊论文共 {total} 篇，{len(journals)} 种期刊，按指标年度、来源和值分列。")
 
 
 class YearlyStatsDialog(QDialog):
@@ -3194,7 +3151,7 @@ class JournalDistributionDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("期刊分布统计")
-        self.setMinimumWidth(600)
+        self.resize(840, 450)
         self.setMinimumHeight(400)
         self._setup_ui()
         self._load_data()
@@ -3209,7 +3166,8 @@ class JournalDistributionDialog(QDialog):
         
         self.table = QTableWidget()
         self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["期刊名称", "论文数", "占比", "平均IF"])
+        self.table.setEditTriggers(QTableView.NoEditTriggers)
+        self.table.setHorizontalHeaderLabels(["期刊名称", "论文数", "占比", "影响因子（指标年度 · 来源）"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -3232,57 +3190,37 @@ class JournalDistributionDialog(QDialog):
         self.setLayout(layout)
     
     def _load_data(self):
+        from core.impact_update import journal_statistics
+
         main_window = self.parent()
         if not main_window or not main_window.db:
             return
-        
-        try:
-            papers = main_window.paper_model._data
-            if not papers:
-                self.stats_label.setText("没有文献数据")
-                return
-            
-            journal_stats = {}
-            for paper in papers:
-                venue = (paper.get('venue') or '').strip()
-                if venue:
-                    if venue not in journal_stats:
-                        journal_stats[venue] = {'count': 0, 'if_sum': 0, 'if_count': 0}
-                    journal_stats[venue]['count'] += 1
-                    if paper.get('impact_factor'):
-                        journal_stats[venue]['if_sum'] += paper['impact_factor']
-                        journal_stats[venue]['if_count'] += 1
-            
-            sorted_journals = sorted(journal_stats.items(), key=lambda x: x[1]['count'], reverse=True)
-            total = len(papers)
-            
-            self.table.setRowCount(len(sorted_journals))
-            for row, (venue, stats) in enumerate(sorted_journals):
-                self.table.setItem(row, 0, QTableWidgetItem(venue))
-                self.table.setItem(row, 1, QTableWidgetItem(str(stats['count'])))
-                percentage = stats['count'] / total * 100 if total > 0 else 0
-                self.table.setItem(row, 2, QTableWidgetItem(f"{percentage:.1f}%"))
-                avg_if = stats['if_sum'] / stats['if_count'] if stats['if_count'] > 0 else 0
-                self.table.setItem(row, 3, QTableWidgetItem(f"{avg_if:.2f}" if avg_if > 0 else "-"))
-            
-            self.stats_label.setText(f"共 {len(journal_stats)} 种期刊，{total} 篇文献")
-            self.journal_data = sorted_journals
-            self.total = total
-        
-        except Exception as e:
-            self.stats_label.setText(f"加载失败: {e}")
-    
+        journals = journal_statistics(main_window.paper_model._data)
+        self.total = sum(group["count"] for group in journals)
+        self.journal_data = [(group["title"], str(group["count"]), f"{group['count'] / self.total:.1%}",
+                              "\n".join(group["summary"])) for group in journals]
+        self.table.setRowCount(len(journals))
+        for row, fields in enumerate(self.journal_data):
+            for column, value in enumerate(fields):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                self.table.setItem(row, column, item)
+        self.table.resizeRowsToContents()
+        self.stats_label.setText(f"当前列表中有刊名的期刊论文共 {self.total} 篇，{len(journals)} 种期刊。")
+        self.export_btn.setEnabled(bool(journals))
+
     def _export_markdown(self):
-        if not hasattr(self, 'journal_data'):
+        if not getattr(self, "journal_data", None):
             return
-        
-        lines = ["# 期刊分布统计\n", f"总计: {self.total} 篇文献\n\n", "| 期刊 | 论文数 | 占比 | 平均IF |", "|-----|-------|-----|-----|"]
-        for venue, stats in self.journal_data:
-            percentage = stats['count'] / self.total * 100 if self.total > 0 else 0
-            avg_if = stats['if_sum'] / stats['if_count'] if stats['if_count'] > 0 else 0
-            if_str = f"{avg_if:.2f}" if avg_if > 0 else "-"
-            lines.append(f"| {venue} | {stats['count']} | {percentage:.1f}% | {if_str} |")
-        
+
+        def cell(text):
+            return re.sub(r"([\\|<>\[\]])", r"\\\1", text).replace("\n", "<br>")
+
+        lines = ["# 期刊分布统计\n", f"共 {self.total} 篇有刊名的期刊论文\n",
+                 "| 期刊 | 论文数 | 占比 | 影响因子（指标年度 · 来源） |", "|-----|-------|-----|-----|"]
+        for row in self.journal_data:
+            lines.append("| " + " | ".join(cell(text) for text in row) + " |")
+
         content = "\n".join(lines)
         path, _ = QFileDialog.getSaveFileName(self, "保存Markdown", "journal_distribution.md", "Markdown Files (*.md)")
         if path:

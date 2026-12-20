@@ -7,7 +7,7 @@ from typing import Dict, Any, Callable, Optional
 import os
 
 from ui.file_opener import open_local_path
-from ui.ocr_worker import finish_ocr, start_ocr
+from ui.ocr_worker import finish_ocr, install_ocr_action, show_certificate_result, start_ocr
 from ui.patent_review import CertificateLookup, InventorReviewDialog, PatentReviewDialog, check_numbers
 
 
@@ -165,7 +165,7 @@ class PatentDetailPanel(QWidget):
         ocr_layout = QVBoxLayout()
         
         # 状态标签
-        self.status_label = QLabel("点击'触发OCR'识别证书内容")
+        self.status_label = QLabel("点击 OCR 按钮识别证书首页")
         self.status_label.setStyleSheet("color: gray; font-size: 12px;")
         self.status_label.setWordWrap(True)
         self.status_label.setTextFormat(Qt.PlainText)
@@ -173,6 +173,7 @@ class PatentDetailPanel(QWidget):
         
         # OCR结果显示框
         self.ocr_result = QTextEdit()
+        self.ocr_result.textChanged.connect(lambda: self.status_label.setToolTip(""))
         self.ocr_result.setMaximumHeight(150)
         self.ocr_result.setPlaceholderText("OCR识别结果将显示在这里，也可手动粘贴文本进行解析")
         ocr_layout.addWidget(self.ocr_result)
@@ -180,7 +181,7 @@ class PatentDetailPanel(QWidget):
         # OCR按钮组
         ocr_btn_layout = QHBoxLayout()
         
-        self.ocr_btn = QPushButton("触发OCR")
+        self.ocr_btn = QPushButton()
         self.ocr_btn.clicked.connect(self._trigger_ocr)
         ocr_btn_layout.addWidget(self.ocr_btn)
         
@@ -194,6 +195,7 @@ class PatentDetailPanel(QWidget):
         self.review_btn.clicked.connect(self._review_certificate)
         ocr_btn_layout.addWidget(self.review_btn)
         ocr_layout.addLayout(ocr_btn_layout)
+        install_ocr_action(self, ocr_layout)
         self.model_btn = QPushButton("用大模型核对文字…")
         self.model_btn.setToolTip("先触发 OCR 或粘贴文字，再核对发明名称、发明人分隔和权利人")
         self.model_btn.clicked.connect(self._review_text)
@@ -284,7 +286,7 @@ class PatentDetailPanel(QWidget):
         self._sync_review_buttons()
         self.ocr_result.clear()
         self.parsed_data = None
-        self.status_label.setText("点击'触发OCR'识别证书内容")
+        self.status_label.setText("点击 OCR 按钮识别证书首页")
         self.status_label.setStyleSheet("color: gray;")
         
         if not patent:
@@ -508,7 +510,7 @@ class PatentDetailPanel(QWidget):
             self.status_label.setStyleSheet("color: orange;")
         else:
             char_count = len(result)
-            self.status_label.setText(f"OCR成功，识别 {char_count} 字符，点击'解析文本'")
+            self.status_label.setText(f"OCR 成功，识别 {char_count} 字符")
             self.status_label.setStyleSheet("color: green;")
             # 自动解析
             self._parse_ocr_text()
@@ -598,7 +600,7 @@ class PatentDetailPanel(QWidget):
                 not_found.append("发明人（姓名分隔不清）")
             elif current_value or edit_field.text() != self._baseline[key]:
                 # 字段已有值，不覆盖
-                skipped.append(f"{display_name}(已有: {current_value[:20]}...)")
+                skipped.append(display_name)
             else:
                 # 字段为空，应用新值
                 edit_field.setText(extracted_value)
@@ -608,32 +610,11 @@ class PatentDetailPanel(QWidget):
         if self.patent_number_edit.text().strip():
             self._on_patent_number_changed(self.patent_number_edit.text())
         
-        # 构建详细的反馈信息
-        messages = []
-        if applied:
-            messages.append(f"✓ 已填充: {', '.join(applied)}")
-        if skipped:
-            messages.append(f"⊘ 已跳过(有值): {', '.join(skipped)}")
-        if not_found:
-            messages.append(f"✗ 未识别: {', '.join(not_found)}")
-        
         hint = ""
         if self.current_patent.get("file_path") and extracted.get("inventors") != self.inventors_edit.text().strip():
             hint = f"可点击“{self.inventors_btn.text()}”对照原图和 OCR 文字，编辑后确认。"
-            messages.append(hint)
-        if applied:
-            self.status_label.setText(f"已应用 {len(applied)} 个字段，请确认后保存。" + hint)
-            self.status_label.setStyleSheet("color: green;")
-            QMessageBox.information(self, "应用结果", "\n".join(messages))
-        elif skipped:
-            self.status_label.setText(f"{len(skipped)} 个字段已有值未覆盖。" + hint)
-            self.status_label.setStyleSheet("color: orange;")
-            QMessageBox.warning(self, "应用结果", "\n".join(messages))
-        else:
-            self.status_label.setText("未能从 OCR 文本中识别出字段信息。" + hint)
-            self.status_label.setStyleSheet("color: red;")
-            QMessageBox.warning(self, "应用结果", "\n".join(messages) + "\n\n请检查OCR结果是否正确识别了证书内容")
-    
+        show_certificate_result(self, applied, skipped, not_found, hint)
+
     def _select_file(self):
         if not self.current_patent:
             QMessageBox.warning(self, "警告", "请先选择一个专利")

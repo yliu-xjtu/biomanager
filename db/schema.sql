@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS papers (
     confidence REAL DEFAULT 0,
     source TEXT DEFAULT 'pdf',
     impact_factor REAL,
+    impact_factor_year INTEGER,
+    impact_factor_source TEXT,
     volume TEXT,
     issue TEXT,
     pages TEXT,
@@ -38,6 +40,11 @@ CREATE TABLE IF NOT EXISTS papers (
     updated_at REAL DEFAULT (strftime('%s', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS paper_review_confirmations (
+    paper_id INTEGER PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL
+);
+
 -- PDF与文献关联表
 CREATE TABLE IF NOT EXISTS paper_files (
     paper_id INTEGER NOT NULL,
@@ -45,6 +52,13 @@ CREATE TABLE IF NOT EXISTS paper_files (
     UNIQUE(paper_id, pdf_file_id),
     FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE,
     FOREIGN KEY (pdf_file_id) REFERENCES pdf_files(id) ON DELETE CASCADE
+);
+
+-- 用户主动解除关联的 PDF。重扫时只跳过原路径下内容未变的文件。
+CREATE TABLE IF NOT EXISTS detached_pdfs (
+    pdf_file_id INTEGER PRIMARY KEY REFERENCES pdf_files(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL
 );
 
 -- 专利表

@@ -7,7 +7,7 @@ from core.doi import valid_doi
 from core.extractor import _usable_title, extract_doi_from_text, extract_title_from_ocr
 from core.local_review import PDFSuggestion, _verify_pdf, read_front
 from core.metadata import BATCH_FIELDS, LABELS, Suggestion, clean_fields, empty
-from core.names import author_key, normalize_authors
+from core.names import author_key, author_keys
 from core.resolver import normalize_title, titles_conflict
 
 
@@ -16,6 +16,7 @@ class SmartOptions:
     online: bool = False
     model: dict | None = field(default=None, repr=False)
     reread: bool = True
+    manual: bool = False
 
 
 _CONTINUATION = "作者疑似题名续行"
@@ -30,7 +31,7 @@ _VENUE = re.compile(r"^(?:https?://|www\.|journal homepage|contents lists availa
 
 
 def _names(value):
-    return tuple(author_key(name) for name in normalize_authors(value).split(";") if name.strip())
+    return author_keys(value)
 
 
 def _byline_issue(value):
@@ -45,7 +46,7 @@ def _byline_issue(value):
         return "作者缺失"
     if _TITLE_PART.search(value) or _CUT.search(value):
         return _CONTINUATION
-    if ";" not in normalize_authors(value):
+    if len(_names(value)) < 2:
         return _SOLO
     return ""
 
@@ -210,6 +211,7 @@ def _reliable(paper, snapshot, meta, readings, online, values):
         # 出版社版式解析与题头原文互证，或公开索引与 PDF 相符。
         layout = bool(pdf_match and meta.get("layout") and not meta.get("local_ocr") and "PDF" in sources)
         confirmed = index and (key in getattr(online, "corroborated", ()) or on_page or layout)
+        confirmed |= index and key in getattr(online, "doi_preferred", ())
         if key == "authors":
             confirmed |= on_page and bool(layout or {"大模型", "首页署名"} & sources)
         elif key == "title":
@@ -232,13 +234,13 @@ def suggest_smart(db, batch, paper, options, *, cancelled=lambda: False):
 
     options = options or SmartOptions()
     problems = issues(paper)
-    if not problems:
+    if not problems and not options.manual:
         return Suggestion(paper, {}, "未发现需要核对的字段，未联网。")
     loaded = read_front(db, batch, paper, allow_unattached=True)
     if isinstance(loaded, Suggestion):
         return loaded
     snapshot, meta = loaded
-    notes = ["、".join(problems.values())]
+    notes = ["、".join(problems.values()) if problems else "按选择核对完整题录。"]
     local = _local_fields(meta)
     doi = valid_doi(paper.get("doi"))
     if not empty(paper.get("doi")) and not doi:

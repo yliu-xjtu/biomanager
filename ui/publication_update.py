@@ -30,7 +30,8 @@ def check_publications(window):
         return
     scope = "已选择" if selected else "当前筛选范围内有"
     skipped = len(rows) - len(eligible)
-    prompt = f"{scope} {len(rows)} 篇论文。将向 Crossref 发送 {len(eligible)} 篇的 DOI，核对年份、卷期和页码。"
+    prompt = (f"{scope} {len(rows)} 篇论文。将向 Crossref 发送 {len(eligible)} 篇的 DOI，"
+              "缺少记录或中文原题时按同一 DOI 尝试 OpenAlex，核对年份、卷期和页码。")
     if skipped:
         prompt += f"\n跳过 {skipped} 篇有未保存编辑或缺少有效 DOI、标题的论文。"
     prompt += "\n只发送 DOI，首页首发标记在本机检查。不上传标题、笔记或附件。已有值默认保留，PDF 不会被替换。继续吗？"

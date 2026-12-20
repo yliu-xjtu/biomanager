@@ -360,6 +360,9 @@ def import_paper(db, path: str, rel_path: str, *, session=None) -> Optional[int]
 
     existing = db.get_pdf_by_path(rel_path)
     linked = db.get_paper_by_pdf_path(rel_path) if existing else None
+    # 必须在按指纹复用其他副本之前跳过，避免重新挂接已解除的副本。
+    if existing and not linked and db.is_detached_pdf(existing["id"], rel_path, info["sha256"]):
+        return None
     if (linked and existing["sha256"] == info["sha256"]
             and existing["parse_status"] not in ("failed", "pending")):
         return None

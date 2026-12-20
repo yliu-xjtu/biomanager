@@ -1,4 +1,4 @@
-"""从工具菜单打开的文献库检查。检查在后台只读执行，所有变更均需确认。"""
+"""从文献库维护菜单打开的文献库检查。检查在后台只读执行，所有变更均需确认。"""
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, Slot

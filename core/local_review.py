@@ -4,7 +4,8 @@ from dataclasses import dataclass, replace
 
 from core.attachments import _file_state
 from core.doi import valid_doi
-from core.metadata import BATCH_FIELDS, LABELS, Suggestion, clean_fields
+from core.metadata import BATCH_FIELDS, LABELS, Suggestion, clean_fields, differences
+from core.names import same_authors
 from core.paper_files import PaperFiles, _check_snapshot, list_paper_files
 from core.paths import attachment_path
 from core.scanner import compute_sha256
@@ -35,7 +36,7 @@ def _model_comparison(local, verified, used_ocr):
     for key, value in verified.items():
         if key not in local:
             label = "仅模型提取"
-        elif local[key] == value:
+        elif local[key] == value or (key == "authors" and same_authors(local[key], value)):
             label = "与本地一致"
         else:
             label = "与本地不同"
@@ -111,7 +112,7 @@ def suggest_pdf(db, batch, paper, *, model_settings=None):
         if owner and owner["id"] != pid:
             values.pop("doi")
             notes.append(f"DOI 已归属论文 #{owner['id']}，请在文献库检查中核对。")
-    values = {k: v for k, v in values.items() if str(paper.get(k)) != str(v)}
+    values = differences(paper, values)
     manual = set(values) if model_settings is not None else set()
     if titles_conflict(paper.get("title"), values.get("title")):
         manual.update(values)

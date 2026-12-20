@@ -26,16 +26,26 @@ class TableLayout(QObject):
             if key in hidden:
                 h.showSection(i)
             widths[key] = h.sectionSize(i)
-        self._default = {"order": self._fields, "hidden": hidden, "widths": widths}
+        order = self._fields.copy()
+        paper_fields = ["publication_type", "impact_factor"]
+        if tab == 0:
+            # 逻辑列号保持稳定，显示时将新列放在刊名旁。
+            order = [k for k in order if k not in paper_fields]
+            pos = order.index("venue") + 1
+            order[pos:pos] = paper_fields
+        self._default = {"order": order, "hidden": hidden, "widths": widths}
         saved = read_preferences().get(self._key)
-        # 旧版论文列表没有署名列。保留已有列顺序、宽度和显隐。
+        # 兼容没有署名列或没有类型、影响因子列的历史布局。
         if (tab == 0 and isinstance(saved, dict) and isinstance(saved.get("order"), list)
                 and isinstance(saved.get("hidden"), list) and isinstance(saved.get("widths"), dict)
-                and len(saved["order"]) == len(self._fields) - 2
-                and self._fields[-2:] == ["author_rank", "corresponding"]):
-            extra = self._fields[-2:]
-            saved = {"order": saved["order"] + extra, "hidden": saved["hidden"] + extra,
-                     "widths": {**saved["widths"], **{key: widths[key] for key in extra}}}
+                and "venue" in saved["order"]):
+            order = saved["order"].copy()
+            extra = [k for k in paper_fields if k not in order]
+            pos = order.index("venue") + 1
+            order[pos:pos] = extra
+            optional = [k for k in ("author_rank", "corresponding") if k not in order]
+            saved = {"order": order + optional, "hidden": saved["hidden"] + optional,
+                     "widths": {**saved["widths"], **{key: widths[key] for key in extra + optional}}}
         self._apply(saved if self._valid(saved) else self._default)
         self._saved = self._state()
         h.setSectionsMovable(True)

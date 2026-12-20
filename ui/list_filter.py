@@ -6,7 +6,7 @@ from unicodedata import normalize
 
 from core.achievement_export import year_value
 from core.doi import valid_doi
-from core.names import author_key
+from core.names import author_key, search_author_aliases
 
 _FIELDS = (
     ("year", ("title", "authors", "doi", "venue", "bibtex_key", "year")),
@@ -58,10 +58,11 @@ def _search_text(item, fields, tags):
         values.extend(item["file_names"])
     elif item.get("file_path"):
         values.append(str(item["file_path"]).replace("\\", "/").rsplit("/", 1)[-1])
-    # 只在检索副本中展开姓在前的署名，并兼容中文姓名中的字间空格。
-    names = item.get("authors") or item.get("inventors")
-    if names:
-        for name in re.split(r"[;；、]", str(names)):
+    # 切换显示方式不影响检索，不在每次输入时重新拆分作者。
+    if item.get("authors"):
+        values.extend(search_author_aliases(item["authors"]))
+    elif item.get("inventors"):
+        for name in re.split(r"[;；、]", str(item["inventors"])):
             if re.search(r"[,，]|[\u3400-\u9fff]\s+[\u3400-\u9fff]", name):
                 values.append(author_key(name))
     for key in ("patent_number", "grant_number"):
@@ -100,12 +101,17 @@ class ListFilter:
         self.years = [_year(item.get(year_field)) for item in self.items]
         self._text = None
         self._review = None
+        self.reviewed = set()
 
     def review_reasons(self):
         if self._review is None:
             from core.smart_review import issues, patent_issues
+            if self.tab == 0:
+                from db.paper_review import reviewed_ids
+                self.reviewed = reviewed_ids(self.db, self.items)
             check = issues if self.tab == 0 else patent_issues
-            self._review = {row["id"]: why for row in self.items if (why := check(row))}
+            self._review = {row["id"]: why for row in self.items
+                            if row["id"] not in self.reviewed and (why := check(row))}
         return self._review
 
     def is_current(self, db, tab):

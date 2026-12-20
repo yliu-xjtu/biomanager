@@ -615,7 +615,12 @@ class AddPaperDialog(QDialog):
 
         # 检测出版物类型
         from core.resolver import detect_publication_type
-        publication_type = detect_publication_type(paper_data['venue'])
+        published = None
+        if (doi and self._matches_selection()
+                and paper_data['venue'] == (self.selected_paper.get('venue') or '')):
+            published = {'journal-article': 'journal', 'proceedings-article': 'conference'}.get(
+                self.selected_paper.get('type'))
+        publication_type = published or detect_publication_type(paper_data['venue'])
         paper_data['publication_type'] = publication_type
         
         # 生成BibTeX key

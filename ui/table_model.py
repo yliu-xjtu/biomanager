@@ -5,9 +5,11 @@ import re
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt
 
-COLUMNS = ['序号', '标题', '作者', '年份', '刊物', '文件名', '附件解析', '匹配分', 'DOI', '引用键', '标签',
-           '本人位次', '通讯作者']
-COL_WIDTHS = [68, 280, 160, 60, 120, 160, 80, 70, 210, 140, 160, 90, 90]
+from core.paper_kind import ENTRY_LABELS, impact_tooltip, paper_entry, publication_type
+
+COLUMNS = ['序号', '标题', '作者', '年份', '期刊或会议', '文件名', '附件解析', '匹配分', 'DOI', '引用键', '标签',
+           '本人位次', '通讯作者', '类型', '影响因子']
+COL_WIDTHS = [68, 280, 160, 60, 136, 160, 80, 70, 210, 140, 160, 90, 90, 88, 88]
 _STATUS = {
     'pending': '等待解析',
     'success': '成功',
@@ -175,15 +177,34 @@ class RecordTableModel(QAbstractTableModel):
 class PaperTableModel(RecordTableModel):
     columns, widths = COLUMNS, COL_WIDTHS
     fields = ('', 'title', 'authors', 'year', 'venue', 'file_name', 'parse_status', 'confidence',
-              'doi', 'bibtex_key', 'tag_text', 'author_rank', 'corresponding')
+              'doi', 'bibtex_key', 'tag_text', 'author_rank', 'corresponding', 'publication_type', 'impact_factor')
     optional_fields = ("doi", "bibtex_key", "tag_text", "author_rank", "corresponding")
     score_column = 7
 
     def __init__(self, data=None):
         super().__init__(data)
         self.authorship = {}
+        self.author_style = "original"
+
+    def set_author_style(self, style):
+        self.author_style = style
+        if self.rowCount():
+            col = self.fields.index("authors")
+            if self._sort_column == col:
+                self.sort(col, Qt.DescendingOrder if self._reverse else Qt.AscendingOrder)
+            self.dataChanged.emit(self.index(0, col), self.index(self.rowCount() - 1, col))
 
     def _display(self, item, field):
+        if field == "authors" and self.author_style != "original":
+            from core.names import display_authors
+            return display_authors(item.get(field) or "", self.author_style)
+        if field == "publication_type":
+            return ENTRY_LABELS[paper_entry(item)]
+        if field == "impact_factor":
+            if publication_type(paper_entry(item)) == "conference":
+                return "—"
+            number = _number(item.get(field))
+            return str(number) if number is not None and number >= 0 else ""
         if field in ("author_rank", "corresponding"):
             values = self.authorship.get(item.get("id"))
             if values:
@@ -192,11 +213,16 @@ class PaperTableModel(RecordTableModel):
         return super()._display(item, field)
 
     def _key(self, item, field):
-        if field == "author_rank":
+        if field in ("author_rank", "impact_factor"):
             return _number(self._display(item, field))
         return super()._key(item, field)
 
     def data(self, index, role=_DISPLAY):
+        if role == Qt.ToolTipRole and 0 <= index.row() < len(self._data):
+            if index.column() == self.fields.index("impact_factor"):
+                return impact_tooltip(self._data[index.row()])
+            if index.column() == self.fields.index("publication_type"):
+                return "可在右侧详情选择期刊论文或会议论文，保存时同步更新 BibTeX 类型。"
         if role == Qt.ToolTipRole and index.column() == 2 and 0 <= index.row() < len(self._data):
             paper = self._data[index.row()]
             rank, contact = self.authorship.get(paper.get("id"), (None, ""))
