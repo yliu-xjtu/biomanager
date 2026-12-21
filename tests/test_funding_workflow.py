@@ -16,13 +16,19 @@ from core.duplicates import pair_for_ids
 from core.funding_extract import GrantHit
 from core.funding_report import registered, select_records
 from core.merge import apply_merge, compare_papers
-from core.paper_files import apply_binding, detach_files, list_paper_files, prepare_binding
+from core.paper_files import (
+    apply_binding,
+    detach_files,
+    list_paper_files,
+    prepare_binding,
+)
 from core.scanner import get_file_info, import_paper
 from db.database import Database
 from db.funding import check_index, funding_records, save_funding
 from db.projects import Project, ProjectStore
 from ui.funding import FundingDialog
 from ui.main_window import MainWindow
+from ui.merge_dialog import MergeDialog
 
 
 class FundingWorkflowTests(unittest.TestCase):
@@ -34,8 +40,8 @@ class FundingWorkflowTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, BIOMANAGER_DATA_DIR=str(self.root / "settings")))
         self.db = Database(str(self.root / "library.db"))
-        self.meta = dict(title="Funding test paper", authors="Test User", year=2025, venue="Example",
-                         doi="10.1234/paper", layout="journal", text="Test publication " * 80)
+        self.meta = {"title": "Funding test paper", "authors": "Test User", "year": 2025, "venue": "Example",
+                         "doi": "10.1234/paper", "layout": "journal", "text": "Test publication " * 80}
         self.enterContext(patch("core.extractor.extract_metadata_from_pdf", return_value=self.meta))
         self.online = self.enterContext(patch("ui.funding_review.lookup_grants"))
         self.warning = self.enterContext(patch.object(QMessageBox, "warning"))
@@ -134,6 +140,22 @@ class FundingWorkflowTests(unittest.TestCase):
         apply_merge(self.db, compare_papers(self.db, pair), keep, {})
         result, = funding_records(self.db)
         self.assertEqual((result.id, result.numbers, len(result.evidence)), (keep, ("22222222",), 2))
+
+    def test_merge_previews_conflicting_order_and_rejects_before_backup(self):
+        first = self.scan("11111111", "22222222")
+        second = self.db.upsert_paper(title=self.meta["title"], year=2025)
+        save_funding(self.db, [funding_records(self.db)[1]], ["22222222", "11111111"])
+        with self.db.connection() as conn:
+            pair = pair_for_ids(conn, first, second)
+        comparison = compare_papers(self.db, pair)
+        dialog = MergeDialog(self.db, comparison)
+        self.addCleanup(dialog.deleteLater)
+        self.assertFalse(dialog.merge_button.isEnabled())
+        self.assertTrue(any(row[0] == "funding" for row in dialog.rows))
+        with self.assertRaises(ValueError):
+            apply_merge(self.db, comparison, first, {})
+        self.assertFalse(any(self.root.glob("*_before_merge_*.db")))
+        self.assertEqual(len(funding_records(self.db)), 2)
 
     def test_scan_old_library_and_lookup_changed_index_without_replacing(self):
         pdf = self.pdf("11111111")

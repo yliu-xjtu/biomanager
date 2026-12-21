@@ -6,7 +6,7 @@ from core.doi import normalize_doi
 from core.duplicates import DuplicatePair, pair_for_ids
 from core.i18n import tr
 from core.names import same_authors
-from db.funding import FundingRecord, merge_funding, paper_funding
+from db.funding import FundingRecord, funding_conflict, merge_funding, paper_funding
 from db.maintenance import (
     LibraryFile,
     library_file,
@@ -45,6 +45,10 @@ class Comparison:
         return tuple(key for key in FIELDS if key != "doi"
                      and _present(a[key]) and _present(b[key]) and a[key] != b[key]
                      and not (key == "authors" and same_authors(a[key], b[key])))
+
+    @property
+    def funding_conflict(self):
+        return funding_conflict(self.left_links.funding, self.right_links.funding)
 
     @property
     def tags(self):
@@ -145,6 +149,9 @@ def apply_merge(db, comparison: Comparison, keep_id: int, choices: dict[str, int
         current = _compare(conn, library_file(db), comparison.pair)
         if current != comparison:
             raise ValueError(tr("数据库、标签或附件已变更，请重新检查。", "The database, tags or attachments changed. Check again."))
+        if current.funding_conflict:
+            raise ValueError(tr("两篇论文登记的资助号或顺序不同。请先在“编辑资助号”中核实并统一。",
+                                "Grant numbers or order differ. Reconcile both records in Edit funding first."))
         values = merged_fields(current, keep_id, choices)
         a, b = current.pair.left["id"], current.pair.right["id"]
         remove_id = b if keep_id == a else a

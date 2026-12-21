@@ -3,13 +3,31 @@ import sqlite3
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QCompleter, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView,
+    QComboBox,
+    QCompleter,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
 )
 
 from core.doi import valid_doi
 from core.funding_report import (
-    candidates, export_funding, position_label, registered, report_date, resolve_query, select_records,
+    candidates,
+    export_funding,
+    position_label,
+    registered,
+    report_date,
+    resolve_query,
+    select_records,
 )
 from core.i18n import tr
 from db.funding import funding_records, number_key

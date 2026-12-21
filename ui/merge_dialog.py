@@ -57,11 +57,16 @@ class MergeDialog(QDialog):
         reasons.setWordWrap(True)
         head.addWidget(reasons)
         layout.addLayout(head)
+        self.blocked = pair.doi_conflict or comparison.funding_conflict
         if pair.doi_conflict:
             instruction = tr(
                 "两条 DOI 不同，已禁止合并。请在论文详情中核实 DOI，保存更正后重新检查。",
                 "The DOIs differ. Verify and save the correct DOIs in paper details before merging.",
             )
+            self.keeper.setEnabled(False)
+        elif comparison.funding_conflict:
+            instruction = tr("两条记录的资助号或位次不同。请对照正式版，在论文列表右键“编辑资助号”，统一后再合并。",
+                             "Funding or order differs. Check the final paper, then use Edit funding in the paper list before merging.")
             self.keeper.setEnabled(False)
         else:
             instruction = tr(
@@ -100,6 +105,11 @@ class MergeDialog(QDialog):
             if key != "title" and _display(a[key]) == _display(b[key]) == "—":
                 continue
             self._row(key, label(name), a[key], b[key])
+        if comparison.funding_conflict:
+            left, right = comparison.left_links.funding, comparison.right_links.funding
+            none = tr("已确认无编号", "Confirmed none")
+            self._row("funding", tr("资助号", "Grant numbers"),
+                      "；".join(left.numbers) or none, "；".join(right.numbers) or none)
         for key, name in (("tags", tr("标签", "Tags")), ("files", tr("附件路径", "File paths"))):
             self._row(key, name, _names(comparison.left_links, key), _names(comparison.right_links, key))
         self._row("notes", tr("笔记", "Notes"), a["notes"], b["notes"])
@@ -127,7 +137,7 @@ class MergeDialog(QDialog):
         close.clicked.connect(self.reject)
         footer.addWidget(close)
         self.merge_button = QPushButton(tr("合并…", "Merge…"))
-        self.merge_button.setEnabled(not pair.doi_conflict)
+        self.merge_button.setEnabled(not self.blocked)
         self.merge_button.setAutoDefault(False)
         self.merge_button.clicked.connect(self._submit)
         footer.addWidget(self.merge_button)
@@ -144,8 +154,12 @@ class MergeDialog(QDialog):
         for col, value in enumerate((name, _display(left), _display(right))):
             self.table.setItem(row, col, QTableWidgetItem(" ".join(value.splitlines())))
 
-        if self.comparison.pair.doi_conflict:
-            action = tr("DOI 冲突", "DOI conflict") if key == "doi" else tr("仅核对", "Review only")
+        if self.blocked:
+            action = tr("仅核对", "Review only")
+            if key == "doi" and self.comparison.pair.doi_conflict:
+                action = tr("DOI 冲突", "DOI conflict")
+            if key == "funding":
+                action = tr("资助号冲突", "Funding conflict")
         elif key in ("tags", "files", "notes"):
             action = tr("合并去重", "Combine unique")
         elif key in self.comparison.conflicts:
@@ -177,7 +191,7 @@ class MergeDialog(QDialog):
                 if box.currentData() is not None}
 
     def _update(self):
-        if not self.comparison.pair.doi_conflict:
+        if not self.blocked:
             result = self._result()
             for row, (key, _, left, right) in enumerate(self.rows):
                 for col, value in ((1, left), (2, right)):
@@ -205,7 +219,7 @@ class MergeDialog(QDialog):
         key, name, a, b = self.rows[row]
         pair = self.comparison.pair
         lines = [f"#{pair.left['id']}  {name}    {a}", f"#{pair.right['id']}  {name}    {b}"]
-        if not pair.doi_conflict:
+        if not self.blocked:
             lines.append(tr("合并后    ", "After merge    ") + _display(self._result()[key]))
         self.preview.setPlainText("\n\n".join(lines))
 

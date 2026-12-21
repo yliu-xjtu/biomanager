@@ -579,7 +579,7 @@ class MainWindow(QMainWindow):
             self.author_styles.addAction(action)
             action.setChecked(key == style)
         self.author_styles.triggered.connect(self._set_author_style)
-        
+
         scan_prefs_action = QAction(tr("扫描设置...", 'Scan Settings…'), self)
         if IS_MACOS:
             scan_prefs_action.setShortcut(QKeySequence("Ctrl+,"))

@@ -211,11 +211,13 @@ def paper_funding(conn, paper_id):
     return next(_read(conn, None, kind="paper", record_id=paper_id))
 
 
+def funding_conflict(left, right):
+    return bool(left.mode and right.mode and
+                tuple(map(number_key, left.numbers)) != tuple(map(number_key, right.numbers)))
+
+
 def merge_funding(conn, keep, other):
-    """两篇已登记信息不同时要求先统一，避免把两版的顺序拼成不存在的清单。"""
-    if keep.mode and other.mode and tuple(map(number_key, keep.numbers)) != tuple(map(number_key, other.numbers)):
-        raise ValueError(tr("两篇论文登记的资助号或顺序不同。请先在“资助号”中核实并统一。",
-                            "Grant numbers or order differ. Reconcile both records in Funding first."))
+    """已核对两篇的登记一致或只有一篇有登记。人工决定和原始依据都随合并保留。"""
     if other.mode and (not keep.mode or other.mode == "manual"):
         _store(conn, "paper", keep.id, other.numbers, other.mode)
     conn.execute("""INSERT INTO funding_evidence(paper_id,source,fingerprint,hits,pending)

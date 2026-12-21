@@ -6,7 +6,13 @@ from tempfile import TemporaryDirectory
 from core.funding_extract import GrantHit
 from db.backup import restore_backup, save_backup
 from db.database import Database
-from db.funding import check_index, funding_records, parse_numbers, record_evidence, save_funding
+from db.funding import (
+    check_index,
+    funding_records,
+    parse_numbers,
+    record_evidence,
+    save_funding,
+)
 
 
 class FundingTests(unittest.TestCase):
