@@ -35,6 +35,7 @@ def read_snapshot(db):
 def _check_schema(conn, extra_tables):
     # 旧库可缺少级联约束，但额外的列或关联可能携带无法迁移的用户数据。
     affected = {"patents", "softwares", "papers", "pdf_files", "paper_files", "paper_tags", "pdf_fulltext"}
+    affected.update(("output_funding", "funding_numbers", "funding_evidence"))
     affected.update(extra_tables)
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view')").fetchone():
         raise ValueError("当前库包含自定义触发器或视图，无法保证可从备份恢复。")

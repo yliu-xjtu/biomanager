@@ -351,6 +351,7 @@ def import_paper(db, path: str, rel_path: str, *, session=None) -> Optional[int]
     """扫描和拖入共用。返回新增/更新的论文 ID，内容未变化则返回 None。"""
     from core.doi import valid_doi
     from core.extractor import extract_metadata_from_pdf, needs_ocr
+    from core.funding_check import read_grants
     from core.import_services import ChangedFile, DetectedCertificate, Services, check_paper_page
     from core.resolver import titles_conflict
 
@@ -398,7 +399,9 @@ def import_paper(db, path: str, rel_path: str, *, session=None) -> Optional[int]
             else:
                 status = "needs_review"
             info["parse_status"] = status
-            return db.save_import(info, paper_id=linked["id"])
+            hits = None if info.get("parse_error") else read_grants(path, info["sha256"])
+            return db.save_import(info, paper_id=linked["id"], funding_hits=hits,
+                                  trusted_funding=status == "success")
 
         services = Services(session, "paper", path, info["sha256"]) if session and session.options.enabled else None
         if session:
@@ -406,10 +409,11 @@ def import_paper(db, path: str, rel_path: str, *, session=None) -> Optional[int]
             check_paper_page(meta.get("text"), info["sha256"])
         fields, info["parse_status"] = _paper_metadata(meta, info["filename"], db.get_paper_by_doi,
                                                        services=services)
+        hits = read_grants(path, info["sha256"])
         if services:
             services.check(db)
         created = {} if services else None
-        pid = db.save_import(info, fields=fields, created=created)
+        pid = db.save_import(info, fields=fields, created=created, funding_hits=hits)
     except (ChangedFile, DetectedCertificate):
         raise
     except Exception as exc:

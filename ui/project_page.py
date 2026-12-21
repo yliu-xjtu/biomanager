@@ -1,6 +1,7 @@
-"""当前库的项目台账和跨项目待办。页内筛选仅影响任务列表。"""
+"""当前库的项目台账和跨项目待办。项目和任务可分别查找。"""
 import os
 import sqlite3
+from collections import Counter
 from dataclasses import replace
 from datetime import date
 from html import escape
@@ -68,20 +69,33 @@ def _line(layout, text=""):
     return label
 
 
+def _project_hint(project):
+    return " · ".join(filter(None, (project.name, project.number)))
+
+
 class ProjectPage(QWidget):
     deadlines = Signal(int, int)
     report_requested = Signal(object)
+    funding_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.db = self.store = None
         self.projects, self.tasks, self.counts, self.rows = {}, [], {}, []
+        self.filtered_projects = []
         self.today = _day()
         layout = QHBoxLayout(self)
         left = QVBoxLayout()
         self.archive_filter = QComboBox()
         self.archive_filter.addItems([tr("在研项目", "Active projects"), tr("已归档项目", "Archived projects")])
         left.addWidget(self.archive_filter)
+        self.project_search = QLineEdit()
+        self.project_search.setPlaceholderText(tr("简称、全称或编号", "Find project"))
+        self.project_search.setToolTip(tr("按项目简称、全称或编号查找", "Find by short name, full name or project number"))
+        self.project_search.setAccessibleName(self.project_search.toolTip())
+        self.project_search.setClearButtonEnabled(True)
+        self.project_search.setAcceptDrops(False)
+        left.addWidget(self.project_search)
         self.sidebar = QListWidget()
         self.sidebar.setMinimumWidth(155)
         self.sidebar.setMaximumWidth(295)
@@ -115,6 +129,8 @@ class ProjectPage(QWidget):
         body.addLayout(info)
         self.summary = _line(info)
         self.report = _button(info, tr("成果清单…", "Outputs…"), self._report)
+        self.report.setToolTip(tr("按项目标签查看成果", "Find outputs by project tag"))
+        self.funding = _button(info, tr("资助成果…", "Funded outputs…"), self._funding)
         self.calendar = _button(info, tr("截止日历…", "Calendar…"), self._calendar)
         rule = QFrame()
         rule.setFrameShape(QFrame.HLine)
@@ -170,6 +186,7 @@ class ProjectPage(QWidget):
         self.edit_task = _button(footer, tr("编辑…", "Edit…"), self._edit)
         self.remove = _button(footer, tr("删除…", "Delete…"), self._remove)
         self.archive_filter.currentIndexChanged.connect(self._change_archive_filter)
+        self.project_search.textChanged.connect(self._filter_projects)
         self.sidebar.currentRowChanged.connect(self._scope_changed)
         self.state.currentIndexChanged.connect(self._render)
         self.search.textChanged.connect(self._render)
@@ -192,12 +209,16 @@ class ProjectPage(QWidget):
         self.db = db
         with QSignalBlocker(self.archive_filter):
             self.archive_filter.setCurrentIndex(0)
-        self._clear_filters()
+        self._clear_filters(all_projects=True)
         self._load("", task_id="")
 
     def _change_archive_filter(self):
-        self._clear_filters()
+        self._clear_filters(all_projects=True)
         self._populate("", task_id="")
+
+    def _filter_projects(self):
+        self._clear_filters()
+        self._populate("", task_id="", select_only_match=True)
 
     def check_day(self):
         if self.today != _day():
@@ -225,51 +246,67 @@ class ProjectPage(QWidget):
         days = [(date.fromisoformat(t.due) - self.today).days for t in pending]
         self.deadlines.emit(sum(d < 0 for d in days), sum(0 <= d < 7 for d in days))
 
-    def _populate(self, project_id, task_id=None):
+    def _populate(self, project_id, task_id=None, *, select_only_match=False):
         self.create.setEnabled(bool(self.store))
         self.archive_filter.setEnabled(bool(self.store))
-        ordered = [p for p in self.projects.values() if p.archived == self.archived]
-        ordered.sort(key=lambda p: p.name.casefold())
+        self.project_search.setEnabled(bool(self.store))
+        words = self.project_search.text().casefold().split()
+        ordered = []
+        for project in self.projects.values():
+            details = f"{project.short_name} {project.name} {project.number}".casefold()
+            if project.archived == self.archived and all(word in details for word in words):
+                ordered.append(project)
+        ordered.sort(key=lambda p: (p.display_name.casefold(), p.name.casefold()))
+        self.filtered_projects = ordered
+        counts = Counter(p.display_name.casefold() for p in ordered)
         with QSignalBlocker(self.sidebar):
             self.sidebar.clear()
-            self._sidebar_item(tr("全部已归档", "All archived") if self.archived else tr("全部在研项目", "All active"), "")
-            row = 0
+            overview = tr("全部已归档", "All archived") if self.archived else tr("全部在研项目", "All active")
+            self._sidebar_item(tr("全部匹配项目", "All matches") if words else overview, "")
+            row = 1 if words and select_only_match and len(ordered) == 1 else 0
             for index, project in enumerate(ordered, 1):
-                self._sidebar_item(project.name, project.id)
+                title = project.display_name
+                if counts[title.casefold()] > 1 and project.short_name:
+                    title += " · " + project.name
+                self._sidebar_item(title, project.id, _project_hint(project))
                 if project.id == project_id:
                     row = index
             self.sidebar.setCurrentRow(row)
         self._render(task_id=task_id)
 
-    def _sidebar_item(self, title, key):
+    def _sidebar_item(self, title, key, hint=""):
         item = QListWidgetItem(title)
         item.setData(Qt.UserRole, key)
         item.setSizeHint(QSize(0, max(36, self.fontMetrics().height()+10)))
-        item.setToolTip(escape(title))
+        item.setToolTip(escape(hint or title))
         self.sidebar.addItem(item)
 
     def _scope_changed(self):
         self._clear_filters()
         self._render()
 
-    def _clear_filters(self, state=0):
+    def _clear_filters(self, state=0, *, all_projects=False):
+        if all_projects:
+            with QSignalBlocker(self.project_search):
+                self.project_search.clear()
         with QSignalBlocker(self.search), QSignalBlocker(self.state):
             self.search.clear()
             self.state.setCurrentIndex(state)
 
     def reset(self):
-        self._scope_changed()
+        self._clear_filters(all_projects=True)
+        self._populate(self.project.id if self.project else "")
 
     def show_deadlines(self):
         with QSignalBlocker(self.archive_filter):
             self.archive_filter.setCurrentIndex(0)
-        self._clear_filters(5)
+        self._clear_filters(5, all_projects=True)
         self._populate("")
 
     def _scope(self):
         if self.project:
             return [self.project]
-        return [p for p in self.projects.values() if p.archived == self.archived]
+        return list(self.filtered_projects)
 
     def _selected(self):
         rows = self.table.selectionModel().selectedRows()
@@ -282,9 +319,9 @@ class ProjectPage(QWidget):
         project = self.project
         scope = self._scope()
         ids = {p.id for p in scope}
-        self.heading.setText(project.name if project else tr(f"任务总览 · {len(scope)} 个项目",
+        self.heading.setText(project.display_name if project else tr(f"任务总览 · {len(scope)} 个项目",
                                         f"Task overview · Projects ({len(scope)})"))
-        self.heading.setToolTip(escape(self.heading.text()))
+        self.heading.setToolTip(escape(_project_hint(project) if project else self.heading.text()))
         self.manage.setVisible(bool(project))
         self.folder.setVisible(bool(project and project.folder))
         self.copy_folder.setEnabled(bool(project and project.folder))
@@ -292,6 +329,12 @@ class ProjectPage(QWidget):
         self.edit_project.setEnabled(not self.archived)
         self.report.setVisible(bool(project))
         self.report.setEnabled(bool(project and project.tag))
+        self.funding.setVisible(bool(project))
+        self.funding.setEnabled(bool(project and project.number))
+        self.funding.setToolTip(tr(f"按资助号 {escape(project.number)} 查找论文和专利",
+                                   f"Find papers and patents for grant {escape(project.number)}")
+                                if project and project.number else
+                                tr("编辑项目并填写项目编号即可查询。", "Enter the project number in Edit project."))
         self.calendar.setEnabled(bool(scope) and not self.archived)
         self.add_task.setEnabled(bool(scope) and not self.archived)
         self.batch.setEnabled(self.add_task.isEnabled())
@@ -299,6 +342,8 @@ class ProjectPage(QWidget):
             papers, patents, software = self.counts.get(project.tag, (0, 0, 0))
             text = tr(f"论文 {papers}  ·  专利 {patents}  ·  软著 {software}    #{project.tag}",
                       f"Papers {papers}  ·  Patents {patents}  ·  Software {software}    #{project.tag}")
+        elif project and project.number:
+            text = tr(f"可按资助号 {project.number} 查询论文和专利。", f"Find papers and patents for grant {project.number}.")
         elif project:
             text = tr("编辑项目并关联标签，即可统计项目成果。", "Edit the project and choose a tag to count its outputs.")
         else:
@@ -327,7 +372,7 @@ class ProjectPage(QWidget):
         rows = []
         for task in groups[status]:
             parent = self.projects[task.project_id]
-            details = f"{task.title} {task.owner} {task.notes} {parent.name} {parent.number} {task.due}"
+            details = f"{task.title} {task.owner} {task.notes} {parent.name} {parent.short_name} {parent.number} {task.due}"
             if all(word in details.casefold() for word in words):
                 rows.append(task)
         if status == 4:
@@ -344,11 +389,12 @@ class ProjectPage(QWidget):
             self.rows = rows
             self.table.setRowCount(len(rows))
             for row, task in enumerate(rows):
-                values = (task.title, self.projects[task.project_id].name, task.owner or "—",
+                parent = self.projects[task.project_id]
+                values = (task.title, parent.display_name, task.owner or "—",
                           task.due or "—", _status(task, self.today))
                 for col, value in enumerate(values):
                     item = QTableWidgetItem(value)
-                    item.setToolTip(escape(value))
+                    item.setToolTip(escape(_project_hint(parent) if col == 1 else value))
                     if col == 4 and task.id in urgent:
                         font = item.font()
                         font.setBold(True)
@@ -360,7 +406,9 @@ class ProjectPage(QWidget):
                     self.table.selectRow(row)
         self.table.setVisible(bool(rows))
         self.empty.setVisible(not rows)
-        if not scope:
+        if not scope and self.project_search.text().strip():
+            message = tr("没有匹配的项目，请修改或清空左侧搜索。", "No matching projects. Change or clear the project search.")
+        elif not scope:
             message = tr("暂无归档项目", "No archived projects") if self.archived else tr(
                 "点击左下角「新建项目」开始，或从常用文件夹右键创建。",
                 "Click “New project” or right-click a folder in Favorite Folders.")
@@ -406,7 +454,7 @@ class ProjectPage(QWidget):
             if dialog.saved:
                 with QSignalBlocker(self.archive_filter):
                     self.archive_filter.setCurrentIndex(0)
-                self._clear_filters()
+                self._clear_filters(all_projects=True)
                 self._load(dialog.saved.id)
         finally:
             dialog.deleteLater()
@@ -432,7 +480,7 @@ class ProjectPage(QWidget):
             return
         with QSignalBlocker(self.archive_filter):
             self.archive_filter.setCurrentIndex(int(saved.archived))
-        self._clear_filters()
+        self._clear_filters(all_projects=True)
         self._load(saved.id)
 
     def _copy_folder(self):
@@ -457,11 +505,12 @@ class ProjectPage(QWidget):
         if not scope:
             return
         if len(scope) > 1:
-            names = sorted(p.name for p in scope)
+            names = [f"{index}. {p.short_name} · {p.name}" if p.short_name else f"{index}. {p.name}"
+                     for index, p in enumerate(scope, 1)]
             name, ok = QInputDialog.getItem(self, tr("新增待办", "Add task"), tr("所属项目", "Project"), names, 0, False)
             if not ok:
                 return
-            project = next(p for p in scope if p.name == name)
+            project = scope[names.index(name)]
         else:
             project = scope[0]
         if batch:
@@ -529,6 +578,10 @@ class ProjectPage(QWidget):
     def _report(self):
         if self.project and self.project.tag:
             self.report_requested.emit(self.project)
+
+    def _funding(self):
+        if self.project and self.project.number:
+            self.funding_requested.emit(self.project.number)
 
     def _calendar(self):
         from ui.project_calendar import ProjectCalendar

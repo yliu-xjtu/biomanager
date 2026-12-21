@@ -318,7 +318,8 @@ class Database:
                 AND NOT EXISTS (SELECT 1 FROM papers WHERE id = 0)
             """, (pdf_file_id,))
 
-    def save_import(self, pdf, *, paper_id=None, fields=None, replace_path=None, created=None) -> int:
+    def save_import(self, pdf, *, paper_id=None, fields=None, replace_path=None, created=None,
+                    funding_hits=None, trusted_funding=True) -> int:
         """一并保存文献和附件。网络解析及文件读取在进入事务前完成。"""
         with self.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -358,6 +359,9 @@ class Database:
                         AND pdf_file_id = (SELECT id FROM pdf_files WHERE path = ?)
                     """, (paper_id, replace_path))
                 self.link_paper_pdf(paper_id, pdf_id, connection=conn)
+                if funding_hits is not None and not pdf.get("parse_error"):
+                    from db.funding import record_evidence
+                    record_evidence(conn, paper_id, "pdf", pdf["sha256"], funding_hits, trusted=trusted_funding)
             return paper_id
 
     def unlink_paper_pdfs(self, paper_id: int):

@@ -44,7 +44,7 @@ def _generation(conn):
     # First use of optional tables is expected and must not invalidate another open tab.
     version = conn.execute("PRAGMA schema_version").fetchone()[0]
     optional = conn.execute("""SELECT count(*) FROM sqlite_master WHERE type = 'table'
-        AND name IN ('advanced_data', 'research_projects', 'project_tasks')""").fetchone()[0]
+        AND name IN ('advanced_data', 'research_projects', 'project_tasks', 'project_short_names')""").fetchone()[0]
     return version - optional
 
 

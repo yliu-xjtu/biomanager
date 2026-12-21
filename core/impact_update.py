@@ -1,4 +1,4 @@
-"""导入单一 JIF 年度表，按明确刊名精确匹配，写入前备份。"""
+"""按明确刊名匹配单个年度的 JIF，写入前备份。"""
 import csv
 import io
 import re
@@ -23,7 +23,9 @@ ANNUAL = "本机导入年度表"
 HISTORICAL = "内置历史参考（年度未核实）"
 JCR = "Clarivate Journals API"
 REFERENCE = "impact_factor（第三方参考）"
+PACKAGE = "impact_factor（PyPI）"
 _CACHES = {ANNUAL: "journal_impact_catalog.json", JCR: "journal_impact_jcr.json",
+           PACKAGE: "journal_impact_package.json",
            REFERENCE: "journal_impact_reference.json"}
 _LIMIT = 16 * 1024 * 1024
 
@@ -123,8 +125,14 @@ class Catalog:
     year: int
     factors: dict[str, float]
     source: str = ANNUAL
+    wheel_hash: str = ""
+    checked_at: int = 0
 
     def __post_init__(self):
+        if self.source == PACKAGE and (
+                not isinstance(self.wheel_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", self.wheel_hash)
+                or type(self.checked_at) is not int):
+            raise ValueError(tr("影响因子缓存无效。", "Invalid impact factor cache."))
         if _year(self.year) != self.year or not isinstance(self.factors, dict) or not self.factors:
             raise ValueError(tr("本机年度表无效，请重新导入。", "Invalid local table. Import it again."))
         if self.source not in _CACHES or not all(
@@ -133,8 +141,10 @@ class Catalog:
             raise ValueError(tr("本机年度表无效，请重新导入。", "Invalid local table. Import it again."))
 
     def save(self):
-        settings._write_file(settings.config_dir() / _CACHES[self.source],
-                             {"year": self.year, "factors": self.factors})
+        data = {"year": self.year, "factors": self.factors}
+        if self.source == PACKAGE:
+            data.update(wheel_hash=self.wheel_hash, checked_at=self.checked_at)
+        settings._write_file(settings.config_dir() / _CACHES[self.source], data)
 
     @classmethod
     def load(cls, source=ANNUAL):
@@ -142,12 +152,14 @@ class Catalog:
             data = settings._read_file(settings.config_dir() / _CACHES[source])
         except FileNotFoundError:
             return None
-        return cls(data.get("year"), data.get("factors"), source)
+        return cls(data.get("year"), data.get("factors"), source,
+                   data.get("wheel_hash", ""), data.get("checked_at", 0))
 
 
 def source_label(source):
     return {ANNUAL: tr(ANNUAL, "Imported annual table"),
             HISTORICAL: tr(HISTORICAL, "Built-in reference (year unverified)"),
+            PACKAGE: tr("impact_factor（PyPI 第三方数据）", "impact_factor (third-party, PyPI)"),
             REFERENCE: tr(REFERENCE, "impact_factor (third-party reference)")}.get(source, source)
 
 
@@ -239,8 +251,11 @@ def proposed(paper, catalog, replace_existing=False):
         verify_source = replace_existing and catalog.source == JCR and paper.get("impact_factor_source") != JCR
         if old_year == catalog.year and current == value and not verify_source:
             return None
-        if not replace_existing and not (old_year and old_year < catalog.year
-                                         and paper.get("impact_factor_source") in _CACHES):
+        previous = paper.get("impact_factor_source")
+        # Old built-in values are explicitly marked. Unmarked legacy values may be manual.
+        refresh_package = catalog.source == PACKAGE and previous in (HISTORICAL, PACKAGE)
+        if not replace_existing and not refresh_package and not (
+                old_year and old_year < catalog.year and previous in _CACHES):
             return None
     return value, catalog.year, catalog.source
 

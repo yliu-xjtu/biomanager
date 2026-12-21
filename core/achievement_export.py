@@ -92,11 +92,16 @@ def _sheet(book, fmt, name, columns, title, note, summary=False):
     return sheet
 
 
-def _details(book, fmt, kind, items):
+def _details(book, fmt, kind, items, basis):
     name = _NAMES[kind]
-    fields = (("序号", "", 9), *_FIELDS[kind], ("标签", "tag_names", 20))
+    extra = (("标签", "tag_names", 20),)
+    if items and "funding_numbers" in items[0]:
+        extra = (("查询项目号", "query_number", 20), ("项目名称", "project_name", 30),
+                 ("资助号（登记顺序）", "funding_numbers", 32), ("资助位次", "funding_position", 13),
+                 ("来源", "funding_source", 16), ("待核对", "needs_review", 12))
+    fields = (("序号", "", 9), *_FIELDS[kind], *extra)
     sheet = _sheet(book, fmt, name, [(label, width) for label, _, width in fields],
-                   f"{name}成果清单", f"共 {len(items)} 项    ·    {_BASIS[kind]}统计")
+                   f"{name}成果清单", f"共 {len(items)} 项    ·    {basis[kind]}统计")
     if items:
         sheet.autofilter(2, 0, len(items) + 2, len(fields) - 1)
     for number, item in enumerate(items, 1):
@@ -135,9 +140,10 @@ def report_year(tab, item) -> int:
     return year_value(item.get(_DATES[tab]))
 
 
-def annual_counts(groups) -> list[tuple]:
+def annual_counts(groups, *, by_application=False) -> list[tuple]:
     """按传入类别顺序返回年份、各类数量、合计。年份降序，未知年份排在最后。"""
-    counts = [Counter(report_year(tab, item) for item in items) for tab, items in groups.items()]
+    counts = [Counter(year_value(item.get("application_date")) if by_application and tab == 1
+                      else report_year(tab, item) for item in items) for tab, items in groups.items()]
     rows = []
     for year in sorted(set().union(*counts), reverse=True):
         values = [count[year] for count in counts]
@@ -145,12 +151,12 @@ def annual_counts(groups) -> list[tuple]:
     return rows
 
 
-def _summary(book, fmt, groups):
+def _summary(book, fmt, groups, basis, by_application):
     total = sum(len(items) for items in groups.values())
     columns = [("年份", 17), *((_NAMES[k], 16) for k in groups), ("合计", 16)]
     sheet = _sheet(book, fmt, "年度汇总", columns, f"科研成果年度汇总    ·    共 {total} 项",
-                   "，".join(_BASIS[k] for k in groups) + "。", summary=True)
-    years = annual_counts(groups)
+                   "，".join(basis[k] for k in groups) + "。", summary=True)
+    years = annual_counts(groups, by_application=by_application)
     for i, (year, *values) in enumerate(years):
         sheet.set_row(i + 3, 25)
         sheet.write_row(i + 3, 0, [year or "年份未注明", *values], fmt["body"][i % 2][1])
@@ -166,7 +172,7 @@ def _stamp(path):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
 
 
-def write_achievements(path, groups) -> None:
+def write_achievements(path, groups, *, by_application=False) -> None:
     """为选中的类别生成静态工作簿。全部写入成功后才替换目标文件。"""
     target = Path(path)
     if not groups or groups.keys() - {0, 1, 2} or not any(groups.values()):
@@ -190,11 +196,12 @@ def write_achievements(path, groups) -> None:
         temporary = Path(folder) / "export.xlsx"
         try:
             with Workbook(temporary, options) as book:
+                basis = (_BASIS[0], "专利按申请日期", _BASIS[2]) if by_application else _BASIS
                 fmt = _formats(book)
                 if len(groups) > 1:
-                    _summary(book, fmt, groups)
+                    _summary(book, fmt, groups, basis, by_application)
                 for kind, items in groups.items():
-                    _details(book, fmt, kind, items)
+                    _details(book, fmt, kind, items, basis)
         except XlsxFileError as exc:
             raise OSError("无法生成 Excel 文件，请检查目录权限及可用空间。") from exc
         if target.is_symlink() or _stamp(target) != original:

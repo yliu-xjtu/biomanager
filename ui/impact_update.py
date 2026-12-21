@@ -2,7 +2,9 @@
 import sqlite3
 from collections import Counter
 from datetime import date
+from threading import Event
 
+from PySide6.QtCore import QObject, Qt, QThreadPool, Signal, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -13,6 +15,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -21,10 +24,11 @@ from PySide6.QtWidgets import (
 )
 
 from core.i18n import tr
+from core.impact_package import fetch_catalog, needs_check
 from core.impact_update import (
     ANNUAL,
-    HISTORICAL,
     JCR,
+    PACKAGE,
     REFERENCE,
     Catalog,
     YearRequired,
@@ -40,6 +44,25 @@ from ui.jcr import JcrDialog
 from ui.library_view import selected_rows
 
 
+class _PackageUpdate(QObject):
+    completed = Signal(object)
+
+    def __init__(self, cached):
+        super().__init__()
+        self.cached = cached
+        self.cancelled = Event()
+
+    def run(self):
+        try:
+            result = fetch_catalog(self.cached, self.cancelled)
+        except Exception:
+            # Invalid/changed releases and connection failures leave the cache intact.
+            # Never surface raw network exceptions containing proxy credentials.
+            result = None
+        if not self.cancelled.is_set():
+            self.completed.emit(result)
+
+
 class ImpactDialog(QDialog):
     def __init__(self, window, batch, scope):
         super().__init__(window)
@@ -53,27 +76,32 @@ class ImpactDialog(QDialog):
         box.addWidget(caption)
         sources = QHBoxLayout()
         self.source = QComboBox()
-        self.source.addItem(source_label(HISTORICAL))
+        self.source.addItem(tr("impact_factor · 暂无缓存", "impact_factor · not cached"))
         sources.addWidget(self.source, 1)
-        choose = QPushButton(tr("导入年度表…", "Import JIF file…"))
-        choose.clicked.connect(self._import)
-        sources.addWidget(choose)
         self.names = journal_names(batch.papers)
-        online = QPushButton(tr("查询 Clarivate…", "Clarivate lookup…"))
-        online.setEnabled(bool(self.names))
-        online.clicked.connect(self._query)
-        sources.addWidget(online)
+        self.job = None
+        self.started = False
+        self.check = QPushButton(tr("检查更新", "Check for updates"))
+        self.check.setEnabled(bool(self.names))
+        self.check.clicked.connect(self._check)
+        sources.addWidget(self.check)
+        self.other = QPushButton(tr("其他来源", "Other sources"))
+        menu = QMenu(self.other)
+        menu.addAction(tr("查询 Clarivate…", "Clarivate lookup…"), self._query).setEnabled(bool(self.names))
+        menu.addAction(tr("导入年度表…", "Import JIF file…"), self._import)
+        self.other.setMenu(menu)
+        sources.addWidget(self.other)
         box.addLayout(sources)
         help_text = QLabel(tr(
-            "可用机构导出的 JCR 年度表（CSV 或 XLSX 首张表，需含刊名和 JIF），或导入第三方 <a href=\"https://github.com/suqingdong/impact_factor\">impact_factor</a> 的 .sqlite3 文件。"
-            "联网查询需 Journals API 订阅。各来源分别缓存最近一次导入的年度，各文献库共用。",
-            "Use a JCR export (CSV or first XLSX sheet with Journal name and JIF), or a third-party "
-            '<a href="https://github.com/suqingdong/impact_factor">impact_factor</a> .sqlite3 file. '
-            "Online lookup requires a Journals API subscription. "
-            "Each source caches its last imported year across libraries."))
-        help_text.setOpenExternalLinks(True)
+            "自动从 PyPI 获取 impact_factor 的最新数据，按指标年度显示。只下载数据包，刊名和论文留在本机。",
+            "Downloads the latest impact_factor package from PyPI and shows the metric year. "
+            "Journal names and papers stay on this device."))
         help_text.setWordWrap(True)
         box.addWidget(help_text)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        box.addWidget(self.status)
         self.replace = QCheckBox(tr("同时替换同年不同值、手填或年份不明的已有值", "Also replace same-year, manual and undated values"))
         self.replace.toggled.connect(self._refresh)
         box.addWidget(self.replace)
@@ -99,27 +127,85 @@ class ImpactDialog(QDialog):
         box.addLayout(actions)
         self.source.currentIndexChanged.connect(self._refresh)
         saved = []
-        for source in (ANNUAL, JCR, REFERENCE):
+        for source in (ANNUAL, JCR, REFERENCE, PACKAGE):
             try:
                 catalog = Catalog.load(source)
             except (OSError, ValueError, RecursionError):
-                help_text.setText(help_text.text() + tr(f" 无法读取“{source_label(source)}”缓存，请重新导入或查询。",
-                                                        f" Unreadable {source_label(source)} cache. Import or query again."))
+                if source != PACKAGE:
+                    help_text.setText(help_text.text() + tr(f" 无法读取“{source_label(source)}”缓存。",
+                                                            f" Unreadable {source_label(source)} cache."))
                 continue
             if catalog:
                 saved.append(catalog)
-        for catalog in sorted(saved, key=lambda c: (c.source != REFERENCE, c.year, c.source == JCR)):
+        for catalog in sorted(saved, key=lambda c: (c.source == PACKAGE, c.source != REFERENCE, c.year, c.source == JCR)):
             self._select(catalog)
         self._refresh()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.started and self.names:
+            self.started = True
+            self.source.setCurrentIndex(0)
+            if needs_check(self.source.itemData(0)):
+                self._check()
+
+    def _check(self):
+        if self.job or not self.names:
+            return
+        self.job = _PackageUpdate(self.source.itemData(0))
+        self.source.setCurrentIndex(0)
+        self.replace.setChecked(False)
+        for widget in (self.check, self.source, self.other, self.replace, self.submit):
+            widget.setEnabled(False)
+        self.status.setText(tr("正在检查 impact_factor 更新…", "Checking for impact_factor updates…"))
+        self.job.completed.connect(self._finish_check, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(self.job.run)
+
+    @Slot(object)
+    def _finish_check(self, catalog):
+        if not self.job:
+            return
+        self.job = None
+        for widget in (self.check, self.source, self.other, self.replace):
+            widget.setEnabled(True)
+        if catalog:
+            self._select(catalog)
+            try:
+                catalog.save()
+                self.status.setText(tr(f"已获取最新数据 · {catalog.year} 年影响因子",
+                                       f"Latest data available · {catalog.year} JIF"))
+            except OSError:
+                self.status.setText(tr("本次可用，缓存写入失败。", "Available for this session. Could not save cache."))
+        elif self.source.itemData(0):
+            year = self.source.itemData(0).year
+            self.status.setText(tr(f"暂时无法获取最新数据，沿用 {year} 年缓存。",
+                                   f"Could not check for updates. Using the {year} cache."))
+        else:
+            self.status.setText(tr("未能下载或验证数据，请检查网络或代理设置后重试。",
+                                   "Could not download or verify the data. Check your connection or proxy and retry."))
+        self._refresh()
+
+    def done(self, result):
+        if self.job:
+            self.job.cancelled.set()
+            self.job = None
+        super().done(result)
+
     def _select(self, catalog):
+        count = len(catalog.factors)
+        title = f"{source_label(catalog.source)} · {catalog.year} JIF · " + tr(
+            f"{count} 种期刊", "1 journal" if count == 1 else f"{count} journals")
+        if catalog.source == PACKAGE:
+            self.source.setItemText(0, title)
+            self.source.setItemData(0, catalog)
+            self.source.setCurrentIndex(0)
+            self._refresh()
+            return
         for index in range(1, self.source.count()):
             if self.source.itemData(index).source == catalog.source:
                 self.source.removeItem(index)
                 break
-        count = len(catalog.factors)
-        self.source.addItem(f"{source_label(catalog.source)} · {catalog.year} JIF · "
-                            + tr(f"{count} 种期刊", "1 journal" if count == 1 else f"{count} journals"), catalog)
+        self.source.addItem(title, catalog)
         self.source.setCurrentIndex(self.source.count() - 1)
         self._refresh()
 
@@ -174,9 +260,17 @@ class ImpactDialog(QDialog):
 
     def _refresh(self, *_):
         catalog = self.source.currentData()
+        self.status.setVisible(self.source.currentIndex() == 0)
         self.replace.setVisible(bool(catalog and catalog.source != REFERENCE))
         if self.sender() is self.source:
             self.replace.setChecked(False)
+        if not catalog:
+            self.table.setRowCount(0)
+            self.count = 0
+            self.submit.setEnabled(False)
+            self.submit.setText(tr("一键更新", "Update papers"))
+            self.message.setText("" if self.names else tr("没有可匹配的期刊论文。", "No eligible journal articles."))
+            return
         changes = Counter()
         skipped = Counter()
         for paper in self.batch.papers:
@@ -199,8 +293,9 @@ class ImpactDialog(QDialog):
                 item.setToolTip(str(value))
                 self.table.setItem(row, column, item)
         self.count = sum(changes.values())
-        if not catalog:
-            tip = tr("内置历史参考仅补空。", "Built-in values only fill blanks.")
+        if catalog.source == PACKAGE:
+            tip = tr("补空并更新旧指标。默认保留手填值，始终保留较新年度。",
+                     "Fills blanks and refreshes older metrics. Manual values are kept by default. Newer years are always kept.")
         elif catalog.source == REFERENCE:
             tip = tr("第三方数据未经官方核实，仅补空。", "Unverified third-party values only fill blanks.")
         else:
@@ -210,7 +305,7 @@ class ImpactDialog(QDialog):
         self.message.setText(tip + tr("写入前自动备份。", " A backup is created before writing.")
                              + (f"\n{summary}" if summary else ""))
         self.submit.setText(tr(f"一键更新 {self.count} 篇", f"Update papers ({self.count})"))
-        self.submit.setEnabled(bool(self.count))
+        self.submit.setEnabled(bool(self.count) and self.job is None)
 
 
 def update_impact_factors(window, papers=None):
@@ -242,6 +337,8 @@ def update_impact_factors(window, papers=None):
         if dialog.exec() != QDialog.Accepted:
             return
         table = dialog.source.currentData()
+        if not table or dialog.job:
+            return
         replace = dialog.replace.isChecked()
         backup = apply_updates(window.db, batch, table, replace)
         if current and current["id"] in ids and panel.current_paper is current and proposed(current, table, replace):

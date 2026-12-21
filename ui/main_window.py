@@ -536,6 +536,7 @@ class MainWindow(QMainWindow):
         tools_menu = menubar.addMenu(tr("工具", 'Tools'))
         self.smart_action = tools_menu.addAction(tr("题录核对…", 'Review Metadata…'), self._smart_review)
         self.publication_action = tools_menu.addAction(tr("检查出版信息更新…", 'Check for Publication Updates…'), self._check_publications)
+        self.funding_action = tools_menu.addAction(tr("项目资助与成果…", "Funding and research outputs…"), self._funding)
         self.impact_action = tools_menu.addAction(tr("更新影响因子…", 'Update Impact Factors…'), self._update_impact)
         self.format_action = tools_menu.addAction(tr("规范作者和出版物…", 'Normalize Authors and Publications…'), self._review_paper_names)
         tools_menu.addSeparator()
@@ -873,6 +874,7 @@ class MainWindow(QMainWindow):
             page = self.project_page = ProjectPage(self.tab_widget)
             page.deadlines.connect(self._update_deadlines)
             page.report_requested.connect(lambda project: self._report(project=project))
+            page.funding_requested.connect(self._funding)
             after = self.directions_page or self.ideas_page
             index = self.tab_widget.indexOf(after) if after else -1
             self.tab_widget.insertTab(index, page, tr("项目台账", 'Projects'))
@@ -1107,6 +1109,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def refresh_table(self):
         self._refresh_list(0)
+        self._funding_count()
 
     def refresh_patents(self):
         self._refresh_list(1)
@@ -1411,6 +1414,8 @@ class MainWindow(QMainWindow):
                  f"{state}. Added or updated {counts[0]} paper attachments, {counts[1]} patents and {counts[2]} software records")
         if worker.skipped:
             msg += tr(f"，跳过 {worker.skipped} 项", f", skipped {worker.skipped}")
+        if counts[0] and (pending := self._funding_count()):
+            msg += tr(f"  ·  工具 → 项目资助与成果有 {pending} 篇待核对", f"  ·  Funding to review in Tools · {pending}")
         session = worker.session
         if session.options.enabled and (any(counts[:2]) or any(session.calls.values())):
             msg += "  ·  " + session.summary()
@@ -1859,6 +1864,51 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(tr("已更新作者显示格式，原始署名和引用格式保持不变。",
                                         'Name display updated. Original names and citations are unchanged.'))
 
+    def _funding_count(self):
+        if not self.db or not hasattr(self, "funding_action"):
+            return 0
+        from db.maintenance import read_snapshot
+        try:
+            with read_snapshot(self.db) as conn:
+                count = conn.execute("SELECT COUNT(DISTINCT paper_id) FROM funding_evidence WHERE pending=1").fetchone()[0]
+        except (OSError, sqlite3.Error):
+            return 0
+        title = tr("项目资助与成果", "Funding and research outputs")
+        self.funding_action.setText(title + (tr(f"（{count} 待核对）", f" ({count} to review)") if count else "") + "…")
+        return count
+
+    def _funding(self, number=""):
+        from ui.funding import FundingDialog
+        if not self.db or self._library_busy():
+            return
+        try:
+            dialog = FundingDialog(self, self.db, number)
+            dialog.exec()
+            dialog.deleteLater()
+            self._funding_count()
+        except (OSError, ValueError, sqlite3.Error):
+            QMessageBox.warning(self, tr("资助号", "Funding"),
+                                tr("无法读取资助信息，请检查文献库。", "Cannot read funding. Check the library."))
+
+    def _edit_funding(self, kind, rows):
+        from db.funding import funding_records
+        from ui.funding import edit_funding, projects_for_lookup
+        if not self.db or self._library_busy():
+            return
+        try:
+            key = "doi" if kind == "paper" else "patent_number"
+            expected = {(r["id"], r.get("title") or "", r.get(key) or "") for r in rows}
+            records = [r for r in funding_records(self.db)
+                       if r.kind == kind and (r.id, r.title, r.identifier) in expected]
+            if len(records) != len(rows):
+                self.statusBar().showMessage(tr("列表已变化，请刷新后重新选择。", "List changed. Refresh and select again."))
+                return
+            if edit_funding(self, self.db, records, projects_for_lookup(self.db)):
+                self._funding_count()
+                self.statusBar().showMessage(tr("已保存资助号。", "Funding saved."))
+        except (OSError, ValueError, sqlite3.Error):
+            QMessageBox.warning(self, tr("资助号", "Funding"), tr("无法读取记录，请刷新后重试。", "Cannot read records. Refresh and retry."))
+
     def _update_impact(self, *, papers=None):
         if self.tab_widget.currentIndex() == 0 and self.db and not self._library_busy():
             from ui.impact_update import update_impact_factors
@@ -2067,12 +2117,18 @@ class MainWindow(QMainWindow):
                                 (tr("PDF 文件", 'PDF File'), "pdf_copy")):
                 copies.addAction(label, lambda checked=False, key=mode: self._export(key))
         menu.addAction(tr("批量标签…", 'Edit Tags in Bulk…'), self._batch_tags)
+        if item_type in ("paper", "patent"):
+            rows = selected_rows(table_view)
+            if len(rows) == 1 or item_type == "patent":
+                action = tr("编辑资助号…", "Edit funding…") if len(rows) == 1 else tr("批量登记资助号…", "Register grants in bulk…")
+                menu.addAction(action, lambda: self._edit_funding(item_type, rows))
         if self.project_page:
             projects = [p for p in self.project_page.projects.values() if p.tag and not p.archived]
             if projects:
                 link = menu.addMenu(tr("关联项目成果", 'Link to Project'))
-                for project in sorted(projects, key=lambda p: p.name.casefold()):
-                    link.addAction(project.name.replace("&", "&&"),
+                for project in sorted(projects, key=lambda p: p.display_name.casefold()):
+                    label = f"{project.short_name} · {project.name}" if project.short_name else project.name
+                    link.addAction(label.replace("&", "&&"),
                                    lambda checked=False, p=project: self._batch_tags(project=p))
         menu.addAction(tr("成果清单…", 'Output list…'), self._report)
         if item_type == "paper":

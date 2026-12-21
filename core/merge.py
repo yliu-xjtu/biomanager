@@ -6,6 +6,7 @@ from core.doi import normalize_doi
 from core.duplicates import DuplicatePair, pair_for_ids
 from core.i18n import tr
 from core.names import same_authors
+from db.funding import FundingRecord, merge_funding, paper_funding
 from db.maintenance import (
     LibraryFile,
     library_file,
@@ -25,6 +26,7 @@ FIELDS = {
 
 @dataclass(frozen=True)
 class PaperLinks:
+    funding: FundingRecord
     tags: tuple[tuple[int, str], ...]         # (id, name)
     files: tuple[tuple[int, str, str], ...]  # (id, path, sha256)
 
@@ -69,7 +71,7 @@ def _links(conn, paper_id):
     """, (paper_id,))))
     if any(name is None for _, name in tags) or any(path is None for _, path, _ in files):
         raise ValueError(tr("记录含有指向不存在数据的关联，请先检查数据库。", "This record contains broken links. Check the database first."))
-    return PaperLinks(tags, files)
+    return PaperLinks(paper_funding(conn, paper_id), tags, files)
 
 
 def _compare(conn, library, pair):
@@ -146,7 +148,9 @@ def apply_merge(db, comparison: Comparison, keep_id: int, choices: dict[str, int
         values = merged_fields(current, keep_id, choices)
         a, b = current.pair.left["id"], current.pair.right["id"]
         remove_id = b if keep_id == a else a
+        funding = {a: current.left_links.funding, b: current.right_links.funding}
         backup = safety_backup(db, "merge")
+        merge_funding(conn, funding[keep_id], funding[remove_id])
         for table, key in (("paper_tags", "tag_id"), ("paper_files", "pdf_file_id")):
             conn.execute(f"""
                 INSERT OR IGNORE INTO {table} (paper_id, {key})

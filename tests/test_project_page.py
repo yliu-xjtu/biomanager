@@ -114,6 +114,54 @@ class ProjectPageTests(unittest.TestCase):
         self.assertFalse(p.report.isEnabled())
         self.assertFalse(p.folder.isVisible())
 
+    def test_short_name_search_matches_even_projects_without_tasks_or_tags(self):
+        p = self.page
+        project = self.store.save_project(Project(name="新方向长期计划", short_name="Grid AI", number="AB-003"))
+        p.reload()
+        requested = []
+        p.funding_requested.connect(requested.append)
+        for query in ("grid", "长期", "ab-003", "AI 新方"):
+            p.project_search.setText(query)
+            self.assertEqual(p.project, project)
+            self.assertEqual(p.sidebar.currentItem().text(), project.short_name)
+            self.assertIn(project.name, p.sidebar.currentItem().toolTip())
+            self.assertEqual(p.heading.text(), project.short_name)
+            self.assertIn(project.number, p.heading.toolTip())
+            self.assertFalse(p.report.isEnabled())
+            self.assertTrue(p.funding.isVisible() and p.funding.isEnabled())
+            self.assertEqual(p.rows, [])
+        p.funding.click()
+        self.assertEqual(requested, [project.number])
+        p.project_search.setText("缺失")
+        self.assertFalse(p.add_task.isEnabled())
+        self.assertFalse(p.calendar.isEnabled())
+        self.assertIn("没有匹配的项目", p.empty.text())
+        p.reset()
+        self.assertEqual(p.sidebar.count(), 4)
+        self.select_project(self.b)
+        self.assertFalse(p.funding.isEnabled())
+        p.funding.click()
+        self.assertEqual(requested, [project.number])
+
+    def test_duplicate_short_names_remain_distinct_and_searchable_in_task_overview(self):
+        p = self.page
+        for project in (self.a, self.b):
+            self.store.save_project(replace(project, short_name="CPS"), project)
+        p.reload()
+        p.project_search.setText("cps")
+        self.assertIsNone(p.project)
+        self.assertIn(self.a.name, p.sidebar.item(1).text())
+        self.assertIn(self.b.name, p.sidebar.item(2).text())
+        p.search.setText("Cps 李老师")
+        self.assertEqual(p.rows, [self.due])
+        self.assertEqual(p.table.item(0, 1).text(), "CPS")
+        self.assertIn(self.a.name, p.table.item(0, 1).toolTip())
+        p.project_search.setText("p-001")
+        self.assertEqual(p.project.id, self.a.id)
+        p.show_deadlines()
+        self.assertFalse(p.project_search.text())
+        self.assertEqual(p.rows, [self.late, self.due, self.soon])
+
     def test_complete_reopen_cancel_and_confirm_removal(self):
         p = self.page
         p.table.selectRow(p.rows.index(self.due))

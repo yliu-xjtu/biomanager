@@ -274,7 +274,11 @@ def _update_pdf_path(conn, plan):
 
 
 def apply_relink(db, plan: RelinkPlan) -> Path:
+    from core.funding_check import read_grants
+    from db.funding import record_evidence
+
     item = plan.item
+    hits = read_grants(plan.new_path, plan.sha256) if item.kind == "paper" and not plan.match else None
     with maintenance_transaction(db) as conn:
         if _prepare(conn, db, item, plan.new_path) != plan:
             raise ValueError(tr("条目、关联关系或所选文件已变更，请重新检查。", "The record, link or selected file changed. Check again."))
@@ -295,6 +299,9 @@ def apply_relink(db, plan: RelinkPlan) -> Path:
         elif item.kind == "paper":
             _update_pdf_path(conn, plan)
             if not plan.match:
+                if hits is not None:
+                    for pid in plan.affected_ids:
+                        record_evidence(conn, pid, "pdf", plan.sha256, hits, trusted=False)
                 conn.execute("DELETE FROM pdf_fulltext WHERE pdf_file_id = ?", (item.file_id,))
                 conn.execute("""
                     UPDATE OR ABORT pdf_files SET parse_status = 'needs_review', parse_error = NULL WHERE id = ?

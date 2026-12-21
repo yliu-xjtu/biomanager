@@ -734,7 +734,9 @@ class AddPaperDialog(QDialog):
                 publication_type=paper_data.get('publication_type', 'other'),
                 confidence=100, source='manual',
             )
-            paper_id = self.db.save_import(pdf, fields=fields)
+            from core.funding_check import read_grants
+            hits = read_grants(pdf_path, pdf["sha256"]) if pdf else None
+            paper_id = self.db.save_import(pdf, fields=fields, funding_hits=hits)
             paper_data['id'] = paper_id
             self.paper_added.emit(paper_data)
             

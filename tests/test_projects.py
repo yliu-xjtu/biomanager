@@ -173,6 +173,7 @@ class ProjectStoreTests(unittest.TestCase):
 
     def test_restore_and_rebuild_include_records_and_invalidate_previous_store(self):
         p, t = self.pair()
+        p = self.store.save_project(replace(p, short_name="年度 A"), p)
         for extension in (".db", ".sql"):
             path = self.root / ("backup" + extension)
             save_backup(self.db, path)
@@ -188,6 +189,41 @@ class ProjectStoreTests(unittest.TestCase):
         self.assertEqual(ProjectStore(self.db).snapshot(), ([], []))
         restore_backup(self.db, previous)
         self.assertEqual(ProjectStore(self.db).snapshot(), ([p], [t]))
+
+    def test_optional_short_name_is_validated_and_does_not_change_name_or_tag(self):
+        p, t = self.pair()
+        with self.db.connection() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='project_short_names'").fetchone())
+        self.assertEqual(p.display_name, p.name)
+        peer = ProjectStore(self.db)
+        named = self.store.save_project(replace(p, short_name="   A  项目   "), p)
+        self.assertEqual(named, replace(p, short_name="A  项目"))
+        self.assertEqual(named.display_name, named.short_name)
+        self.assertEqual(peer.snapshot(), ([named], [t]))
+        with self.assertRaisesRegex(ValueError, "刷新"):
+            peer.save_project(replace(p, name="过期编辑"), p)
+        with self.assertRaisesRegex(ValueError, "刷新"):
+            peer.add_tasks(p, [Task(project_id=p.id, title="过期任务")])
+        for value in ("换\n行", "NUL\0", 3):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                peer.save_project(replace(named, short_name=value), named)
+        archived = peer.save_project(replace(named, archived=True), named)
+        self.assertEqual(self.store.snapshot(), ([archived], [t]))
+        self.assertEqual(archived.short_name, named.short_name)
+        self.store.save_project(replace(archived, archived=False, short_name=" "), archived)
+        self.assertEqual(peer.snapshot(), ([p], [t]))
+
+    def test_incompatible_short_name_schema_prevents_overwriting_project(self):
+        p, _ = self.pair()
+        with self.db.connection() as conn:
+            conn.execute("CREATE TABLE project_short_names (project_id TEXT, custom TEXT)")
+        current = ProjectStore(self.db)
+        with self.assertRaisesRegex(ValueError, "结构"):
+            current.snapshot()
+        with self.assertRaisesRegex(ValueError, "结构"):
+            current.save_project(replace(p, name="覆盖", short_name="简"), p)
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT name FROM research_projects").fetchone()[0], p.name)
 
     def test_custom_relations_cannot_cascade_on_task_delete(self):
         p, t = self.pair()

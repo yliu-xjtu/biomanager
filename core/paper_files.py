@@ -125,6 +125,8 @@ def detach_files(db, snapshot: PaperFiles, file_ids) -> Path:
         _check_snapshot(conn, db, snapshot)
         for file_id in ids:
             _detach(conn, snapshot.paper_id, file_id)
+        from db.funding import retire_replaced_evidence
+        retire_replaced_evidence(conn, snapshot.paper_id)
     return backup
 
 
@@ -179,7 +181,11 @@ def prepare_binding(db, snapshot: PaperFiles, path, *, replace_id=None) -> Bindi
 
 def apply_binding(db, plan: BindingPlan) -> Path | None:
     """写锁下重新核对，替换关联前备份。保留其他绑定和原件的全文索引。"""
+    from core.funding_check import read_grants
+    from db.funding import record_evidence
+
     snapshot = plan.snapshot
+    hits = read_grants(plan.new_path, plan.sha256)
     with maintenance_transaction(db, extra_tables=("detached_pdfs",)) as conn:
         if _prepare(conn, db, snapshot, plan.new_path, plan.replace_id) != plan:
             raise ValueError("所选文件或关联已变更，请重新选择。")
@@ -203,6 +209,8 @@ def apply_binding(db, plan: BindingPlan) -> Path | None:
             conn.execute("DELETE FROM detached_pdfs WHERE pdf_file_id = ?", (pdf_id,))
         if plan.replace_id is not None:
             _detach(conn, snapshot.paper_id, plan.replace_id)
+        if hits is not None:
+            record_evidence(conn, snapshot.paper_id, "pdf", plan.sha256, hits)
         if _file_state(target) != plan.file_state:
             raise ValueError("保存时所选文件发生变化，已取消操作。")
     return backup

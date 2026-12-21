@@ -18,6 +18,11 @@ class Project:
     folder: str = ""
     notes: str = ""
     archived: bool = False
+    short_name: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return self.short_name or self.name
 
 
 @dataclass(frozen=True)
@@ -52,22 +57,36 @@ _SCHEMA = {
         completed TEXT NOT NULL
     )""",
 }
+# Keep the original two table definitions intact. Older libraries need no
+# rewrite, and opening one without ever using a short name leaves it untouched.
+_SHORT_NAMES = """CREATE TABLE project_short_names (
+    project_id TEXT PRIMARY KEY NOT NULL REFERENCES research_projects(id),
+    short_name TEXT NOT NULL
+)"""
 _STALE = "记录已变更或删除，请刷新项目台账后重试。"
 
 
 def _schema_version(conn):
-    # First use of another advanced tab creates this optional table without changing projects.
+    # First use of optional tables must not invalidate other open editors.
     version = conn.execute("PRAGMA schema_version").fetchone()[0]
-    optional = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='advanced_data'")
+    optional = conn.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+        AND name IN ('advanced_data', 'project_short_names')""")
     return version - optional.fetchone()[0]
 
 
-def _has_tables(conn):
-    tables = dict(conn.execute(
-        "SELECT name, sql FROM sqlite_master WHERE name IN ('research_projects', 'project_tasks')"))
-    if tables and tables != _SCHEMA:
+def _tables(conn):
+    tables = dict(conn.execute("""SELECT name, sql FROM sqlite_master
+        WHERE lower(name) IN ('research_projects', 'project_tasks', 'project_short_names')"""))
+    if tables and tables not in (_SCHEMA, {**_SCHEMA, "project_short_names": _SHORT_NAMES}):
         raise ValueError("项目台账结构不兼容，请检查文献库版本。")
-    return bool(tables)
+    return tables
+
+
+def _select_projects(tables):
+    if "project_short_names" in tables:
+        return """SELECT p.*, COALESCE(s.short_name, '') AS short_name
+            FROM research_projects p LEFT JOIN project_short_names s ON p.id = s.project_id"""
+    return "SELECT p.* FROM research_projects p"
 
 
 def _clean(text, *, multiline=False):
@@ -100,7 +119,8 @@ def _project(new):
         raise ValueError("请选择项目文件夹的完整路径。")
     if type(new.archived) is not bool:
         raise ValueError("项目归档状态无效。")
-    return replace(new, name=name, tag=tag, number=_clean(new.number), notes=_clean(new.notes, multiline=True))
+    return replace(new, name=name, short_name=_clean(new.short_name), tag=tag,
+                   number=_clean(new.number), notes=_clean(new.notes, multiline=True))
 
 
 def _task(new):
@@ -131,9 +151,9 @@ def _record(kind, row, library):
     return record
 
 
-def _check_original(conn, original, library):
-    table = _TABLES[type(original)]
-    row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (original.id,)).fetchone()
+def _check_original(conn, original, library, tables):
+    select = _select_projects(tables) if isinstance(original, Project) else "SELECT * FROM project_tasks"
+    row = conn.execute(select + " WHERE id = ?", (original.id,)).fetchone()
     if not row or _record(type(original), row, library) != original:
         raise ValueError(_STALE)
 
@@ -170,9 +190,11 @@ class ProjectStore:
     def snapshot(self) -> tuple[list[Project], list[Task]]:
         with read_snapshot(self.db) as conn:
             self._check_library(conn)
-            if not _has_tables(conn):
+            tables = _tables(conn)
+            if not tables:
                 return [], []
-            projects = [_record(Project, r, self.library) for r in conn.execute("SELECT * FROM research_projects ORDER BY rowid")]
+            projects = [_record(Project, r, self.library)
+                        for r in conn.execute(_select_projects(tables) + " ORDER BY p.rowid")]
             tasks = [_record(Task, r, self.library) for r in conn.execute("SELECT * FROM project_tasks ORDER BY rowid")]
             ids = {p.id for p in projects}
             if any(task.project_id not in ids for task in tasks):
@@ -185,11 +207,12 @@ class ProjectStore:
             raise ValueError("文献库已切换，请重新打开项目台账。")
         with maintenance_transaction(self.db) as conn:
             self._check_library(conn)
-            if not _has_tables(conn):
+            tables = _tables(conn)
+            if not tables:
                 # 不用 executescript，确保两张表和首次保存共同提交或回滚。
                 for ddl in _SCHEMA.values():
                     conn.execute(ddl)
-            yield conn
+            yield conn, tables
             version = _schema_version(conn)
         self._version = version
 
@@ -202,9 +225,9 @@ class ProjectStore:
         elif type(original) is not type(new) or new.id != original.id or not new.id:
             raise ValueError(_STALE)
 
-        with self._write() as conn:
+        with self._write() as (conn, tables):
             if original:
-                _check_original(conn, original, self.library)
+                _check_original(conn, original, self.library, tables)
             values = asdict(new)
             if isinstance(new, Project):
                 # Keep legacy absolute paths usable on shares without a portable library root.
@@ -214,6 +237,7 @@ class ProjectStore:
                     pass
                 # Return exactly the decoded snapshot used for subsequent optimistic checks.
                 new = _record(Project, values, self.library)
+                values.pop("short_name")
                 # SQLite 允许 UNIQUE 字段存在多个 NULL，即多个项目可以暂不关联标签。
                 values["tag"] = new.tag or None
                 same = conn.execute("""SELECT name FROM research_projects
@@ -229,6 +253,12 @@ class ProjectStore:
                 conn.execute(f"UPDATE {table} SET {assignments} WHERE id = :id", values)
             else:
                 _insert(conn, table, [values])
+            if isinstance(new, Project) and new.short_name != (original.short_name if original else ""):
+                if "project_short_names" not in tables:
+                    conn.execute(_SHORT_NAMES)
+                conn.execute("""INSERT INTO project_short_names (project_id, short_name) VALUES (?, ?)
+                    ON CONFLICT (project_id) DO UPDATE SET short_name = excluded.short_name""",
+                    (new.id, new.short_name))
         return new
 
     def save_project(self, new: Project, original: Project | None = None) -> Project:
@@ -245,8 +275,8 @@ class ProjectStore:
                 raise ValueError("只能批量添加当前项目下尚未保存、未完成的任务。")
             pending.append(_task(task))
         added = []
-        with self._write() as conn:
-            _check_original(conn, project, self.library)
+        with self._write() as (conn, tables):
+            _check_original(conn, project, self.library, tables)
             _active_project(conn, project.id)
             # 取得写锁后再核对现有待办，避免与另一窗口同时粘贴产生重复项。
             known = {tuple(row) for row in conn.execute(
@@ -261,8 +291,8 @@ class ProjectStore:
         return added
 
     def remove_task(self, original: Task):
-        with self._write() as conn:
-            _check_original(conn, original, self.library)
+        with self._write() as (conn, tables):
+            _check_original(conn, original, self.library, tables)
             _active_project(conn, original.project_id)
             # 不允许用户自定义表通过级联删除丢失数据。
             if conn.execute("""SELECT 1 FROM sqlite_master m, pragma_foreign_key_list(m.name) f

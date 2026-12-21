@@ -45,6 +45,7 @@ class ProjectEditorTests(unittest.TestCase):
         editor = self.show(ProjectEditor(None, self.store, list(before)))
         self.assertEqual(editor.tag.currentText(), "")
         editor.name.setText("项目乙")
+        editor.short_name.setText("  乙  ")
         editor.number.setText("002")
         editor.tag.setCurrentIndex(editor.tag.findText("已用标签"))
         editor.notes.setPlainText("材料核对\n<内部备注>")
@@ -58,8 +59,13 @@ class ProjectEditorTests(unittest.TestCase):
         self.assertEqual(editor.folder.text(), str(self.root))
         editor.save_button.click()
         self.assertEqual(editor.result(), QDialog.Accepted)
-        self.assertEqual(editor.saved, Project(id=editor.saved.id, name="项目乙", number="002", tag="已用标签",
+        self.assertEqual(editor.saved, Project(id=editor.saved.id, name="项目乙", short_name="乙", number="002", tag="已用标签",
                                                folder=str(self.root), notes="材料核对\n<内部备注>"))
+        reopen = self.show(ProjectEditor(None, self.store, [], editor.saved))
+        self.assertEqual(reopen.short_name.text(), "乙")
+        reopen.short_name.clear()
+        reopen.save_button.click()
+        self.assertEqual(reopen.saved.display_name, "项目乙")
         self.assertEqual(self.db.tag_members("paper"), before)
 
     def test_validation_and_failed_write_keep_draft_then_retry(self):

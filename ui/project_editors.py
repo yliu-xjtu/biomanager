@@ -2,6 +2,7 @@
 import os
 import sqlite3
 from dataclasses import replace
+from html import escape
 
 from PySide6.QtCore import QDate, QLocale, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -141,8 +142,12 @@ class ProjectEditor(_Editor):
         self.name = QLineEdit(project.name)
         self.name.setPlaceholderText(tr("必填", "Required"))
         self.form.addRow(tr("项目名称", "Project name"), self.name)
+        self.short_name = QLineEdit(project.short_name)
+        self.short_name.setClearButtonEnabled(True)
+        self.short_name.setPlaceholderText(tr("可选，用于列表显示和搜索", "Optional, for display and search"))
+        self.form.addRow(tr("项目简称", "Short name"), self.short_name)
         self.number = QLineEdit(project.number)
-        self.number.setPlaceholderText(tr("可选，如项目批准号", "Optional, e.g. grant number"))
+        self.number.setPlaceholderText(tr("可选，填写资助号可查询资助成果", "Optional grant number to find funded outputs"))
         self.form.addRow(tr("项目编号", "Project number"), self.number)
         self.tag = QComboBox()
         self.tag.setEditable(True)
@@ -175,6 +180,7 @@ class ProjectEditor(_Editor):
         self.form.addRow(tr("项目文件夹", "Project folder"), row)
         self._add_notes(project, tr("文件夹路径和备注随文献库备份，文件夹内容需另行备份。",
                                     "Library backups include the path and notes. Back up the folder contents separately."))
+        self.resize(self.width(), min(470, self.screen().availableGeometry().height() - 64))
         self.name.setFocus()
 
     def _browse(self):
@@ -186,6 +192,7 @@ class ProjectEditor(_Editor):
 
     def _save(self):
         project = replace(self.original or Project(), name=self.name.text().strip(),
+                          short_name=self.short_name.text().strip(),
                           number=self.number.text().strip(), tag=self.tag.currentText().strip(),
                           folder=os.path.expanduser(self.folder.text()), notes=self.notes.toPlainText())
         return self.store.save_project(project, self.original)
@@ -195,7 +202,8 @@ class TaskEditor(_Editor):
     def __init__(self, parent, store, project, original=None):
         super().__init__(parent, store, original, tr("编辑待办", "Edit task") if original else tr("添加待办", "Add task"))
         self.task = original or Task(project_id=project.id)
-        name = QLineEdit(project.name)
+        name = QLineEdit(project.display_name)
+        name.setToolTip(escape(project.name))
         name.setReadOnly(True)
         name.setCursorPosition(0)
         name.setFocusPolicy(Qt.ClickFocus)

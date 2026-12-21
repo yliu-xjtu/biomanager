@@ -33,7 +33,7 @@ class ProjectSyncTests(unittest.TestCase):
     def test_move_library_and_edit_archive_and_concurrent_task_checks(self):
         work = self.home / "项目 #一" / "材料"
         work.mkdir(parents=True)
-        original = self.store.save_project(Project(name="计划", folder=str(work), notes=str(work)))
+        original = self.store.save_project(Project(name="计划", short_name="XJ", folder=str(work), notes=str(work)))
         external = self.store.save_project(Project(name="其他", folder=str(self.root / "library one-more")))
         with self.db.connection() as conn:
             saved = dict(conn.execute("SELECT name,folder FROM research_projects"))
@@ -83,9 +83,11 @@ class ProjectSyncTests(unittest.TestCase):
 
     def test_first_use_of_advanced_features_keeps_open_project_editor_valid(self):
         project = self.store.save_project(Project(name="Project"))
-        AdvancedStore(self.db).save("favorites.json", {"folders": []}, expected={})
-        edited = self.store.save_project(replace(project, number="2"), project)
+        advanced = AdvancedStore(self.db)
+        advanced.save("favorites.json", {"folders": []}, expected={})
+        edited = self.store.save_project(replace(project, number="2", short_name="P"), project)
         self.assertEqual(self.store.snapshot(), ([edited], []))
+        self.assertEqual(advanced.snapshot()["favorites.json"], {"folders": []})
 
     def test_foreign_folder_is_preserved_without_probing_it_or_starting_a_picker_there(self):
         other_path = "/Users/other/Projects" if os.name == "nt" else r"D:\研究\项目"
