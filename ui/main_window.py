@@ -1034,11 +1034,11 @@ class MainWindow(QMainWindow):
             return
         self._refresh_list(tab)
         if moved:
-            for row, item in enumerate(model._data):
-                if item["id"] == item_id:
-                    table.selectRow(row)
-                    self.statusBar().showMessage(tr("已上移", 'Moved up') if offset < 0 else tr("已下移", 'Moved down'), 2000)
-                    break
+            # 刷新已按 ID 恢复选区。快捷键尚未松开时再次 selectRow 会反选。
+            selected = table.selectionModel().selectedRows()
+            if selected:
+                table.scrollTo(selected[0])
+            self.statusBar().showMessage(tr("已上移", 'Moved up') if offset < 0 else tr("已下移", 'Moved down'), 2000)
 
     def _open_attachment(self, record, *, folder=False):
         if record is not None:
