@@ -9,7 +9,7 @@ from urllib.parse import quote
 import re
 import config
 from core.doi import valid_doi
-from core.names import author_key, is_organization, normalize_authors, normalize_venue
+from core.names import author_key, is_organization, known_journal, normalize_authors, normalize_venue
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -411,7 +411,9 @@ def resolve_doi(paper: Dict) -> Tuple[Optional[str], float, str, Dict]:
 
 def detect_publication_type(venue: str) -> str:
     """优先识别明确刊名，再按完整单词识别会议，避免 SP 命中 Springer 或 Aerospace。"""
-    name = normalize_venue(_text(venue)).casefold()
+    if known_journal(_text(venue)):
+        return 'journal'
+    name = _text(venue).casefold()
     if re.search(r'\b(?:journal|transactions|letters|surveys|ieee access|proceedings of (?:the ieee|'
                  r'the national academy of sciences|the acm on))\b|学报|期刊|杂志', name):
         return 'journal'
@@ -419,7 +421,7 @@ def detect_publication_type(venue: str) -> str:
                  r'usenix security|icml|neurips|cvpr|iccv|eccv|iclr|acl|emnlp|naacl|ijcai|aaai|'
                  r'sigir|kdd|www|icde|vldb|sigmod|icdm|icassp|interspeech|icra|iros)\b|会议|研讨会', name):
         return 'conference'
-    if name in {'knowledge-based systems', 'applied energy', 'scientific reports', '电力系统自动化'}:
+    if name == '电力系统自动化':
         return 'journal'
     if re.search(r'\b(?:nature|science|cell|physica|applied physics|review|pnas)\b', name):
         return 'journal'

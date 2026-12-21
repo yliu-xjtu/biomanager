@@ -4,7 +4,7 @@ import io
 import re
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from itertools import islice
 from pathlib import Path
@@ -14,7 +14,7 @@ from zlib import error as CompressionError
 
 from core import settings
 from core.i18n import tr
-from core.journal_if_database import get_impact_factor_from_db, normalize_journal_name
+from core.journal_if_database import build_factor_index, get_impact_factor_from_db, normalize_journal_name
 from core.names import normalize_venue
 from core.paper_kind import paper_entry
 from db.maintenance import library_file, maintenance_transaction, safety_backup
@@ -152,8 +152,12 @@ class Catalog:
             data = settings._read_file(settings.config_dir() / _CACHES[source])
         except FileNotFoundError:
             return None
-        return cls(data.get("year"), data.get("factors"), source,
-                   data.get("wheel_hash", ""), data.get("checked_at", 0))
+        cached = cls(data.get("year"), data.get("factors"), source,
+                     data.get("wheel_hash", ""), data.get("checked_at", 0))
+        # The package can be unchanged when a new app version recognizes more aliases.
+        # Reindex locally and reject conflicting values just as on a fresh import.
+        factors = build_factor_index(cached.factors.items())
+        return cached if factors == cached.factors else replace(cached, factors=factors)
 
 
 def source_label(source):

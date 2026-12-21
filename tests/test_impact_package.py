@@ -26,6 +26,9 @@ from core.impact_update import HISTORICAL, JCR, PACKAGE, Catalog, proposed
 from core.settings import write_preferences
 from ui.impact_update import ImpactDialog
 
+FGCS = "Future Generation Computer Systems"
+FGCS_INDEXED = FGCS + "-The International Journal of eScience"
+
 
 def _wheel():
     stream = io.BytesIO()
@@ -36,7 +39,7 @@ def _wheel():
             conn.executemany("INSERT INTO factor VALUES (?, ?, '-', 'Q1')",
                              ((f"Example Journal {i}", 1.1) for i in range(10000)))
             conn.executemany("INSERT INTO factor VALUES (?, ?, '-', 'Q1')",
-                             [("IEEE TIFS", 4.2), ("Other", 8.3), ("Other ", 2.7)])
+                             [("IEEE TIFS", 4.2), ("Other", 8.3), ("Other ", 2.7), (FGCS_INDEXED, 5.9)])
             conn.commit()
         wheel.write(path, "impact_factor/data/impact_factor.sqlite3")
         wheel.writestr("impact_factor/data/impact_factor.2025.sqlite3", b"archive")
@@ -110,6 +113,46 @@ class PackageUpdateTests(unittest.TestCase):
         self.app.processEvents()
         self.session.get.assert_called_once()
         self.assertEqual(reopened.count, 1)
+
+    def test_subtitle_and_abbreviations_match_without_guessing_similar_names(self):
+        self.row["venue"] = FGCS
+        self._prepare()
+        dialog = self._dialog()
+        self.assertEqual(dialog.count, 1)
+        self.assertEqual(dialog.table.item(0, 2).text(), "5.9")
+        catalog = dialog.source.currentData()
+        for venue in (FGCS, FGCS_INDEXED, FGCS_INDEXED.replace("-", " – "), "FGCS",
+                      "Future Gener Comput Syst", "Future Gener. Comput. Syst.", FGCS + " 49 (2015) 94–103"):
+            self.assertEqual(proposed(dict(self.row, venue=venue), catalog), (5.9, 2025, PACKAGE), venue)
+        for venue in ("Future Generation", FGCS + " Letters", FGCS + " - Another Journal", "2026 FGCS"):
+            self.assertIsNone(proposed(dict(self.row, venue=venue), catalog), venue)
+        self.assertIsNone(proposed(dict(self.row, publication_type="conference"), catalog))
+
+    def test_previous_package_cache_resolves_aliases_offline_and_skips_conflicts(self):
+        self.row["venue"] = FGCS
+        old = replace(self.cached, factors={FGCS_INDEXED.casefold(): 4.1}, checked_at=int(time.time()))
+        old.save()
+        dialog = self._dialog()
+        self.session.get.assert_not_called()
+        self.assertEqual(dialog.count, 1)
+        self.assertEqual(dialog.table.item(0, 2).text(), "4.1")
+        loaded = Catalog.load(PACKAGE)
+        self.assertEqual(loaded, replace(old, factors={FGCS.casefold(): 4.1}))
+        replace(old, factors={**old.factors, FGCS.casefold(): 3.1, "nature": 2.4}).save()
+        self.assertEqual(Catalog.load(PACKAGE).factors, {"nature": 2.4})
+        self.assertEqual(self._dialog().count, 0)
+        self.session.get.assert_not_called()
+
+    def test_unconfirmed_record_explains_why_the_journal_was_skipped(self):
+        self.row.update(venue=FGCS, publication_type="other")
+        for cached in (False, True):
+            if cached:
+                replace(self.cached, factors={FGCS_INDEXED.casefold(): 5.9}).save()
+            dialog = self._dialog()
+            self.assertFalse(dialog.submit.isEnabled())
+            self.assertIn("类型待确认", dialog.message.text())
+            self.assertIn("期刊论文", dialog.message.text())
+        self.session.get.assert_not_called()
 
     def test_check_intervals_use_calendar_months_and_successful_check_time(self):
         cases = (

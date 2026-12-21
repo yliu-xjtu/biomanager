@@ -85,6 +85,7 @@ class ImpactDialog(QDialog):
         self.source.addItem(tr("impact_factor · 暂无缓存", "impact_factor · not cached"))
         sources.addWidget(self.source, 1)
         self.names = journal_names(batch.papers)
+        self.unconfirmed = sum(not paper_entry(paper) for paper in batch.papers)
         self.job = None
         self.started = False
         self.check = QPushButton(tr("检查更新", "Check for updates"))
@@ -277,12 +278,23 @@ class ImpactDialog(QDialog):
         self.replace.setVisible(bool(catalog and catalog.source != REFERENCE))
         if self.sender() is self.source:
             self.replace.setChecked(False)
-        if not catalog:
+        if not catalog or not self.names:
             self.table.setRowCount(0)
             self.count = 0
             self.submit.setEnabled(False)
             self.submit.setText(tr("一键更新", "Update papers"))
-            self.message.setText("" if self.names else tr("没有可匹配的期刊论文。", "No eligible journal articles."))
+            if self.names:
+                self.message.clear()
+            elif self.unconfirmed:
+                self.message.setText(tr(
+                    f"{self.unconfirmed} 篇类型待确认。如为期刊论文，请在详情中选择「期刊论文」并保存后再更新。",
+                    f"Unconfirmed type ({self.unconfirmed}). For journal articles, select Journal article in "
+                    "the details, save and try again."))
+            elif any(paper_entry(p) == "article" for p in self.batch.papers):
+                self.message.setText(tr("请在论文详情中补全刊名，保存后再更新。",
+                                        "Enter a valid journal name in the paper details, save and try again."))
+            else:
+                self.message.setText(tr("没有可匹配的期刊论文。", "No eligible journal articles."))
             return
         changes = Counter()
         skipped = Counter()
@@ -293,8 +305,12 @@ class ImpactDialog(QDialog):
                 year = paper["impact_factor_year"] or tr("未知", "unknown")
                 old_text = "—" if old is None else tr(f"{old}（{year}）", f"{old} ({year})")
                 changes[paper["venue"], old_text, value[0]] += 1
+            elif not paper_entry(paper):
+                skipped[tr("类型待确认", "Unconfirmed type")] += 1
             elif paper_entry(paper) != "article":
                 skipped[tr("类型不适用", "Ineligible")] += 1
+            elif not (paper.get("venue") or "").strip():
+                skipped[tr("缺少刊名", "Missing journal name")] += 1
             elif paper["impact_factor"] is not None:
                 skipped[tr("保留原值", "Kept current")] += 1
             else:

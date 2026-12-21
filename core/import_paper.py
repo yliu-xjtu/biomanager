@@ -15,8 +15,7 @@ from core.extractor import (
 )
 from core.metadata import BATCH_FIELDS, LABELS, clean_fields
 from core.model_review import LIMIT, _verified
-from core.names import is_organization
-from core.publisher_front import _IMPRINT
+from core.names import JOURNAL_IMPRINT, is_organization
 from core.resolver import normalize_title, titles_conflict
 from core.smart_review import (
     _CONTINUATION,
@@ -49,7 +48,7 @@ def _read(text):
     year = extract_year_from_text(text)
     # 期刊卷页行有别于会刊名称。不要把整行“刊名 卷 (年) 页码”写到刊物栏。
     for line in list(_front_lines(text))[:10]:
-        if imprint := _IMPRINT.fullmatch(line):
+        if imprint := JOURNAL_IMPRINT.fullmatch(line):
             venue, year = imprint[1], int(imprint[4])
             text = text.replace(line, "", 1)
             break

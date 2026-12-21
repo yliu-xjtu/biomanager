@@ -4,7 +4,7 @@ from typing import Dict, Tuple, Optional, List
 import fitz
 
 from core.byline import find_byline, plain_header, split_byline
-from core.names import author_key, normalize_authors
+from core.names import author_key, known_journal, normalize_authors
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -261,7 +261,7 @@ def extract_year_from_text(text: str) -> Optional[int]:
             match = re.search(rf"(?:{marker})[^;；]{{0,45}}?({YEAR_REGEX})", line, re.I)
             if match:
                 years.add(int(match.group(1)))
-        if not body and (_VENUE.search(line) or re.fullmatch(r"\(?\d{4}\)?年?", line)):
+        if not body and (_VENUE.search(line) or known_journal(line) or re.fullmatch(r"\(?\d{4}\)?年?", line)):
             headers.update(map(int, re.findall(YEAR_REGEX, line)))
     for years in (published, copyright_years, headers):
         plausible = {year for year in years if year <= date.today().year + 1}
@@ -289,7 +289,7 @@ def _title_and_end(lines: List[str]) -> Tuple[Optional[str], int]:
         if re.search(r"@|©|\bcopyright\b|^(?:authors?|received|accepted|published|available online)\b|"
                      r"^(?:作者|收稿日期|出版日期|基金项目)|\b(?:university|institute of)\b", line, re.I):
             continue
-        if _VENUE.search(line):
+        if _VENUE.search(line) or known_journal(line):
             continue
         title = re.sub(r"^(?:title|题目|标题)\s*[:：]\s*", "", line, flags=re.I)
         if len(lines) == index + 1 and re.search(r"[,，;；、]", title) and len(split_byline(title)) > 1:
@@ -394,6 +394,8 @@ def extract_venue_from_text(text: str) -> Optional[str]:
     for line in list(_front_lines(text))[:12]:
         if re.match(r"journal homepage\b", line, re.I):
             continue
+        if journal := known_journal(line):
+            return journal
         if _VENUE.search(line) and 5 < len(line) < 150 and not re.search(DOI_REGEX, line):
             return line
     return None

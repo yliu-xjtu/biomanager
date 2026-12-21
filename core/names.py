@@ -196,6 +196,11 @@ _VENUES = {
     "IEEE Access": (),
     "ACM Computing Surveys": ("ACM Comput. Surv.",),
     "Knowledge-Based Systems": ("Knowl.-Based Syst.", "Knowl. Based Syst.", "Knowledge Based Systems"),
+    # ISSN 0167-739X. The publisher uses the short title and JCR includes the subtitle.
+    "Future Generation Computer Systems": (
+        "Future Generation Computer Systems-The International Journal of eScience",
+        "Future Generation Computer Systems: The International Journal of eScience",
+        "Future Gener. Comput. Syst.", "FGCS"),
     "Applied Energy": ("Appl. Energy",),
     "Journal of Power Sources": ("J. Power Sources",),
     "Proceedings of the National Academy of Sciences": ("PNAS", "Proc. Natl. Acad. Sci."),
@@ -207,14 +212,27 @@ _VENUES = {
 
 def _venue_key(name):
     key = unicodedata.normalize("NFKC", name).casefold().replace(" & ", " and ")
+    # Only used to look up an entire approved alias. Never strip arbitrary subtitles.
+    key = re.sub(r"\s*[-‐‑‒–—−]\s*", "-", key)
     key = re.sub(r"(?<=\w)\.(?= |$)", "", key)
     return re.sub(r"^ieee (?:transactions|trans) on ", "ieee trans ", key)
 
 
 _ALIASES = {_venue_key(alias): title for title, aliases in _VENUES.items() for alias in (title, *aliases)}
 
+JOURNAL_IMPRINT = re.compile(
+    r"(.{3,150}?)\s*,?\s+([1-9]\d{0,3})(?:\s*\((\d{1,3})\))?\s*"
+    r"\(((?:19|20)\d{2})\)\s+([eE]?\d{1,8}(?:\s*[-–—]\s*\d{1,8})?)")
+
+
+def known_journal(text: str) -> str:
+    """Only accept a known journal or its exact volume, year and pages header."""
+    name = _clean(text)
+    if ")" in name and (header := JOURNAL_IMPRINT.fullmatch(name)):
+        name = header[1]
+    return _ALIASES.get(_venue_key(name), "")
+
 
 def normalize_venue(text: str) -> str:
     """只对已知全称和别名统一写法，未知期刊和带年份的会议只整理空白。"""
-    name = _clean(text)
-    return _ALIASES.get(_venue_key(name), name)
+    return known_journal(text) or _clean(text)
