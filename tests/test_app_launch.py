@@ -18,11 +18,12 @@ class LaunchTests(unittest.TestCase):
             original.write_text("{}", encoding="utf-8")
             env = dict(os.environ, BIOMANAGER_DATA_DIR=str(config), QT_QPA_PLATFORM="offscreen")
             env.pop("PYTHONPATH", None)
-            result = subprocess.run(
-                [sys.executable, str(entry), "--smoke-test"], cwd=root, env=env,
-                capture_output=True, timeout=60,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+            for options in ([], ["--english"]):
+                result = subprocess.run(
+                    [sys.executable, str(entry), "--smoke-test", *options], cwd=root, env=env,
+                    capture_output=True, timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
             self.assertEqual(original.read_text(encoding="utf-8"), "{}")
             self.assertEqual(list(root.iterdir()), [config])
             self.assertEqual(list(config.iterdir()), [original])

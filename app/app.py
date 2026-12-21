@@ -49,7 +49,7 @@ def create_app():
 
 
 def main():
-    from ui.main_window import MainWindow
+    from core.i18n import tr
 
     configure_logging()
     app = create_app()
@@ -63,17 +63,18 @@ def main():
             logger.warning("无法打开上次使用的数据库：%s", exc)
 
     while db is None:
-        dialog = StartupDialog()
+        dialog = StartupDialog(allow_language=True)
         if dialog.exec() != QDialog.Accepted or not dialog.result_path:
             return 0
         try:
             db = Database(dialog.result_path)
         except Exception as exc:
-            QMessageBox.critical(None, "错误", f"无法打开数据库：\n{exc}")
+            QMessageBox.critical(None, tr("错误", "Error"), tr(f"无法打开数据库：\n{exc}", f"Cannot open library\n{exc}"))
             continue
         save_last_db_path(db.db_path)
         is_new_db = dialog.is_new_db
 
+    from ui.main_window import MainWindow
     window = MainWindow(db, db.db_path)
     window.show()
     if is_new_db:
@@ -82,7 +83,7 @@ def main():
     return app.exec()
 
 
-def smoke_test():
+def smoke_test(*, english=False):
     """在独立的临时目录验证源代码或发行包，不访问用户文献库和真实偏好。"""
     import fitz
 
@@ -94,9 +95,10 @@ def smoke_test():
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         configure_logging()
         try:
+            write_preferences({"dark_mode": english, "language": "en" if english else "zh", "show_ideas": True})
+            from core.ideas import IdeaStore
             from ui.main_window import MainWindow
 
-            write_preferences({"dark_mode": False})
             app = create_app()
             if app.windowIcon().pixmap(32, 32).isNull():
                 raise RuntimeError("缺少应用图标")
@@ -121,9 +123,13 @@ def smoke_test():
             window.show()
             app.processEvents()
             window.paper_table_view.selectRow(0)
+            if window.tab_widget.tabText(0) != ("Papers" if english else "论文"):
+                raise RuntimeError("未加载保存的界面语言")
             if window.detail_panel.title_edit.text() != "测试文献" or not window.isVisible():
                 raise RuntimeError("无法显示文献详情")
-            window.close()
+            window.ideas_page.note.setPlainText("测试想法")
+            if not window.close() or [item.note for item in IdeaStore(db=db).entries.values()] != ["测试想法"]:
+                raise RuntimeError("研究想法未随文献库保存")
             return 0
         except Exception:
             logger.exception("启动自检失败")
@@ -133,4 +139,4 @@ def smoke_test():
 
 
 if __name__ == "__main__":
-    sys.exit(smoke_test() if "--smoke-test" in sys.argv else main())
+    sys.exit(smoke_test(english="--english" in sys.argv) if "--smoke-test" in sys.argv else main())

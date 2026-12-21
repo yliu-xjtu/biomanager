@@ -8,10 +8,13 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
 from db.database import Database
-from ui.main_window import MainWindow
+from ui.main_window import MainWindow, _move_key
 
 
 class FilterTests(unittest.TestCase):
@@ -106,6 +109,23 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(w.detail_panel.current_paper["id"], paper_id)
         row = w.paper_table_view.selectionModel().selectedRows()[0].row()
         self.assertEqual(w.paper_model.get_paper_at(row)["id"], paper_id)
+
+    def test_move_shortcut_does_not_toggle_selection(self):
+        w = self.window
+        view = w.paper_table_view
+        w.show()
+        w.activateWindow()
+        view.setFocus()
+        self.app.processEvents()
+        view.selectRow(1)
+        paper_id = w.detail_panel.current_paper["id"]
+        try:
+            QTest.keySequence(view, QKeySequence(_move_key("Up")))
+            self.assertEqual([index.row() for index in view.selectionModel().selectedRows()], [0])
+            self.assertEqual(w.paper_model.get_paper_at(0)["id"], paper_id)
+        finally:
+            # Clear any shortcut modifiers retained by the offscreen platform.
+            QTest.keyClick(view, Qt.Key_Escape)
 
     def test_refresh_revalidates_removed_filters_and_ignores_bad_years(self):
         w = self.window

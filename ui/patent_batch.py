@@ -6,10 +6,19 @@ from PySide6.QtWidgets import (
 )
 
 from core import patent_batch
+from core.i18n import label as ui_label, tr
 from core.llm_parser import load_settings
 from core.model_review import configuration
 from ui.metadata_dialog import _button, _label
 from ui.patent_review import LABELS
+
+
+def _reason(text):
+    translated = ui_label(text)
+    if translated != text or "，" not in text:
+        return translated
+    # A source may be followed by one or more fixed review flags.
+    return tr("，", ", ").join(ui_label(part) for part in text.split("，"))
 
 
 class _Work(QThread):
@@ -34,11 +43,11 @@ class _Work(QThread):
         except Exception as exc:
             # 仅展示写库前核验产生的错误，绝不透传第三方响应。
             if self.batch is None:
-                self.error = "核对未完成，请刷新列表并检查证书附件后重试。"
+                self.error = tr("核对未完成，请刷新列表并检查证书附件后重试。", "Review incomplete. Refresh the list and check certificate files before retrying.")
             elif isinstance(exc, ValueError) and str(exc):
-                self.error = str(exc)
+                self.error = ui_label(str(exc))
             else:
-                self.error = "操作未完成，请检查附件、备份目录和数据库权限后重试。"
+                self.error = tr("操作未完成，请检查附件、备份目录和数据库权限后重试。", "Operation incomplete. Check the files, backup folder and database permissions.")
         finally:
             self.settings = None
 
@@ -50,23 +59,24 @@ class PatentBatchDialog(QDialog):
         self.updated_ids, self.review_id = set(), None
         self.batch = self.worker = None
         self.stopping = False
-        self.setWindowTitle("智能识别 · 批量核对专利")
+        self.setWindowTitle(tr("智能识别 · 批量核对专利", "Smart recognition · Review patents"))
         screen = self.screen().availableGeometry()
         self.resize(min(screen.width() - 32, 940), min(screen.height() - 64, 620))
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
-        self.model = QCheckBox("仅本次用大模型辅助分隔发明人姓名")
+        self.model = QCheckBox(tr("仅本次用大模型辅助分隔发明人姓名", "Use AI to separate inventor names this time"))
         self.settings = configuration(load_settings())
         self.model.setEnabled(bool(self.settings))
         layout.addWidget(self.model)
         self.notice = _label()
         if self.settings:
             self.notice.setText(
-                f"默认只在本机识别。勾选后，仅当姓名分隔不清时向 {self.settings['host']} 发送发明人栏的 OCR 文字"
-                f"（每份最多 {patent_batch.MODEL_LIMIT} 字，含姓名），可能产生费用。不会上传证书或其他字段。"
+                tr(
+                    "默认只在本机识别。勾选后，仅当姓名分隔不清时向 {0} 发送发明人栏的 OCR 文字（每份最多 {1} 字，含姓名），可能产生费用。不会上传证书或其他字段。",
+                    "Local by default. If checked, only unclear inventor fields are sent as OCR text to {0} (up to {1} characters per certificate, including names). Charges may apply. No certificates or other fields are sent.").format(self.settings['host'], patent_batch.MODEL_LIMIT)
             )
         else:
-            self.notice.setText("仅在本机识别。如需辅助分隔姓名，请先在扫描设置中配置并启用大模型。")
+            self.notice.setText(tr("仅在本机识别。如需辅助分隔姓名，请先在扫描设置中配置并启用大模型。", "Local only. To separate names with AI, configure and enable a model in Scan settings."))
         layout.addWidget(self.notice)
         self.progress = QProgressBar()
         self.progress.hide()
@@ -84,18 +94,18 @@ class PatentBatchDialog(QDialog):
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
         self.preview.setMaximumHeight(105)
-        self.preview.setAccessibleName("当前专利的完整核对结果")
+        self.preview.setAccessibleName(tr("当前专利的完整核对结果", "Full results for this patent"))
         self.preview.hide()
         layout.addWidget(self.preview)
-        self.summary = _label(f"共 {len(self.rows)} 项待核对。仅补全证据充分的空缺项，保留已有值。写入前自动备份。")
+        self.summary = _label(tr("共 {0} 项待核对。仅补全证据充分的空缺项，保留已有值。写入前自动备份。", "Items to review: {0}. Only well-supported missing fields will be filled. Existing values are kept. A backup is made before changes.").format(len(self.rows)))
         layout.addWidget(self.summary)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
-        self.review_button = _button("看原图核对发明人", self._review)
-        self.review_button.setToolTip("退出批量核对并打开选中的专利，未应用的建议不会保存")
-        self.cancel_button = _button("关闭", self.reject)
-        self.start_button = _button("开始核对", self._start)
-        self.apply_button = _button("备份并应用", self._apply)
+        self.review_button = _button(tr("看原图核对发明人", "Check inventors against original"), self._review)
+        self.review_button.setToolTip(tr("退出批量核对并打开选中的专利，未应用的建议不会保存", "Exit batch review and open this patent. Unapplied suggestions will be discarded."))
+        self.cancel_button = _button(tr("关闭", "Close"), self.reject)
+        self.start_button = _button(tr("开始核对", "Start review"), self._start)
+        self.apply_button = _button(tr("备份并应用", "Back up and apply"), self._apply)
         self.start_button.setEnabled(bool(self.rows))
         self.review_button.setEnabled(False)
         self.apply_button.setEnabled(False)
@@ -107,21 +117,21 @@ class PatentBatchDialog(QDialog):
         self.table.currentCellChanged.connect(self._select)
 
     def _show_originals(self):
-        self.table.setHorizontalHeaderLabels(["专利名称", "当前专利号", "当前发明人"])
+        self.table.setHorizontalHeaderLabels([tr("专利名称", "Patent title"), tr("当前专利号", "Current patent number"), tr("当前发明人", "Current inventors")])
         for i, row in enumerate(self.rows):
             for j, key in enumerate(("title", "patent_number", "inventors")):
-                self.table.setItem(i, j, QTableWidgetItem(row.get(key) or "（空）"))
+                self.table.setItem(i, j, QTableWidgetItem(row.get(key) or tr("（空）", "(empty)")))
 
     def _start(self):
         if self.worker or self.batch or not self.rows:
             return
         self.model.setEnabled(False)
         self.start_button.setEnabled(False)
-        self.summary.setText("正在核对，取消不会写入任何数据。")
+        self.summary.setText(tr("正在核对，取消不会写入任何数据。", "Reviewing. Canceling will leave your data unchanged."))
         self.progress.setRange(0, len(self.rows))
         self.progress.setValue(0)
-        self.progress.setFormat("已核对 %v / %m")
-        self.cancel_button.setText("取消核对")
+        self.progress.setFormat(tr("已核对 %v / %m", "Reviewed %v / %m"))
+        self.cancel_button.setText(tr("取消核对", "Cancel review"))
         self._run(_Work(self, settings=self.settings if self.model.isChecked() else None))
 
     def _apply(self):
@@ -131,7 +141,7 @@ class PatentBatchDialog(QDialog):
         self.review_button.setEnabled(False)
         self.cancel_button.setEnabled(False)
         self.progress.setRange(0, 0)
-        self.summary.setText("正在备份并应用修改，请等待写入完成。")
+        self.summary.setText(tr("正在备份并应用修改，请等待写入完成。", "Backing up and applying changes. Please wait…"))
         self._run(_Work(self, batch=self.batch))
 
     def _run(self, worker):
@@ -153,7 +163,7 @@ class PatentBatchDialog(QDialog):
         worker.deleteLater()
         self.worker = None
         self.progress.hide()
-        self.cancel_button.setText("关闭")
+        self.cancel_button.setText(tr("关闭", "Close"))
         self.cancel_button.setEnabled(True)
         if self.stopping:
             super().reject()
@@ -170,23 +180,23 @@ class PatentBatchDialog(QDialog):
         if worker.batch is not None:
             count, backup = worker.result
             self.updated_ids = {item.record["id"] for item in self.batch.ready}
-            self.table.setHorizontalHeaderItem(2, QTableWidgetItem("已写入内容"))
-            self.summary.setText(f"已更新 {count} 项。备份位于 {backup}")
-            self.apply_button.setText("已应用")
+            self.table.setHorizontalHeaderItem(2, QTableWidgetItem(tr("已写入内容", "Saved changes")))
+            self.summary.setText(tr("已更新 {0} 项。备份位于 {1}", "Items updated: {0}. Backup: {1}").format(count, backup))
+            self.apply_button.setText(tr("已应用", "Applied"))
         else:
             self.batch = worker.result
             if self.batch.cancelled:
                 super().reject()
                 return
-            self.table.setHorizontalHeaderLabels(["专利名称", "核对结果", "拟写入内容"])
+            self.table.setHorizontalHeaderLabels([tr("专利名称", "Patent title"), tr("核对结果", "Review results"), tr("拟写入内容", "Proposed changes")])
             for i, item in enumerate(self.batch.items):
-                self.table.setItem(i, 1, QTableWidgetItem(item.reason))
-                changes = "，".join(f"{LABELS[k]} {v}" for k, v in item.changes.items())
-                self.table.setItem(i, 2, QTableWidgetItem(changes or "保持原值"))
+                self.table.setItem(i, 1, QTableWidgetItem(_reason(item.reason)))
+                changes = tr("，", ", ").join(f"{ui_label(LABELS[k])} {v}" for k, v in item.changes.items())
+                self.table.setItem(i, 2, QTableWidgetItem(changes or tr("保持原值", "Keep current value")))
             count = len(self.batch.ready)
             review = sum(bool(item.needs_inventors) for item in self.batch.items)
-            self.summary.setText(f"{count} 项可应用，{review} 项仍需核对发明人。只写入右栏列出的修改。")
-            self.apply_button.setText(f"备份并应用 {count} 项")
+            self.summary.setText(tr("{0} 项可应用，{1} 项仍需核对发明人。只写入右栏列出的修改。", "Ready to apply: {0}. Inventor lists to review: {1}. Only changes on the right will be saved.").format(count, review))
+            self.apply_button.setText(tr("备份并应用 {0} 项", "Back up and apply ({0})").format(count))
             self.apply_button.setEnabled(bool(count))
             self.preview.show()
         first = next((i for i, item in enumerate(self.batch.items) if item.needs_inventors), 0)
@@ -199,9 +209,9 @@ class PatentBatchDialog(QDialog):
             self.review_button.setEnabled(False)
             return
         item = self.batch.items[index]
-        lines = [self.table.item(index, 0).text(), item.reason]
+        lines = [self.table.item(index, 0).text(), _reason(item.reason)]
         for key, value in item.changes.items():
-            lines.append(f"{LABELS[key]}　{item.record.get(key) or '（空）'} → {value}")
+            lines.append(tr("{0}　{1} → {2}", "{0}  {1} → {2}").format(ui_label(LABELS[key]), item.record.get(key) or tr("（空）", "(empty)"), value))
         self.preview.setPlainText("\n".join(lines))
         self.review_button.setEnabled(item.needs_inventors)
 
@@ -217,7 +227,7 @@ class PatentBatchDialog(QDialog):
             self.stopping = True
             self.worker.requestInterruption()
             self.cancel_button.setEnabled(False)
-            self.summary.setText("正在取消，等待当前识别结束。不会写入数据。")
+            self.summary.setText(tr("正在取消，等待当前识别结束。不会写入数据。", "Canceling after the current item. No data will be written."))
 
     def exec(self):
         try:

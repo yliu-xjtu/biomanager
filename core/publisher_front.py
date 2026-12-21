@@ -4,11 +4,8 @@ from dataclasses import dataclass
 from datetime import date
 
 from core.byline import split_byline
-from core.names import is_organization
+from core.names import JOURNAL_IMPRINT, is_organization
 
-_IMPRINT = re.compile(
-    r"(.{3,150}?)\s*,?\s+([1-9]\d{0,3})(?:\s*\((\d{1,3})\))?\s*"
-    r"\(((?:19|20)\d{2})\)\s+([eE]?\d{1,8}(?:\s*[-–—]\s*\d{1,8})?)")
 _EVENT = re.compile(
     r"((?:19|20)\d{2})\s+.{0,110}\b(?:conference|symposium|workshop|congress)\b.{0,150}", re.IGNORECASE)
 _DOI = re.compile(r"(?:doi\s*:?\s*|https?://(?:dx\.)?doi\.org/)(10\.\d{4,9}/\S+)", re.IGNORECASE)
@@ -110,9 +107,9 @@ def _journal(rows, height, subject):
         return {}
     # 期刊可能采用文章号而非传统页码。按出版社引文保留原标识，不能把 PDF 页数当页码。
     header = [line for line in rows if line.y < marker.y]
-    imprints = [m for line in header if (m := _IMPRINT.fullmatch(line.text))]
+    imprints = [m for line in header if (m := JOURNAL_IMPRINT.fullmatch(line.text))]
     parts = re.split(r"\.\s+doi\s*:\s*", subject.strip(), maxsplit=1, flags=re.IGNORECASE)
-    meta = _IMPRINT.fullmatch(parts[0]) if len(parts) == 2 else None
+    meta = JOURNAL_IMPRINT.fullmatch(parts[0]) if len(parts) == 2 else None
     if meta:
         imprints.append(meta)
     if not imprints:

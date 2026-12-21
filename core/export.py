@@ -63,6 +63,14 @@ def export_ris(papers):
     return "\n".join(lines)
 
 
+def _csv_cell(value):
+    # 保持字段内容完整，同时阻止表格软件把来自外部文档的文字解释成公式。
+    text = "" if value is None else str(value)
+    if re.match(r"^[\s\x00-\x1f\ufeff]*[=+@＝＋＠－-]", text):
+        return "'" + text
+    return text
+
+
 def export_patents_csv(patents):
     """导出专利为CSV格式"""
     if not patents:
@@ -82,9 +90,7 @@ def export_patents_csv(patents):
         row = {}
         for field in fieldnames:
             value = patent.get(field, '')
-            if value is None:
-                value = ''
-            row[field] = str(value)
+            row[field] = _csv_cell(value)
         writer.writerow(row)
     
     return output.getvalue()
@@ -111,9 +117,7 @@ def export_softwares_csv(softwares):
             value = software.get(field, '')
             if field == 'title' and not value:
                 value = software.get('software_name', '')
-            if value is None:
-                value = ''
-            row[field] = str(value)
+            row[field] = _csv_cell(value)
         writer.writerow(row)
     
     return output.getvalue()

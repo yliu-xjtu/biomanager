@@ -81,7 +81,7 @@ class ExportTests(unittest.TestCase):
         table.selectRow(0)
         paper = window.paper_model.get_paper_at(0)
         expected = export_gbt7714([paper])
-        self.assertIn("LIU Y. 张三", expected)
+        self.assertIn("LIU Y, 张三.", expected)
         app.clipboard().clear()
         QTest.keyClick(table, Qt.Key_C, Qt.ControlModifier)
         self.assertEqual(app.clipboard().text(), expected)

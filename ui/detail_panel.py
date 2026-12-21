@@ -8,14 +8,16 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QSizePolicy
 from typing import Dict
 
+from core.i18n import label as ui_label, tr
+from core.paper_kind import ENTRY_LABELS, impact_tooltip, paper_entry, publication_type
 from ui.file_opener import open_local_path
 from ui.table_model import format_confidence
-from ui.ocr_worker import finish_ocr, start_ocr
+from ui.ocr_worker import finish_ocr, install_ocr_action, start_ocr
 
 class AuthorsDialog(QDialog):
     def __init__(self, parent=None, authors_text=""):
         super().__init__(parent)
-        self.setWindowTitle("调整作者顺序")
+        self.setWindowTitle(tr("调整作者顺序", "Reorder authors"))
         self.setMinimumWidth(500)
         self.setMinimumHeight(400)
         self.authors = []
@@ -24,7 +26,7 @@ class AuthorsDialog(QDialog):
     def _init_ui(self, authors_text):
         layout = QVBoxLayout(self)
         
-        hint = QLabel("提示：双击作者可编辑，拖拽可调整顺序")
+        hint = QLabel(tr("提示：双击作者可编辑，拖拽可调整顺序", "Double-click a name to edit it. Drag to reorder."))
         hint.setStyleSheet("color: gray; font-size: 12px;")
         layout.addWidget(hint)
         
@@ -44,23 +46,23 @@ class AuthorsDialog(QDialog):
         
         btn_layout = QHBoxLayout()
         
-        self.add_btn = QPushButton("+ 添加")
+        self.add_btn = QPushButton(tr("+ 添加", "+ Add"))
         self.add_btn.clicked.connect(self._add_author)
         btn_layout.addWidget(self.add_btn)
         
-        self.up_btn = QPushButton("上移")
+        self.up_btn = QPushButton(tr("上移", "Move up"))
         self.up_btn.clicked.connect(self._move_up)
         btn_layout.addWidget(self.up_btn)
         
-        self.down_btn = QPushButton("下移")
+        self.down_btn = QPushButton(tr("下移", "Move down"))
         self.down_btn.clicked.connect(self._move_down)
         btn_layout.addWidget(self.down_btn)
         
-        self.edit_btn = QPushButton("编辑")
+        self.edit_btn = QPushButton(tr("编辑", "Edit"))
         self.edit_btn.clicked.connect(self._edit_selected)
         btn_layout.addWidget(self.edit_btn)
         
-        self.delete_btn = QPushButton("删除")
+        self.delete_btn = QPushButton(tr("删除", "Delete"))
         self.delete_btn.clicked.connect(self._delete)
         btn_layout.addWidget(self.delete_btn)
         
@@ -86,7 +88,7 @@ class AuthorsDialog(QDialog):
             self.authors_list.setCurrentRow(current_row + 1)
     
     def _edit_author(self, item):
-        new_text, ok = QInputDialog.getText(self, "编辑作者", "请输入新的作者姓名:", 
+        new_text, ok = QInputDialog.getText(self, tr("编辑作者", "Edit author"), tr("请输入新的作者姓名:", "Enter the updated author name"),
                                             text=item.text())
         if ok and new_text.strip():
             item.setText(new_text.strip())
@@ -97,7 +99,7 @@ class AuthorsDialog(QDialog):
             self._edit_author(self.authors_list.currentItem())
     
     def _add_author(self):
-        new_text, ok = QInputDialog.getText(self, "添加作者", "请输入新作者姓名:")
+        new_text, ok = QInputDialog.getText(self, tr("添加作者", "Add author"), tr("请输入新作者姓名:", "Enter the new author’s name"))
         if ok and new_text.strip():
             item = QListWidgetItem(new_text.strip())
             item.setFlags(item.flags() | Qt.ItemIsEditable)
@@ -164,7 +166,7 @@ class DetailPanel(QWidget):
         
         self.open_btn = QPushButton()
         self.open_btn.setIcon(self.style().standardIcon(QStyle.SP_FileIcon))
-        self.open_btn.setToolTip("打开PDF")
+        self.open_btn.setToolTip(tr("打开PDF", "Open PDF"))
         self.open_btn.setFixedSize(28, 28)
         self.open_btn.clicked.connect(self._open_pdf)
         file_info.addWidget(self.open_btn)
@@ -172,50 +174,50 @@ class DetailPanel(QWidget):
         self.filepath_label = AttachmentLabel()
         self.filepath_label.setStyleSheet("font-size: 12px;")
         file_info.addWidget(self.filepath_label, 1)
-        self.files_button = QPushButton("PDF 附件")
-        self.files_button.setToolTip("查看全部附件，添加 PDF 或替换所选关联")
+        self.files_button = QPushButton(tr("PDF 附件", "PDF files"))
+        self.files_button.setToolTip(tr("查看全部附件，添加 PDF 或替换所选关联", "View all files, add a PDF or replace a link"))
         self.files_button.setEnabled(False)
         self.files_button.clicked.connect(self._show_files)
         file_info.addWidget(self.files_button)
         
         layout.addLayout(file_info)
         
-        info_group = QGroupBox("文献信息")
+        info_group = QGroupBox(tr("文献信息", "Paper details"))
         info_group.setStyleSheet("QGroupBox { font-weight: bold; }")
         form = QFormLayout()
         form.setVerticalSpacing(6)
         form.setHorizontalSpacing(10)
         
         self.title_edit = QLineEdit()
-        self.title_edit.setPlaceholderText("论文标题")
+        self.title_edit.setPlaceholderText(tr("论文标题", "Paper title"))
         self.title_edit.setMinimumHeight(24)
-        form.addRow("标题:", self.title_edit)
+        form.addRow(tr("标题:", "Title"), self.title_edit)
         
         authors_layout = QHBoxLayout()
         authors_layout.setSpacing(4)
         self.authors_edit = QLineEdit()
-        self.authors_edit.setPlaceholderText("作者1; 作者2; ...")
+        self.authors_edit.setPlaceholderText(tr("作者1; 作者2; ...", "Author 1; Author 2; …"))
         self.authors_edit.setMinimumHeight(24)
         authors_layout.addWidget(self.authors_edit, 1)
         
-        self.authors_btn = QPushButton("顺序")
-        self.authors_btn.setFixedWidth(50)
+        self.authors_btn = QPushButton(tr("顺序", "Order"))
+        self.authors_btn.setMinimumWidth(50)
         self.authors_btn.setMinimumHeight(24)
         self.authors_btn.clicked.connect(self._open_authors_dialog)
         authors_layout.addWidget(self.authors_btn)
         
-        form.addRow("作者:", authors_layout)
+        form.addRow(tr("作者:", "Authors"), authors_layout)
         
         row2 = QHBoxLayout()
         row2.setSpacing(8)
         self.year_edit = QLineEdit()
-        self.year_edit.setPlaceholderText("年份")
+        self.year_edit.setPlaceholderText(tr("年份", "Year"))
         self.year_edit.setFixedWidth(60)
         self.year_edit.setMinimumHeight(24)
         row2.addWidget(self.year_edit)
         
         self.venue_edit = QLineEdit()
-        self.venue_edit.setPlaceholderText("期刊/会议")
+        self.venue_edit.setPlaceholderText(tr("期刊/会议", "Journal / conference"))
         self.venue_edit.setMinimumHeight(24)
         row2.addWidget(self.venue_edit, 1)
         
@@ -225,13 +227,13 @@ class DetailPanel(QWidget):
         self.impact_factor_edit.setMinimumHeight(24)
         row2.addWidget(self.impact_factor_edit)
         
-        self.if_btn = QPushButton("查询")
-        self.if_btn.setFixedWidth(50)
+        self.if_btn = QPushButton(tr("查询", "Find"))
+        self.if_btn.setMinimumWidth(50)
         self.if_btn.setMinimumHeight(24)
         self.if_btn.clicked.connect(self._query_impact_factor)
         row2.addWidget(self.if_btn)
         
-        form.addRow("年份/期刊/IF:", row2)
+        form.addRow(tr("年份/刊会/IF:", "Year / venue / IF"), row2)
         
         doi_layout = QHBoxLayout()
         doi_layout.setSpacing(4)
@@ -240,8 +242,9 @@ class DetailPanel(QWidget):
         self.doi_edit.setMinimumHeight(24)
         doi_layout.addWidget(self.doi_edit, 1)
         
-        self.doi_query_btn = QPushButton("查询")
-        self.doi_query_btn.setFixedWidth(50)
+        self.doi_query_btn = QPushButton(tr("查询", "Find"))
+        self.doi_query_btn.setToolTip(tr("按 DOI 查询 Crossref，必要时再查 OpenAlex", "Look up the DOI in Crossref, then OpenAlex if needed"))
+        self.doi_query_btn.setMinimumWidth(50)
         self.doi_query_btn.setMinimumHeight(24)
         self.doi_query_btn.clicked.connect(self._query_by_doi)
         doi_layout.addWidget(self.doi_query_btn)
@@ -256,122 +259,116 @@ class DetailPanel(QWidget):
         volume_layout = QHBoxLayout()
         volume_layout.setSpacing(8)
         self.volume_edit = QLineEdit()
-        self.volume_edit.setPlaceholderText("卷")
+        self.volume_edit.setPlaceholderText(tr("卷", "Vol."))
         self.volume_edit.setFixedWidth(60)
         self.volume_edit.setMinimumHeight(24)
         volume_layout.addWidget(self.volume_edit)
         
         self.issue_edit = QLineEdit()
-        self.issue_edit.setPlaceholderText("期")
+        self.issue_edit.setPlaceholderText(tr("期", "No."))
         self.issue_edit.setFixedWidth(40)
         self.issue_edit.setMinimumHeight(24)
         volume_layout.addWidget(self.issue_edit)
         
         self.pages_edit = QLineEdit()
-        self.pages_edit.setPlaceholderText("页码")
+        self.pages_edit.setPlaceholderText(tr("页码", "Pages"))
         self.pages_edit.setMinimumHeight(24)
         volume_layout.addWidget(self.pages_edit, 1)
         
-        form.addRow("卷/期/页:", volume_layout)
+        form.addRow(tr("卷/期/页:", "Vol. / issue / pages"), volume_layout)
         
         entry_layout = QHBoxLayout()
         entry_layout.setSpacing(8)
         self.entry_type_combo = QComboBox()
-        self.entry_type_combo.addItems([
-            'article',       # 期刊论文
-            'inproceedings', # 会议论文
-            'book',          # 专著
-            'proceedings',   # 会议录
-            'phdthesis',     # 博士学位论文
-            'mastersthesis', # 硕士学位论文
-            'misc',          # 其他
-            'techreport',    # 技术报告
-            'unpublished',   # 未发表
-            'patent'         # 专利
-        ])
+        for entry, label in ENTRY_LABELS.items():
+            self.entry_type_combo.addItem(ui_label(label), entry)
+            index = self.entry_type_combo.count() - 1
+            self.entry_type_combo.setItemData(index, entry or tr("类型待确认", "Unconfirmed"), Qt.ToolTipRole)
         self.entry_type_combo.setMinimumHeight(24)
-        self.entry_type_combo.setToolTip("BibTeX条目类型")
+        self.entry_type_combo.setToolTip(tr("选择论文类型，保存时同步更新 BibTeX 条目类型。会议论文不使用期刊影响因子。", "Saving updates the BibTeX entry type. Journal impact factors do not apply to conference papers."))
+        self.entry_type_combo.currentIndexChanged.connect(self._type_changed)
         entry_layout.addWidget(self.entry_type_combo)
         
         self.bibtex_key_edit = QLineEdit()
-        self.bibtex_key_edit.setPlaceholderText("BibTeX Key")
+        self.bibtex_key_edit.setPlaceholderText(tr("BibTeX Key", "Key"))
         self.bibtex_key_edit.setMinimumHeight(24)
         entry_layout.addWidget(self.bibtex_key_edit, 1)
         
-        self.bibtex_key_btn = QPushButton("重新生成")
-        self.bibtex_key_btn.setFixedWidth(70)
+        self.bibtex_key_btn = QPushButton(tr("重新生成", "Regenerate"))
+        self.bibtex_key_btn.setMinimumWidth(70)
         self.bibtex_key_btn.setMinimumHeight(24)
         self.bibtex_key_btn.clicked.connect(self._regenerate_bibtex_key)
         entry_layout.addWidget(self.bibtex_key_btn)
         
-        form.addRow("类型/BibTeX Key:", entry_layout)
+        form.addRow(tr("类型/引用键:", "Type / cite key"), entry_layout)
         
         # 标签行
         tag_layout = QHBoxLayout()
         tag_layout.setSpacing(4)
         self.tag_edit = QLineEdit()
-        self.tag_edit.setPlaceholderText("标签1; 标签2; ...")
+        self.tag_edit.setPlaceholderText(tr("标签1; 标签2; ...", "Tag 1; Tag 2; …"))
         self.tag_edit.setMinimumHeight(24)
         tag_layout.addWidget(self.tag_edit, 1)
-        form.addRow("标签:", tag_layout)
+        form.addRow(tr("标签:", "Tags"), tag_layout)
         
         meta_layout = QHBoxLayout()
         meta_layout.setSpacing(15)
         self.confidence_edit = QLineEdit()
-        self.confidence_edit.setPlaceholderText("置信度")
+        self.confidence_edit.setPlaceholderText(tr("置信度", "Confidence"))
         self.confidence_edit.setReadOnly(True)
         self.confidence_edit.setFixedWidth(80)
         self.confidence_edit.setMinimumHeight(24)
         meta_layout.addWidget(self.confidence_edit)
         
         self.source_edit = QLineEdit()
-        self.source_edit.setPlaceholderText("来源")
+        self.source_edit.setPlaceholderText(tr("来源", "Source"))
         self.source_edit.setReadOnly(True)
         self.source_edit.setMinimumHeight(24)
         meta_layout.addWidget(self.source_edit, 1)
         
-        self.auto_tag_btn = QPushButton("自动标签")
-        self.auto_tag_btn.setFixedWidth(70)
+        self.auto_tag_btn = QPushButton(tr("自动标签", "Auto-tag"))
+        self.auto_tag_btn.setMinimumWidth(70)
         self.auto_tag_btn.setMinimumHeight(24)
-        self.auto_tag_btn.setToolTip("自动添加标签：期刊/会议、中文/英文")
+        self.auto_tag_btn.setToolTip(tr("自动添加标签：期刊/会议、中文/英文", "Add tags by publication type and language"))
         self.auto_tag_btn.clicked.connect(self._auto_tag_selected)
         meta_layout.addWidget(self.auto_tag_btn)
         
-        form.addRow("元数据:", meta_layout)
+        form.addRow(tr("元数据:", "Metadata"), meta_layout)
         
         info_group.setLayout(form)
         layout.addWidget(info_group)
         
-        ocr_group = QGroupBox("OCR / 文本解析")
+        ocr_group = QGroupBox(tr("OCR / 文本解析", "OCR / text parsing"))
         ocr_group.setStyleSheet("QGroupBox { font-weight: bold; }")
         ocr_layout = QVBoxLayout()
         ocr_layout.setSpacing(6)
         
         self.ocr_result = QTextEdit()
         self.ocr_result.setAcceptRichText(False)
-        self.ocr_result.setPlaceholderText("点击“触发OCR”自动识别，或粘贴文本后点击“解析并应用”")
+        self.ocr_result.setPlaceholderText(tr("点击 OCR 按钮识别首页，或粘贴文本后点击“解析并应用”", "Run OCR on the first page or paste text and click Parse and apply."))
         self.ocr_result.setMaximumHeight(100)
         ocr_layout.addWidget(self.ocr_result)
         
         ocr_btn_layout = QHBoxLayout()
         ocr_btn_layout.setSpacing(8)
-        self.ocr_btn = QPushButton("触发OCR")
+        self.ocr_btn = QPushButton()
         self.ocr_btn.setMinimumHeight(24)
         self.ocr_btn.clicked.connect(self._trigger_ocr)
         ocr_btn_layout.addWidget(self.ocr_btn)
         
-        self.parse_btn = QPushButton("解析并应用")
+        self.parse_btn = QPushButton(tr("解析并应用", "Parse and apply"))
         self.parse_btn.setMinimumHeight(24)
         self.parse_btn.clicked.connect(self._parse_manual_text)
-        self.parse_btn.setToolTip("只自动补充空白字段，已有内容可在“核对识别结果”中选择替换")
+        self.parse_btn.setToolTip(tr("只自动补充空白字段，已有内容可在“核对识别结果”中选择替换", "Fills blank fields only. Use Review results to replace existing values."))
         ocr_btn_layout.addWidget(self.parse_btn)
-        self.ocr_review_btn = QPushButton("核对识别结果…")
-        self.ocr_review_btn.setToolTip("比较当前值和识别结果，逐项勾选要采用的字段。不会再次联网。")
+        self.ocr_review_btn = QPushButton(tr("核对识别结果…", "Review results…"))
+        self.ocr_review_btn.setToolTip(tr("比较当前值和识别结果，逐项勾选要采用的字段。不会再次联网。", "Compare and select changes to apply. No further network requests."))
         self.ocr_review_btn.setEnabled(False)
         self.ocr_review_btn.clicked.connect(self._review_ocr_result)
         ocr_btn_layout.addWidget(self.ocr_review_btn)
         ocr_btn_layout.addStretch(1)
         ocr_layout.addLayout(ocr_btn_layout)
+        install_ocr_action(self, ocr_layout)
         self.ocr_hint = QLabel()
         self.ocr_hint.setTextFormat(Qt.PlainText)
         self.ocr_hint.setWordWrap(True)
@@ -384,32 +381,33 @@ class DetailPanel(QWidget):
         action_layout = QHBoxLayout()
         action_layout.setSpacing(10)
         
-        self.save_btn = QPushButton("保存")
+        self.save_btn = QPushButton(tr("保存", "Save"))
         self.save_btn.setMinimumHeight(28)
         self.save_btn.clicked.connect(self._save_changes)
         action_layout.addWidget(self.save_btn)
         
-        self.doi_btn = QPushButton("查找 DOI")
-        self.doi_btn.setToolTip("按 DOI 或当前题名、作者、年份在线检索，核对后填入表单")
+        self.doi_btn = QPushButton(tr("查找 DOI", "Find DOI"))
+        self.doi_btn.setToolTip(tr("向 Crossref 和 OpenAlex 查询 DOI 或题名。作者和年份只在本机比对", "Search Crossref and OpenAlex by DOI or title. Authors and years are compared locally."))
         self.doi_btn.setMinimumHeight(28)
         self.doi_btn.clicked.connect(self._resolve_doi)
         action_layout.addWidget(self.doi_btn)
         
-        self.if_update_btn = QPushButton("更新IF")
+        self.if_update_btn = QPushButton(tr("更新IF", "Update IF"))
         self.if_update_btn.setMinimumHeight(28)
-        self.if_update_btn.setToolTip("更新选中文献的影响因子")
+        self.if_update_btn.setToolTip(tr("查看或更新选中论文的影响因子，未选中时使用当前筛选结果",
+                                         "Review or update impact factors for selected papers, or all filtered papers when none are selected"))
         self.if_update_btn.clicked.connect(self._update_selected_impact_factors)
         action_layout.addWidget(self.if_update_btn)
         
-        self.doi_update_all_btn = QPushButton("按DOI更新")
+        self.doi_update_all_btn = QPushButton(tr("按DOI更新", "Update by DOI"))
         self.doi_update_all_btn.setMinimumHeight(28)
-        self.doi_update_all_btn.setToolTip("按已有 DOI 查询选中论文，预览后勾选要写入的字段")
+        self.doi_update_all_btn.setToolTip(tr("按所选论文的 DOI 查询 Crossref，必要时再查 OpenAlex，预览后写入", "Check selected DOIs with Crossref and, if needed, OpenAlex. Preview changes before applying."))
         self.doi_update_all_btn.clicked.connect(self._update_selected_by_doi)
         action_layout.addWidget(self.doi_update_all_btn)
         
-        self.bibkey_update_btn = QPushButton("更新BibKey")
+        self.bibkey_update_btn = QPushButton(tr("更新BibKey", "Update BibKey"))
         self.bibkey_update_btn.setMinimumHeight(28)
-        self.bibkey_update_btn.setToolTip("重新生成选中文献的BibTeX Key")
+        self.bibkey_update_btn.setToolTip(tr("重新生成选中文献的BibTeX Key", "Regenerate BibTeX keys for selected papers"))
         self.bibkey_update_btn.clicked.connect(self._update_selected_bibkeys)
         action_layout.addWidget(self.bibkey_update_btn)
         
@@ -449,20 +447,19 @@ class DetailPanel(QWidget):
         self.volume_edit.setText(paper.get('volume', '') or '')
         self.issue_edit.setText(paper.get('issue', '') or '')
         self.pages_edit.setText(paper.get('pages', '') or '')
-        self.entry_type_combo.setCurrentText(paper.get('entry_type', 'article'))
+        self.entry_type_combo.setCurrentIndex(self.entry_type_combo.findData(paper_entry(paper)))
         
         self.bibtex_key_edit.setText(paper.get('bibtex_key', '') or '')
         self.confidence_edit.setText(format_confidence(paper.get('confidence'), paper.get('source')))
         
-        impact_factor = paper.get('impact_factor')
-        self.impact_factor_edit.setText(str(impact_factor) if impact_factor is not None else "")
+        self._show_impact(paper)
         
         source_map = {
-            'pdf': 'PDF元数据',
-            'doi_lookup': 'DOI查询',
-            'auto': '自动匹配',
-            'review': '待审核',
-            'none': '无'
+            'pdf': tr("PDF元数据", "PDF metadata"),
+            'doi_lookup': tr("DOI查询", "DOI lookup"),
+            'auto': tr("自动匹配", "Auto-match"),
+            'review': tr("待审核", "Needs review"),
+            'none': tr("无", "None")
         }
         self.source_edit.setText(source_map.get(paper.get('source', ''), paper.get('source', '')))
         
@@ -476,7 +473,7 @@ class DetailPanel(QWidget):
         self.filepath_label.setText(path)
         count = paper.get("file_count", int(bool(path)))
         self.files_button.setEnabled(bool(paper))
-        self.files_button.setText(f"PDF 附件（{count}）" if paper else "PDF 附件")
+        self.files_button.setText(tr("PDF 附件（{0}）", "PDF files ({0})").format(count) if paper else tr("PDF 附件", "PDF files"))
 
     def _show_files(self):
         if self.current_paper:
@@ -515,7 +512,7 @@ class DetailPanel(QWidget):
             new_authors = dialog.get_authors_text()
             if new_authors != authors_text:
                 self.authors_edit.setText(new_authors)
-                self.status_label.setText("作者顺序已更新，请保存")
+                self.status_label.setText(tr("作者顺序已更新，请保存", "Author order updated. Save to keep the changes."))
                 self.status_label.setStyleSheet("color: green;")
     
     def _open_pdf(self):
@@ -530,13 +527,13 @@ class DetailPanel(QWidget):
             return
         
         if self.ocr_in_progress:
-            self.status_label.setText("OCR 正在进行中，请稍候...")
+            self.status_label.setText(tr("OCR 正在进行中，请稍候...", "OCR in progress. Please wait…"))
             self.status_label.setStyleSheet("color: orange;")
             return
         
         file_path = self.current_paper.get('file_path')
         if not file_path:
-            self.status_label.setText("无PDF文件路径")
+            self.status_label.setText(tr("无PDF文件路径", "No PDF path"))
             self.status_label.setStyleSheet("color: red;")
             return
         
@@ -561,19 +558,19 @@ class DetailPanel(QWidget):
             return
         if self.ocr_result.document().revision() != self._ocr_revision:
             self._ocr_text_changed()
-            self.status_label.setText("识别期间文本已编辑，保留当前输入。")
+            self.status_label.setText(tr("识别期间文本已编辑，保留当前输入。", "Text was edited during recognition. Your input was kept."))
             return
         self.ocr_result.setPlainText(result)
         
         if result.startswith("[OCR Error]"):
-            self.status_label.setText("OCR失败")
+            self.status_label.setText(tr("OCR失败", "OCR failed"))
             self.status_label.setStyleSheet("color: red;")
         elif result.startswith("[OCR Warning]") or result.startswith("[OCR Result]") or len(result.strip()) < 10:
-            self.status_label.setText("未识别到有效文本")
+            self.status_label.setText(tr("未识别到有效文本", "No readable text found"))
             self.status_label.setStyleSheet("color: orange;")
         else:
             char_count = len(result)
-            self.status_label.setText(f"OCR成功，识别 {char_count} 字符")
+            self.status_label.setText(tr("OCR成功，识别 {0} 字符", "OCR complete. Characters recognized: {0}").format(char_count))
             self.status_label.setStyleSheet("color: green;")
             # 自动回填始终在本机解析，旧版启用大模型的配置也不能触发文字上传。
             self._parse_ocr_text()
@@ -590,8 +587,8 @@ class DetailPanel(QWidget):
             return None
         host = confirmed["host"]
         if QMessageBox.question(
-            self, "使用大模型解析",
-            f"是否将文本框中的前 3000 个字符发送到 {host} 解析？选择“否”将仅在本机解析。",
+            self, tr("使用大模型解析", "Parse with AI"),
+            tr("是否将文本框中的前 3000 个字符发送到 {0} 解析？选择“否”将仅在本机解析。", "Send the first 3,000 characters to {0} for parsing? Choose No to parse locally.").format(host),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         ) == QMessageBox.Yes:
             return confirmed
@@ -602,7 +599,7 @@ class DetailPanel(QWidget):
             return
         text = self.ocr_result.toPlainText().strip()
         if not text or text.startswith("[OCR "):
-            self.status_label.setText("请先在文本框中输入或粘贴内容")
+            self.status_label.setText(tr("请先在文本框中输入或粘贴内容", "Enter or paste some text first."))
             self.status_label.setStyleSheet("color: orange;")
             return
         
@@ -625,7 +622,7 @@ class DetailPanel(QWidget):
             # 自动应用解析结果
             self._apply_ocr_result()
         else:
-            self.status_label.setText("未能从文本中解析出有效信息")
+            self.status_label.setText(tr("未能从文本中解析出有效信息", "Could not extract any usable information from this text."))
             self.status_label.setStyleSheet("color: orange;")
     
     def _regenerate_bibtex_key(self):
@@ -639,7 +636,7 @@ class DetailPanel(QWidget):
         }
         new_key = generate_bibtex_key(paper)
         self.bibtex_key_edit.setText(new_key)
-        self.status_label.setText(f"BibTeX Key 已更新: {new_key}")
+        self.status_label.setText(tr("BibTeX Key 已更新: {0}", "BibTeX key updated: {0}").format(new_key))
         self.status_label.setStyleSheet("color: green;")
     
     def _ocr_changes(self, form):
@@ -653,15 +650,18 @@ class DetailPanel(QWidget):
         if doi:
             for origin in (form, self._baseline):
                 if origin["doi"].strip() and (valid_doi(origin["doi"]) or "").casefold() != doi.casefold():
-                    raise ValueError("识别的 DOI 与当前论文不符，请检查原文。")
+                    raise ValueError(tr("识别的 DOI 与当前论文不符，请检查原文。", "The detected DOI differs from this paper’s DOI. Check the original."))
             if self.db:
                 other = self.db.get_paper_by_doi(doi)
                 if other and other["id"] != self.current_paper["id"]:
-                    raise ValueError(f"识别的 DOI 已属于论文 #{other['id']}，请先核实附件。")
+                    raise ValueError(tr("识别的 DOI 已属于论文 #{0}，请先核实附件。", "This DOI belongs to paper #{0}. Check the attachment first.").format(other['id']))
             if form["doi"].strip():
                 values.pop("doi")
         if titles_conflict(form["title"], values.get("title")):
-            raise ValueError("识别的标题与当前论文不符，请检查原文。")
+            raise ValueError(tr("识别的标题与当前论文不符，请检查原文。", "The detected title differs from this paper’s title. Check the original."))
+        from core.names import same_authors
+        if "authors" in values and same_authors(form["authors"], values["authors"]):
+            del values["authors"]
         return {key: str(value) for key, value in values.items() if form[key].strip() != str(value)}
 
     def _apply_ocr_result(self):
@@ -671,7 +671,7 @@ class DetailPanel(QWidget):
         try:
             values = self._ocr_changes(form)
         except Exception as exc:
-            self.status_label.setText(str(exc) if isinstance(exc, ValueError) else "无法核对论文，未自动填入。")
+            self.status_label.setText(str(exc) if isinstance(exc, ValueError) else tr("无法核对论文，未自动填入。", "Could not verify this paper. No fields were filled."))
             self.status_label.setStyleSheet("color: orange;")
             return
         applied = 0
@@ -683,18 +683,18 @@ class DetailPanel(QWidget):
             else:
                 pending[key] = value
         if pending:
-            message = f"另有 {len(pending)} 项与表单不同。" if applied else f"有 {len(pending)} 项与表单不同。"
+            message = tr("另有 {0} 项与表单不同。", "Additional fields that differ: {0}.").format(len(pending)) if applied else tr("有 {0} 项与表单不同。", "Fields that differ: {0}.").format(len(pending))
             if "authors" in pending:
                 from core.names import normalize_authors
                 old = normalize_authors(form["authors"])
                 old_count = old.count(";") + 1 if old else 0
                 count = pending["authors"].count(";") + 1
-                message = (f"识别到 {count} 位作者，表单中有 {old_count} 位。"
-                           if count != old_count else "识别的作者与表单不同。")
-            self.ocr_hint.setText(message + "点击“核对识别结果…”选择要替换的字段。")
+                message = (tr("识别到 {0} 位作者，表单中有 {1} 位。", "Authors found: {0}. Authors on the form: {1}.").format(count, old_count)
+                           if count != old_count else tr("识别的作者与表单不同。", "The authors differ from those on the form."))
+            self.ocr_hint.setText(message + tr("点击“核对识别结果…”选择要替换的字段。", " Use Review results… to choose fields to replace."))
             self.ocr_hint.show()
-        status = "已有值和手动清空的字段已保留。" if pending else "没有可更新的识别字段。"
-        self.status_label.setText(f"已补充 {applied} 项，请核对后保存" if applied else status)
+        status = tr("已有值和手动清空的字段已保留。", "Existing values and fields you cleared were kept.") if pending else tr("没有可更新的识别字段。", "No recognized fields to update.")
+        self.status_label.setText(tr("已补充 {0} 项，请核对后保存", "Fields filled: {0}. Review and save.").format(applied) if applied else status)
         self.status_label.setStyleSheet("color: green;" if applied else "")
 
     def _review_ocr_result(self):
@@ -715,10 +715,10 @@ class DetailPanel(QWidget):
             changes = self._ocr_changes(form)
             if not changes:
                 self.ocr_hint.hide()
-                self.status_label.setText("没有可更新的识别字段，请检查原文。")
+                self.status_label.setText(tr("没有可更新的识别字段，请检查原文。", "No recognized fields to update. Check the original."))
                 return
             paper = {"id": target["id"], **form}
-            note = "勾选作者将替换整个作者列表，请核对姓名、人数和顺序。" if "authors" in changes else ""
+            note = tr("勾选作者将替换整个作者列表，请核对姓名、人数和顺序。", "Selecting authors replaces the entire list. Check the names, count and order.") if "authors" in changes else ""
             dialog = MetadataDialog("ocr", self, form=paper, suggestion=Suggestion(paper, changes, note))
             try:
                 if dialog.exec() != QDialog.Accepted:
@@ -729,14 +729,14 @@ class DetailPanel(QWidget):
             if (self.current_paper is not target or self.db is not db or form != self._form()
                     or revision != self.ocr_result.document().revision()
                     or not selected.items() <= self._ocr_changes(form).items()):
-                raise ValueError("论文、表单或识别文字已变更，请重新核对。")
+                raise ValueError(tr("论文、表单或识别文字已变更，请重新核对。", "The paper, form or recognized text changed. Review again."))
             for key, value in selected.items():
                 getattr(self, f"{key}_edit").setText(value)
             self.ocr_hint.hide()
-            self.status_label.setText(f"已应用 {len(selected)} 项到表单，请核对后保存。")
+            self.status_label.setText(tr("已应用 {0} 项到表单，请核对后保存。", "Changes applied to the form: {0}. Review and save.").format(len(selected)))
             self.status_label.setStyleSheet("")
         except Exception as exc:
-            self.status_label.setText(str(exc) if isinstance(exc, ValueError) else "无法核对识别结果，请重试。")
+            self.status_label.setText(str(exc) if isinstance(exc, ValueError) else tr("无法核对识别结果，请重试。", "Could not compare the results. Try again."))
             self.status_label.setStyleSheet("color: orange;")
 
     def _extract_from_ocr(self, text: str, *, llm_settings=None) -> Dict:
@@ -771,28 +771,23 @@ class DetailPanel(QWidget):
             result.update(extra)
         return result
     
-    def _infer_publication_type(self, entry_type: str) -> str:
-        """从entry_type推断publication_type"""
-        mapping = {
-            'article': 'journal',
-            'inproceedings': 'conference',
-            'proceedings': 'conference',
-            'book': 'book',
-            'inbook': 'book',
-            'incollection': 'book',
-            'phdthesis': 'other',
-            'mastersthesis': 'other',
-            'techreport': 'other',
-            'misc': 'other',
-            'unpublished': 'other',
-            'patent': 'other'
-        }
-        return mapping.get(entry_type, 'other')
-    
+    def _type_changed(self):
+        enabled = publication_type(self.entry_type_combo.currentData()) not in ("conference", "book")
+        self.impact_factor_edit.setEnabled(enabled)
+        self.if_btn.setEnabled(enabled)
+        self.impact_factor_edit.setPlaceholderText("IF" if enabled else "—")
+
+    def _show_impact(self, paper):
+        value = paper.get("impact_factor")
+        if publication_type(paper_entry(paper)) in ("conference", "book"):
+            value = None
+        self.impact_factor_edit.setText(str(value) if value is not None else "")
+        self.impact_factor_edit.setToolTip(impact_tooltip(paper))
+
     def _form(self):
         from core.metadata import LABELS
         return {**{key: getattr(self, f"{key}_edit").text() for key in LABELS},
-                "entry_type": self.entry_type_combo.currentText(), "tags": self.tag_edit.text()}
+                "entry_type": self.entry_type_combo.currentData(), "tags": self.tag_edit.text()}
 
     def _save_changes(self):
         if not self.current_paper or not self.db:
@@ -804,25 +799,28 @@ class DetailPanel(QWidget):
             form = self._form()
             updates = {k: v.strip() or None for k, v in form.items() if v != self._baseline[k]}
             if not updates:
-                self.status_label.setText("没有待保存的修改")
+                self.status_label.setText(tr("没有待保存的修改", "No changes to save"))
                 return
             if updates.get("year"):
                 year = updates["year"]
                 if not (len(year) == 4 and year.isascii() and year.isdigit() and 1000 <= int(year) <= 2999):
-                    raise ValueError("年份应为四位数字。")
+                    raise ValueError(tr("年份应为四位数字。", "Enter a four-digit year."))
                 updates["year"] = int(year)
             if updates.get("doi"):
                 doi = valid_doi(updates["doi"])
                 if not doi:
-                    raise ValueError("DOI 格式有误，请检查后保存。")
+                    raise ValueError(tr("DOI 格式有误，请检查后保存。", "Check the DOI format before saving."))
                 updates["doi"] = doi
             if updates.get("impact_factor"):
                 factor = float(updates["impact_factor"])
                 if not isfinite(factor) or factor < 0:
-                    raise ValueError("影响因子应为非负数。")
+                    raise ValueError(tr("影响因子应为非负数。", "The impact factor must be zero or greater."))
                 updates["impact_factor"] = factor
             if "entry_type" in updates:
-                updates["publication_type"] = self._infer_publication_type(updates["entry_type"])
+                updates["publication_type"] = publication_type(updates["entry_type"])
+                updates["entry_type"] = updates["entry_type"] or "article"
+                if updates["publication_type"] in ("conference", "book"):
+                    updates["impact_factor"] = None
             if ({"title", "authors", "year"} & updates.keys()
                     and "bibtex_key" not in updates and not self._baseline["bibtex_key"]):
                 from core.extractor import generate_bibtex_key
@@ -834,16 +832,17 @@ class DetailPanel(QWidget):
             saved = self.db.save_paper_edits(self._original, updates, tags=tags, original_tags=self._tags)
             self.current_paper.update(saved)
             self._original = saved
+            self._show_impact(saved)
             for key in ("doi", "bibtex_key"):
                 if key in updates:
                     getattr(self, f"{key}_edit").setText(saved[key] or "")
             self._load_tags()
             self._baseline = self._form()
-            self.status_label.setText("已保存")
+            self.status_label.setText(tr("已保存", "Saved"))
             self.status_label.setStyleSheet("color: green; font-weight: bold;")
             self.data_changed.emit(self.current_paper)
         except Exception as exc:
-            self.status_label.setText(f"保存失败: {exc}")
+            self.status_label.setText(tr("保存失败: {0}", "Could not save: {0}").format(exc))
             self.status_label.setStyleSheet("color: red;")
 
     def _load_tags(self):
@@ -859,7 +858,7 @@ class DetailPanel(QWidget):
     def _can_review(self):
         window = self.window()
         if self.ocr_in_progress or (hasattr(window, "_library_busy") and window._library_busy()):
-            self.status_label.setText("请等待扫描或识别完成后再核对")
+            self.status_label.setText(tr("请等待扫描或识别完成后再核对", "Wait for scanning or recognition to finish before reviewing."))
             return False
         return True
 
@@ -876,17 +875,17 @@ class DetailPanel(QWidget):
             if dialog.exec() != QDialog.Accepted:
                 return
             if target is not self.current_paper or form != self._form():
-                self.status_label.setText("当前论文或输入已经改变，请重新查询")
+                self.status_label.setText(tr("当前论文或输入已经改变，请重新查询", "The current paper or input changed. Search again."))
                 return
             updates = dialog.updates[target["id"]]
             if updates.get("doi") and self.db:
                 other = self.db.get_paper_by_doi(updates["doi"])
                 if other and other["id"] != target["id"]:
-                    self.status_label.setText(f"该 DOI 已属于记录 #{other['id']}，请在文献库检查中核对")
+                    self.status_label.setText(tr("该 DOI 已属于记录 #{0}，请在文献库检查中核对", "This DOI belongs to record #{0}. Check it in Library check.").format(other['id']))
                     return
             for key, value in updates.items():
                 getattr(self, f"{key}_edit").setText(str(value))
-            self.status_label.setText(f"已填入 {len(updates)} 项，请核实后保存")
+            self.status_label.setText(tr("已填入 {0} 项，请核实后保存", "Fields filled: {0}. Review and save.").format(len(updates)))
             self.status_label.setStyleSheet("color: green;")
         finally:
             dialog.deleteLater()
@@ -901,42 +900,44 @@ class DetailPanel(QWidget):
         if papers is None:
             papers = self.selected_papers or ([current] if current else [])
         if not papers:
-            self.status_label.setText("请先选择论文")
+            self.status_label.setText(tr("请先选择论文", "Select a paper first."))
             return
         dirty = current["id"] if current and self._form() != self._baseline else None
         try:
             batch = prepare_batch(self.db, (p["id"] for p in papers),
-                                  pdf_rows=papers if mode in ("pdf", "model", "smart") else None)
+                                  pdf_rows=papers if mode in ("pdf", "model", "smart", "publication") else None)
         except Exception as exc:
-            QMessageBox.warning(self, "无法读取论文", str(exc))
+            QMessageBox.warning(self, tr("无法读取论文", "Could not read the paper"), str(exc))
             return
         options = {}
-        if mode == "smart":
+        if mode in ("smart", "publication"):
             if any(old.get(key) != new.get(key) for old, new in zip(papers, batch.papers)
                    for key in ("id", "title", "authors", "year", "venue", "doi")):
-                QMessageBox.warning(self, "题录已变化", "请刷新后重新选择核对范围。未联网。")
+                QMessageBox.warning(self, tr("题录已变化", "Metadata changed"), tr("请刷新后重新选择核对范围。未联网。", "Refresh and select the scope again. No network requests were made."))
                 return
             options["smart_options"] = smart_options
         if mode in ("online", "model"):
             count = sum(p["id"] != dirty for p in batch.papers)
             if not count:
-                self.status_label.setText("请先保存当前修改，再核对题录。")
+                self.status_label.setText(tr("请先保存当前修改，再核对题录。", "Save your changes before reviewing metadata."))
                 return
             if mode == "model":
                 from core.llm_parser import load_settings
                 from core.model_review import LIMIT, configuration
                 config = configuration(load_settings())
                 if not config:
-                    QMessageBox.information(self, "大模型未配置",
-                        "请到“设置 → 扫描设置”启用大模型解析，并填写 HTTPS 服务地址、模型名称和密钥。")
+                    QMessageBox.information(self, tr("大模型未配置", "AI model not configured"),
+                        tr("请到“设置 → 扫描设置”启用大模型解析，并填写 HTTPS 服务地址、模型名称和密钥。", "Enable AI parsing in Settings → Scan settings and enter the HTTPS endpoint, model name and key."))
                     return
-                prompt = (f"将最多 {count} 篇论文首份 PDF 首页的前 {LIMIT} 个字符发送到 {config['host']}。"
-                          "文字可能包含姓名、邮箱和摘要，服务可能计费。不会发送原文件。是否继续？")
+                prompt = (tr(
+                    "将最多 {0} 篇论文首份 PDF 首页的前 {1} 个字符发送到 {2}。文字可能包含姓名、邮箱和摘要，服务可能计费。不会发送原文件。是否继续？",
+                    "Send the first {1} characters of page one of the first PDF for up to {0} papers to {2}? Text may include names, emails and abstracts. Charges may apply. No files will be sent.").format(count, LIMIT, config['host']))
                 options["model_settings"] = config
             else:
-                prompt = (f"将向 Crossref 和 OpenAlex 查询至多 {count} 篇论文的 DOI 或题名。"
-                          "不会上传附件或笔记。是否继续？")
-            if QMessageBox.question(self, "确认联网核对", prompt, QMessageBox.Yes | QMessageBox.No,
+                prompt = (tr(
+                    "将向 Crossref 和 OpenAlex 查询至多 {0} 篇论文的 DOI 或题名。不会上传附件或笔记。是否继续？",
+                    "Look up DOIs or titles for up to {0} papers on Crossref and OpenAlex? No attachments or notes will be uploaded.").format(count))
+            if QMessageBox.question(self, tr("确认联网核对", "Confirm online check"), prompt, QMessageBox.Yes | QMessageBox.No,
                                     QMessageBox.No) != QMessageBox.Yes:
                 return
         dialog = MetadataDialog(mode, self, db=self.db, batch=batch, dirty=dirty, **options)
@@ -954,12 +955,12 @@ class DetailPanel(QWidget):
                 else:
                     self.load_paper(None)
             self.data_changed.emit({"action": "refresh"})
-            self.status_label.setText(f"已更新 {len(dialog.updates)} 篇论文")
-            if mode == "smart" and hasattr(self.window(), "statusBar"):
+            self.status_label.setText(tr("已更新 {0} 篇论文", "Papers updated: {0}").format(len(dialog.updates)))
+            if mode in ("smart", "publication") and hasattr(self.window(), "statusBar"):
                 self.window().statusBar().showMessage(
-                    f"已更新 {len(dialog.updates)} 篇论文。操作前的备份位于 {dialog.backup}")
+                    tr("已更新 {0} 篇论文。操作前的备份位于 {1}", "Papers updated: {0}. Backup before changes: {1}").format(len(dialog.updates), dialog.backup))
             else:
-                QMessageBox.information(self, "题录已更新", f"操作前的数据库备份已保存到\n{dialog.backup}")
+                QMessageBox.information(self, tr("题录已更新", "Metadata updated"), tr("操作前的数据库备份已保存到\n{0}", "A database backup was saved before changes to\n{0}").format(dialog.backup))
         finally:
             dialog.deleteLater()
 
@@ -970,13 +971,15 @@ class DetailPanel(QWidget):
         self._query_one("doi")
 
     def _query_impact_factor(self):
-        self._query_one("impact")
+        if self.current_paper and self._can_review():
+            self.window()._update_impact(papers=[self.current_paper])
 
     def _update_selected_by_doi(self):
         self._review_selected("doi")
 
     def _update_selected_impact_factors(self):
-        self._review_selected("impact")
+        if self._can_review():
+            self.window()._update_impact()
 
     def _update_selected_bibkeys(self):
         self._review_selected("bibkey")
@@ -988,11 +991,11 @@ class DetailPanel(QWidget):
         
         papers = self.selected_papers if self.selected_papers else ([self.current_paper] if self.current_paper else [])
         if not papers:
-            self.status_label.setText("请先选择要标记的文献")
+            self.status_label.setText(tr("请先选择要标记的文献", "Select papers to tag first."))
             self.status_label.setStyleSheet("color: orange;")
             return
         
-        self.status_label.setText(f"正在为 {len(papers)} 篇文献添加标签...")
+        self.status_label.setText(tr("正在为 {0} 篇文献添加标签...", "Adding tags to {0} papers…").format(len(papers)))
         self.status_label.setStyleSheet("color: blue;")
         self.auto_tag_btn.setEnabled(False)
         self.status_label.repaint()
@@ -1014,7 +1017,7 @@ class DetailPanel(QWidget):
                 )
                 tagged += 1
             
-            self.status_label.setText(f"标签添加完成，处理了 {tagged} 篇文献")
+            self.status_label.setText(tr("标签添加完成，处理了 {0} 篇文献", "Tagging complete. Papers processed: {0}").format(tagged))
             self.status_label.setStyleSheet("color: green;")
             
             # 刷新当前论文的标签显示
@@ -1023,7 +1026,7 @@ class DetailPanel(QWidget):
             self.data_changed.emit({'action': 'refresh'})
             
         except Exception as e:
-            self.status_label.setText(f"标签添加失败: {e}")
+            self.status_label.setText(tr("标签添加失败: {0}", "Could not add tags: {0}").format(e))
             self.status_label.setStyleSheet("color: red;")
         finally:
             self.auto_tag_btn.setEnabled(True)

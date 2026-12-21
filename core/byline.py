@@ -2,7 +2,7 @@
 import re
 from html import unescape
 
-from core.names import is_organization
+from core.names import _PARTICLES, is_organization
 
 _HAN = r"[\u3400-\u9fff]"
 _EXPLICIT = re.compile(r"^(?:authors?|作\s*者)\s*[:：]\s*", re.IGNORECASE)
@@ -15,7 +15,6 @@ _STOP = re.compile(
     r"Estimation|Optimization|Prediction|Evaluation|Reconstruction)\b|(?:方法|研究|分析|系统|算法|模型|网络|技术)$", re.IGNORECASE)
 _MARKS = "⁰¹²³⁴⁵⁶⁷⁸⁹ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖ*†‡∗✉®"
 _SEP = ",;，；、"
-_PARTICLES = {"de", "da", "do", "dos", "van", "von", "der", "del", "la", "le", "den", "di", "al", "el"}
 _MEMBER = re.compile(r"(?:,\s*|\s*\(\s*)(?:(?:graduate student|student|life senior|senior|life|associate|young)\s+)?"
                      r"(?:member|fellow)\s*,\s*IEEE\b\)?", re.IGNORECASE)
 

@@ -13,8 +13,6 @@ JOURNAL_IF_DATABASE = {
     'nature biotechnology': 73.5,
     'nature materials': 41.2,
     'nature nanotechnology': 40.5,
-    'science': 63.7,
-    'cell': 66.8,
     'nature genetics': 30.8,
     'nature immunology': 32.4,
     'nature chemistry': 11.4,
@@ -72,7 +70,6 @@ JOURNAL_IF_DATABASE = {
     'plos biology': 9.8,
     'current biology': 9.4,
     'e Life': 7.7,
-    'pnas': 11.1,
     'journal of cell biology': 8.4,
     'molecular cell': 17.3,
     'cell metabolism': 29.0,
@@ -168,7 +165,6 @@ JOURNAL_IF_DATABASE = {
     'neuron': 17.4,
     'journal of neuroscience': 6.0,
     'brain stimulation': 9.2,
-    'stroke': 7.8,
     'journal of neural engineering': 5.4,
     'nature reviews drug discovery': 87.8,
     'drug discovery today': 8.0,
@@ -176,7 +172,6 @@ JOURNAL_IF_DATABASE = {
     'clinical pharmacology & therapeutics': 6.0,
     'therapeutic drug monitoring': 3.2,
     'journal of clinical psychopharmacology': 3.0,
-    'molecular psychiatry': 17.0,
     'translational psychiatry': 5.7,
     'psychiatry research': 4.9,
     'neuroscience & biobehavioral reviews': 7.8,
@@ -226,7 +221,6 @@ JOURNAL_IF_DATABASE = {
     'immunology': 5.5,
     'european journal of immunology': 5.4,
     'journal of immunology': 5.4,
-    'nature immunology': 32.4,
     'nature reviews immunology': 100.3,
     'blood': 25.5,
     'leukemia': 12.8,
@@ -255,7 +249,6 @@ JOURNAL_IF_DATABASE = {
     'advanced drug delivery reviews': 17.9,
     'biomaterials': 15.0,
     'acta biomaterialia': 9.4,
-    'biomaterials': 15.0,
     'tissue engineering part a': 4.2,
     'regenerative medicine': 4.2,
     'nature reviews materials': 56.7,
@@ -300,14 +293,12 @@ JOURNAL_IF_DATABASE = {
     'sustainable cities and society': 8.5,
     'energy policy': 5.0,
     'renewable & sustainable energy reviews': 15.9,
-    'applied energy': 11.2,
     'renewable energy': 8.9,
     'solar energy': 4.9,
     'wind energy': 4.0,
     'fuel cells': 2.8,
     'international journal of hydrogen energy': 8.0,
     'batteries': 4.0,
-    'journal of power sources': 9.0,
     'ieee transactions on smart grid': 8.0,
     'applied thermal engineering': 6.2,
     'international journal of thermal sciences': 4.0,
@@ -317,7 +308,6 @@ JOURNAL_IF_DATABASE = {
     'international journal of refrigeration': 3.7,
     'proceedings of the combustion institute': 4.0,
     'combustion and flame': 5.4,
-    'fuel': 7.4,
     'combustion science and technology': 2.5,
     'fire technology': 3.0,
     'fire safety journal': 2.8,
@@ -329,15 +319,17 @@ def normalize_journal_name(name: str) -> str:
     return normalize_venue(name).casefold()
 
 
-def _build_factor_index():
+def build_factor_index(entries):
     factors = {}
-    for name, value in JOURNAL_IF_DATABASE.items():
-        factors.setdefault(normalize_journal_name(name), set()).add(float(value))
+    for name, value in entries:
+        key = normalize_journal_name(name)
+        if key:
+            factors.setdefault(key, set()).add(float(value))
     # 不同表项归一到同一刊名时，只有数值一致才可自动采用。
     return {name: values.pop() for name, values in factors.items() if len(values) == 1}
 
 
-_FACTORS_BY_NAME = _build_factor_index()
+_FACTORS_BY_NAME = build_factor_index(JOURNAL_IF_DATABASE.items())
 
 
 def get_impact_factor_from_db(journal_name: str) -> float | None:

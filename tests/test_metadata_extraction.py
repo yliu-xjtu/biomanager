@@ -13,8 +13,10 @@ from core.extractor import (
     extract_doi_from_text,
     extract_metadata_from_pdf,
     extract_title_from_ocr,
+    extract_venue_from_text,
     extract_year_from_text,
 )
+from core.resolver import detect_publication_type
 from core.scanner import import_paper
 from db.database import Database
 
@@ -25,6 +27,16 @@ BODY = "Abstract: " + "This study addresses the condition of power networks. " *
 
 
 class TextExtractionTests(unittest.TestCase):
+    def test_fgcs_header_supplies_journal_and_year_without_becoming_the_title(self):
+        venue = "Future Generation Computer Systems"
+        text = f"{venue} 49 (2015) 94–103\n{TITLE}\nMing Li, Yang Liu\nAbstract"
+        self.assertEqual(extract_title_from_ocr(text), TITLE)
+        self.assertEqual(extract_venue_from_text(text), venue)
+        self.assertEqual(extract_year_from_text(text), 2015)
+        for name in (venue, "FGCS", "Future Gener. Comput. Syst."):
+            self.assertEqual(detect_publication_type(name), "journal")
+        self.assertEqual(detect_publication_type("2026 FGCS Workshop"), "conference")
+
     def test_compound_doi_suffix_and_outer_punctuation(self):
         suffix = "(SICI)1099-0844(199912)17:4<290::AID-CBF849>3.0.CO;2-P"
         for line, doi in [

@@ -112,7 +112,7 @@ def _load_sql(path, staged):
             conn.commit()
 
 
-def _validate(staged, confirm_cleanup):
+def _validate(staged, confirm_cleanup, *, folder):
     with closing(sqlite3.connect(staged)) as conn:
         _check_integrity(conn)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -120,6 +120,9 @@ def _validate(staged, confirm_cleanup):
             raise ValueError("备份缺少文献库必需的数据表")
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view')").fetchone():
             raise ValueError("备份包含非标准的触发器或视图")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE lower(name) = 'advanced_data'").fetchone():
+            from db.advanced import validate_staged
+            validate_staged(conn, folder)
     # 仅在临时文件上运行已有的版本迁移，按本版本的表结构校验。
     candidate = Database(str(staged))
     with candidate.connection() as conn:
@@ -147,6 +150,8 @@ def _apply(db, staged, operation):
     save_backup(db, previous)
     with closing(sqlite3.connect(staged)) as source, db.connection() as destination:
         source.backup(destination)
+        # 原地恢复可能与首次启用可选表一样只增加一个 schema_version。
+        db._restore_count = getattr(db, "_restore_count", 0) + 1
     return previous
 
 
@@ -162,7 +167,7 @@ def restore_backup(db: Database, source, *, confirm_cleanup=None) -> Path:
             uri = path.resolve().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as src, closing(sqlite3.connect(staged)) as dest:
                 src.backup(dest)
-        _validate(staged, confirm_cleanup)
+        _validate(staged, confirm_cleanup, folder=Path(db.db_path).absolute().parent)
         return _apply(db, staged, "restore")
 
 

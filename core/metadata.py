@@ -3,9 +3,10 @@ import re
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
+from urllib.parse import quote
 
 from core.doi import valid_doi
-from core.names import normalize_authors, normalize_venue
+from core.names import author_keys, normalize_authors, normalize_venue, same_authors
 from db.maintenance import (
     LibraryFile,
     library_file,
@@ -25,6 +26,7 @@ BATCH_FIELDS = {
     "impact": ("impact_factor",), "bibkey": ("bibtex_key",),
     "pdf": ("title", "authors", "year", "venue", "volume", "issue", "pages", "doi"),
     "online": ("doi", *CITATION),
+    "publication": ("year", "volume", "issue", "pages"),
     "model": ("title", "authors", "year", "venue"),
     "smart": ("title", "authors", "year", "venue", "volume", "issue", "pages", "doi"),
 }
@@ -43,6 +45,68 @@ class Suggestion:
     @property
     def defaults(self):
         return {key for key in self.values if empty(self.paper.get(key))}
+
+
+@dataclass(frozen=True)
+class DOISuggestion(Suggestion):
+    doi_preferred: frozenset
+    manual: bool = False
+
+    @property
+    def defaults(self):
+        return set() if self.manual else super().defaults | set(self.doi_preferred)
+
+
+def doi_record(paper, candidate):
+    """预览已核对 DOI 的记录，保留本机中文题名、署名和刊名。"""
+    from core import resolver
+
+    result = dict(candidate)
+    local, remote = paper.get("title"), result.get("title")
+    if resolver.has_han(local) and remote and not resolver.has_han(remote):
+        # 不靠语种不同来推断两篇文章相同。需要其他可核对的书目信息，
+        # 译名场景只给出数值字段供复核，不能作自动套用的证据。
+        same = {k for k in ("year", "volume", "pages", "venue")
+                if not empty(paper.get(k)) and str(paper[k]).strip() == str(result.get(k))}
+        if result.get("year_online") and str(paper.get("year")) == str(result["year_online"]):
+            same.add("year")
+        byline = same_authors(paper.get("authors"), result.get("authors"))
+        if ((("year" in same or "pages" in same) and (byline or "venue" in same))
+                or {"volume", "pages"} <= same):
+            values = {k: result.get(k) for k in ("year", "volume", "issue", "pages")}
+            return values, f"只查到外文题名《{remote}》，请核实是否为同一篇。仅列出出版信息供选择。"
+        return {}, "只查到外文题名，缺少独立证据，已保留原题录。可打开出版社页面核对。"
+    if resolver.titles_conflict(local, remote):
+        return {}, f"DOI 对应的标题明显不符，已跳过。请核实 DOI。\n{remote}"
+    return resolver.preserve_chinese(paper, result), ""
+
+
+def preferred_doi_fields(paper, candidate):
+    """只预选精确 DOI、题名及署名顺序相符的改动，仍需在预览中确认。"""
+    from core import resolver
+
+    doi = valid_doi(paper.get("doi"))
+    title = resolver._useful_title(paper.get("title"))
+    if (not doi or doi.lower() != (valid_doi(candidate.get("doi")) or "").lower()
+            or not title or title != resolver._useful_title(candidate.get("title"))
+            or candidate.get("type", "article") not in ("journal-article", "proceedings-article", "article")):
+        return frozenset()
+    before, after = (author_keys(row.get("authors")) for row in (paper, candidate))
+    if before and after and (not all(before) or after[:len(before)] != before):
+        return frozenset()
+    preferred = set()
+    if (after and all(after) and len(set(after)) == len(after) and len(after) > len(before)
+            and not re.search(r"@|…|等$|\bet al\b", candidate["authors"], re.I)):
+        preferred.add("authors")
+    venue = str(paper.get("venue") or "").strip()
+    if candidate.get("venue") and (not venue or venue.casefold().startswith(("journal homepage", "http"))
+                                   or normalize_venue(venue) == normalize_venue(candidate["venue"])):
+        preferred.add("venue")
+    if candidate.get("year") and (empty(paper.get("year")) or (
+            candidate.get("year_print") == candidate["year"]
+            and str(paper["year"]) == str(candidate.get("year_online")))):
+        preferred.add("year")
+    return frozenset(preferred)
 
 
 def clean_fields(candidate, keys):
@@ -77,9 +141,13 @@ def clean_fields(candidate, keys):
     return values
 
 
-def _differences(paper, candidate, keys, note):
-    values = {k: v for k, v in clean_fields(candidate, keys).items()
-              if str(paper.get(k)) != str(v)}
+def differences(paper, values, *, formatting=False):
+    return {k: v for k, v in values.items() if str(paper.get(k)) != str(v)
+            and (formatting or k != "authors" or not same_authors(paper.get(k), v))}
+
+
+def _differences(paper, candidate, keys, note, *, formatting=False):
+    values = differences(paper, clean_fields(candidate, keys), formatting=formatting)
     return Suggestion(paper, values, note if values else "没有可补充或修改的字段。")
 
 
@@ -87,8 +155,11 @@ def suggest(paper, mode):
     """find 仅用于单篇查找。批量 DOI 查询不会用题名猜测缺失的 DOI。"""
     from core import resolver
 
+    if mode == "publication":
+        from core.publication_update import suggest_publication
+        return suggest_publication(paper)
     if mode == "format":
-        return _differences(paper, paper, BATCH_FIELDS[mode], "本地规范化，保留作者顺序。")
+        return _differences(paper, paper, BATCH_FIELDS[mode], "本地规范化，保留作者顺序。", formatting=True)
     if mode == "bibkey":
         from core.extractor import generate_bibtex_key
         key = generate_bibtex_key(paper)
@@ -108,8 +179,8 @@ def suggest(paper, mode):
 
     doi = valid_doi(paper.get("doi"))
     if doi:
-        candidate = resolver.query_crossref_by_doi(doi)
-        note = f"Crossref · {doi}"
+        source, candidate = resolver.lookup_doi(paper, doi)
+        note = f"{source} · {doi}"
         keys = CITATION
     elif not empty(paper.get("doi")):
         return Suggestion(paper, {}, "DOI 格式有误，请先核实。")
@@ -130,11 +201,23 @@ def suggest(paper, mode):
         note = f"题录匹配 · {doi} · 匹配分 {confidence:.0f}/100"
 
     if not candidate:
-        return Suggestion(paper, {}, "未查到可验证的题录，请检查 DOI 或网络连接。")
+        return Suggestion(paper, {}, "Crossref 和 OpenAlex 未返回可验证的题录。可打开出版社页面核对 DOI。")
     if (valid_doi(candidate.get("doi")) or "").lower() != doi.lower():
         return Suggestion(paper, {}, "返回的 DOI 缺失或与查询不符，已跳过。")
+    if candidate.get("url"):
+        # 只采用当前 DOI 的规范链接，保留用户自行维护的全文地址。
+        candidate = dict(candidate, url=f"https://doi.org/{quote(doi)}" if empty(paper.get("url")) else "")
+    if valid_doi(paper.get("doi")):
+        candidate, warning = doi_record(paper, candidate)
+        values = differences(paper, clean_fields(candidate, keys))
+        preferred = preferred_doi_fields(paper, candidate) & values.keys()
+        if warning:
+            note += "\n" + warning
+        elif not values:
+            note += " · 没有可补充或修改的字段。"
+        return DOISuggestion(paper, values, note, frozenset(preferred), bool(warning))
     if resolver.titles_conflict(paper.get("title"), candidate.get("title")):
-        return Suggestion(paper, {}, f"标题明显不符，已跳过。请核实 DOI。\n{candidate.get('title')}")
+        return Suggestion(paper, {}, "标题明显不符，已跳过。请核实 DOI。")
     return _differences(paper, candidate, keys, note)
 
 
@@ -170,9 +253,9 @@ def apply_batch(db, batch: Batch, mode: str, updates: dict[int, dict], *, review
     if not allowed or not updates:
         raise ValueError("未选择有效的更新。")
     originals = {p["id"]: p for p in batch.papers}
-    if mode in ("pdf", "model", "online", "smart"):
+    if mode in ("pdf", "model", "online", "smart", "publication"):
         from core.local_review import check_files, check_links
-        if mode == "online":
+        if mode in ("online", "publication"):
             snapshots = []
             by_id = {r.paper["id"]: r for r in reviewed}
             for pid, fields in updates.items():

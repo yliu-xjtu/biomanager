@@ -11,6 +11,7 @@ import fitz
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
+from core.i18n import language, set_language
 from core.merge import compare_papers
 from core.scanner import compute_sha256
 from db.database import Database
@@ -54,6 +55,21 @@ class MaintenanceUITests(unittest.TestCase):
         dialog.close()
         if dialog.worker:
             self.finish(dialog)
+
+    def test_english_check_and_merge_keep_original_record_values(self):
+        self.addCleanup(set_language, language())
+        set_language("en")
+        dialog = self.check()
+        self.assertIn("Check Library", dialog.windowTitle())
+        self.assertEqual(dialog.tabs.tabText(0), "Possible duplicates (1)")
+        pair, cells, _, _ = dialog.tabs.currentWidget().model().visible[0]
+        self.assertIn("电网状态估计", cells[0])
+        self.assertIn("Same title and year", cells[2])
+        preview = MergeDialog(self.db, compare_papers(self.db, pair))
+        self.addCleanup(preview.deleteLater)
+        self.assertEqual(preview.table.item(0, 0).text(), "Title")
+        self.assertIn("电网状态估计", preview.preview.toPlainText())
+        self.assertEqual(preview.keeper.currentData(), self.a)
 
     def test_filter_resets_selection_and_opens_only_visible_pair(self):
         c = self.db.upsert_paper(title="配电网负荷预测", year=2026, authors="李丙")

@@ -3,17 +3,19 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QWidget
 
+from core.i18n import tr
+
 
 class TypeChart(QWidget):
-    categories = ("论文", "专利", "软著")
     colors = ("#2585D9", "#429B66", "#E88B21")
 
     def __init__(self, counts, parent=None):
         super().__init__(parent)
         self.counts = tuple(counts)
         self.total = sum(counts)
-        self.setAccessibleName("科研成果类型分布")
-        self.setAccessibleDescription("，".join(self.legend()))
+        self.categories = (tr("论文", "Papers"), tr("专利", "Patents"), tr("软著", "Software copyrights"))
+        self.setAccessibleName(tr("科研成果类型分布", "Research outputs by type"))
+        self.setAccessibleDescription(tr("，", ", ").join(self.legend()))
 
     def legend(self):
         return [
@@ -31,7 +33,7 @@ class TypeChart(QWidget):
             painter.drawText(0, 0, self.width(), 48, Qt.AlignCenter, self.accessibleName())
             painter.setFont(self.font())
             if not self.total:
-                painter.drawText(self.rect(), Qt.AlignCenter, "暂无记录")
+                painter.drawText(self.rect(), Qt.AlignCenter, tr("暂无记录", "No records"))
                 return
 
             # 标签单独排在饼图右侧，占比很小的类别也不会挤在一起。

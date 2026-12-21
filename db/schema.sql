@@ -27,14 +27,22 @@ CREATE TABLE IF NOT EXISTS papers (
     confidence REAL DEFAULT 0,
     source TEXT DEFAULT 'pdf',
     impact_factor REAL,
+    impact_factor_year INTEGER,
+    impact_factor_source TEXT,
     volume TEXT,
     issue TEXT,
     pages TEXT,
     abstract TEXT,
     notes TEXT,
     sort_order INTEGER DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
     created_at REAL DEFAULT (strftime('%s', 'now')),
     updated_at REAL DEFAULT (strftime('%s', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS paper_review_confirmations (
+    paper_id INTEGER PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL
 );
 
 -- PDF与文献关联表
@@ -44,6 +52,13 @@ CREATE TABLE IF NOT EXISTS paper_files (
     UNIQUE(paper_id, pdf_file_id),
     FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE,
     FOREIGN KEY (pdf_file_id) REFERENCES pdf_files(id) ON DELETE CASCADE
+);
+
+-- 用户主动解除关联的 PDF。重扫时只跳过原路径下内容未变的文件。
+CREATE TABLE IF NOT EXISTS detached_pdfs (
+    pdf_file_id INTEGER PRIMARY KEY REFERENCES pdf_files(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL
 );
 
 -- 专利表
@@ -63,6 +78,7 @@ CREATE TABLE IF NOT EXISTS patents (
     tags TEXT,
     confidence REAL DEFAULT 100,
     sort_order INTEGER DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
     created_at REAL DEFAULT (strftime('%s', 'now')),
     updated_at REAL DEFAULT (strftime('%s', 'now'))
 );
@@ -103,6 +119,7 @@ CREATE TABLE IF NOT EXISTS softwares (
     tags TEXT,
     confidence REAL DEFAULT 100,
     sort_order INTEGER DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
     created_at REAL DEFAULT (strftime('%s', 'now')),
     updated_at REAL DEFAULT (strftime('%s', 'now'))
 );
@@ -204,3 +221,33 @@ CREATE TABLE IF NOT EXISTS pdf_fulltext (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pdf_fulltext_file ON pdf_fulltext(pdf_file_id);
+
+-- 资助号独立于可选的项目台账。一篇论文可人工确认没有资助。
+CREATE TABLE IF NOT EXISTS output_funding (
+    id INTEGER PRIMARY KEY,
+    paper_id INTEGER UNIQUE REFERENCES papers(id) ON DELETE CASCADE,
+    patent_id INTEGER UNIQUE REFERENCES patents(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL,
+    CHECK ((paper_id IS NOT NULL AND patent_id IS NULL AND mode IN ('manual','pdf'))
+        OR (paper_id IS NULL AND patent_id IS NOT NULL AND mode IN ('single','legacy')))
+);
+
+-- 专利的序号仅用于保留录入顺序，查询时不视为资助位次。
+CREATE TABLE IF NOT EXISTS funding_numbers (
+    funding_id INTEGER NOT NULL REFERENCES output_funding(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position > 0),
+    number TEXT NOT NULL,
+    PRIMARY KEY (funding_id, position),
+    UNIQUE (funding_id, number COLLATE NOCASE)
+);
+
+-- PDF 内容或索引返回的资助号变化时重新比较，保留原文及已处理的决定。
+CREATE TABLE IF NOT EXISTS funding_evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('pdf','crossref')),
+    fingerprint TEXT NOT NULL,
+    hits TEXT NOT NULL,
+    pending INTEGER NOT NULL CHECK (pending IN (0,1)),
+    UNIQUE (paper_id, source, fingerprint)
+);

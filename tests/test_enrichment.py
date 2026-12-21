@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import fitz
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction
+from ui.smart_review import SmartReviewDialog
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from core.local_review import exclude_duplicate_dois, suggest_pdf
@@ -104,8 +104,15 @@ class EnrichmentTests(unittest.TestCase):
         with patch("core.llm_parser.load_settings", return_value=CONFIG), \
                 patch.object(QMessageBox, "question", return_value=QMessageBox.No) as question, \
                 patch("ui.metadata_dialog.MetadataDialog") as dialog:
-            for label in ("联网核对论文题录…", "用大模型核对论文题录…"):
-                next(a for a in window.findChildren(QAction) if a.text() == label).trigger()
+            def choose_method(review):
+                review.method.setCurrentIndex(review.method.findData(mode))
+                self.assertTrue(review.start.isEnabled())
+                review.start.click()
+                return review.result()
+
+            for mode in ("online", "model"):
+                with patch.object(SmartReviewDialog, "exec", choose_method):
+                    window.smart_action.trigger()
                 self.assertEqual(question.call_args.args[-1], QMessageBox.No)
             self.assertEqual(question.call_count, 2)
             self.assertIn("service.invalid", question.call_args.args[2])
