@@ -24,7 +24,12 @@ from PySide6.QtWidgets import (
 )
 
 from core.i18n import tr
-from core.impact_package import fetch_catalog, needs_check
+from core.impact_package import (
+    check_interval,
+    check_intervals,
+    fetch_catalog,
+    needs_check,
+)
 from core.impact_update import (
     ANNUAL,
     JCR,
@@ -40,6 +45,7 @@ from core.impact_update import (
 from core.jcr import journal_names
 from core.metadata import prepare_batch
 from core.paper_kind import paper_entry
+from core.settings import read_preferences
 from ui.jcr import JcrDialog
 from ui.library_view import selected_rows
 
@@ -92,10 +98,13 @@ class ImpactDialog(QDialog):
         self.other.setMenu(menu)
         sources.addWidget(self.other)
         box.addLayout(sources)
+        self.interval = check_interval(read_preferences())
+        frequency = check_intervals()[self.interval]
         help_text = QLabel(tr(
-            "自动从 PyPI 获取 impact_factor 的最新数据，按指标年度显示。只下载数据包，刊名和论文留在本机。",
-            "Downloads the latest impact_factor package from PyPI and shows the metric year. "
-            "Journal names and papers stay on this device."))
+            f"检查频率为「{frequency}」，可在「设置 → 文献设置」中更改。"
+            "从 PyPI 下载期刊数据，刊名和论文留在本机。",
+            f"Update checks · {frequency}. Change this in Settings → Literature Settings. "
+            "Data comes from PyPI. Journal names and papers stay on this device."))
         help_text.setWordWrap(True)
         box.addWidget(help_text)
         self.status = QLabel()
@@ -146,8 +155,12 @@ class ImpactDialog(QDialog):
         if not self.started and self.names:
             self.started = True
             self.source.setCurrentIndex(0)
-            if needs_check(self.source.itemData(0)):
+            cached = self.source.itemData(0)
+            if needs_check(cached, self.interval):
                 self._check()
+            elif not cached:
+                self.status.setText(tr("点击「检查更新」下载期刊数据。",
+                                       "Click Check for updates to download journal data."))
 
     def _check(self):
         if self.job or not self.names:

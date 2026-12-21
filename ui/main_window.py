@@ -3096,8 +3096,10 @@ class LiteratureSettingsDialog(QDialog):
         self.setWindowTitle(tr("文献设置", "Literature Settings"))
         self.setMinimumWidth(min(400, self.screen().availableGeometry().width() - 32))
         self._setup_ui()
+        self._options = {"bibkey_mode": self.bibkey_mode_combo, "impact_check_interval": self.impact_interval_combo}
         self._load_settings()
-        self.bibkey_mode_combo.currentIndexChanged.connect(self._save_settings)
+        for key, combo in self._options.items():
+            combo.currentIndexChanged.connect(lambda _, key=key: self._save_settings(key))
     
     def _setup_ui(self):
         layout = QVBoxLayout()
@@ -3116,6 +3118,21 @@ class LiteratureSettingsDialog(QDialog):
         
         bibkey_group.setLayout(bibkey_layout)
         layout.addWidget(bibkey_group)
+
+        from core.impact_package import check_intervals
+        impact_group = QGroupBox(tr("期刊影响因子", "Journal impact factors"))
+        impact_layout = QFormLayout(impact_group)
+        self.impact_interval_combo = QComboBox()
+        for key, label in check_intervals().items():
+            self.impact_interval_combo.addItem(label, key)
+        impact_layout.addRow(tr("检查更新频率", "Check for updates"), self.impact_interval_combo)
+        hint = QLabel(tr(
+            "到期后，下次打开「工具 → 更新影响因子」时检查。也可随时点「检查更新」。",
+            "When due, checks run the next time you open Tools → Update Impact Factors. "
+            "You can also check manually at any time."))
+        hint.setWordWrap(True)
+        impact_layout.addRow(hint)
+        layout.addWidget(impact_group)
         
         btn_layout = QHBoxLayout()
         self.bibkey_status = QLabel(tr("更改后自动保存。", "Changes are saved automatically."))
@@ -3129,25 +3146,27 @@ class LiteratureSettingsDialog(QDialog):
         self.setLayout(layout)
     
     def _load_settings(self):
+        from core.impact_package import check_interval
         settings = read_preferences()
-        bibkey_mode = settings.get('bibkey_mode', 'medium')
-        idx = self.bibkey_mode_combo.findData(bibkey_mode)
-        self._saved_mode_index = idx if idx >= 0 else self.bibkey_mode_combo.findData("medium")
-        with QSignalBlocker(self.bibkey_mode_combo):
-            self.bibkey_mode_combo.setCurrentIndex(self._saved_mode_index)
-    
-    def _save_settings(self):
-        bibkey_mode = self.bibkey_mode_combo.currentData()
-        if not _save_preferences(self, {"bibkey_mode": bibkey_mode}):
-            with QSignalBlocker(self.bibkey_mode_combo):
-                self.bibkey_mode_combo.setCurrentIndex(self._saved_mode_index)
+        mode = settings.get("bibkey_mode")
+        self._saved = {"bibkey_mode": mode if mode in ("short", "medium", "long") else "medium",
+                       "impact_check_interval": check_interval(settings)}
+        for key, combo in self._options.items():
+            with QSignalBlocker(combo):
+                combo.setCurrentIndex(combo.findData(self._saved[key]))
+
+    def _save_settings(self, key="bibkey_mode"):
+        combo = self._options[key]
+        value = combo.currentData()
+        if not _save_preferences(self, {key: value}):
+            with QSignalBlocker(combo):
+                combo.setCurrentIndex(combo.findData(self._saved[key]))
             self.bibkey_status.setText(tr("未保存，已恢复原选项。", "Could not save. Previous selection restored."))
             return
-        
-        # 应用BibKey模式到全局
-        from core.extractor import set_bibkey_mode
-        set_bibkey_mode(bibkey_mode)
-        self._saved_mode_index = self.bibkey_mode_combo.currentIndex()
+        self._saved[key] = value
+        if key == "bibkey_mode":
+            from core.extractor import set_bibkey_mode
+            set_bibkey_mode(value)
         self.bibkey_status.setText(tr("已保存。", "Saved."))
 
 

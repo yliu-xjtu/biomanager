@@ -4,14 +4,16 @@ import io
 import json
 import re
 import time
+from calendar import monthrange
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import requests
 
+from core.i18n import tr
 from core.impact_update import PACKAGE, Catalog, read_catalog
 from core.proxy import get_proxies
 
@@ -20,9 +22,35 @@ _DATABASE = "impact_factor/data/impact_factor.sqlite3"
 _LIMIT = 16 * 1024 * 1024
 
 
-def needs_check(cached):
-    # Check each week while in use. An explicit refresh can bypass this.
-    return not cached or not 0 <= time.time() - cached.checked_at < 7 * 86400
+def check_intervals():
+    return {
+        "weekly": tr("每周", "Weekly"),
+        "monthly": tr("每月", "Monthly"),
+        "six_months": tr("每 6 个月", "Every 6 months"),
+        "manual": tr("仅手动", "Manual only"),
+    }
+
+
+def check_interval(settings):
+    value = settings.get("impact_check_interval")
+    return value if isinstance(value, str) and value in check_intervals() else "monthly"
+
+
+def needs_check(cached, interval="monthly"):
+    """Only gate automatic requests. Both kinds of successful checks reset checked_at."""
+    if interval == "manual":
+        return False
+    now = time.time()
+    if not cached or not 0 < cached.checked_at <= now:
+        return True
+    if interval == "weekly":
+        return now - cached.checked_at >= 7 * 86400
+    # Preserve local time and clamp month-end dates, e.g. Jan 31 to Feb 28 or 29.
+    last = datetime.fromtimestamp(cached.checked_at)
+    years, month = divmod(last.month - 1 + (6 if interval == "six_months" else 1), 12)
+    year = last.year + years
+    day = min(last.day, monthrange(year, month + 1)[1])
+    return datetime.fromtimestamp(now) >= last.replace(year=year, month=month + 1, day=day)
 
 
 def _get(session, url, limit, cancelled):

@@ -394,7 +394,8 @@ class DetailPanel(QWidget):
         
         self.if_update_btn = QPushButton(tr("更新IF", "Update IF"))
         self.if_update_btn.setMinimumHeight(28)
-        self.if_update_btn.setToolTip(tr("按年度表更新选中论文的影响因子，未选中时使用当前筛选结果", "Update impact factors from the annual table for selected papers, or all filtered papers when none are selected"))
+        self.if_update_btn.setToolTip(tr("查看或更新选中论文的影响因子，未选中时使用当前筛选结果",
+                                         "Review or update impact factors for selected papers, or all filtered papers when none are selected"))
         self.if_update_btn.clicked.connect(self._update_selected_impact_factors)
         action_layout.addWidget(self.if_update_btn)
         

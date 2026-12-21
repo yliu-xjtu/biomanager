@@ -1,18 +1,28 @@
 """离线验证设置界面中即时保存、待提交配置和关闭保护的边界。"""
 import os
-from tempfile import TemporaryDirectory
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QInputDialog,
+    QMessageBox,
+    QPushButton,
+)
 
 from core import extractor
 from core.settings import read_preferences, write_preferences
-from ui.main_window import LiteratureSettingsDialog, PreferencesDialog, ProxySettingsDialog
+from ui.main_window import (
+    LiteratureSettingsDialog,
+    PreferencesDialog,
+    ProxySettingsDialog,
+)
 
 
 class PreferenceWorkflowTests(unittest.TestCase):
@@ -79,6 +89,27 @@ class PreferenceWorkflowTests(unittest.TestCase):
         dialog.close_btn.click()
         self.assertFalse(dialog.isVisible())
         self.question.assert_not_called()
+
+    def test_impact_interval_saves_immediately_and_rolls_back_independently(self):
+        initial = {"bibkey_mode": "long", "other": 42}
+        write_preferences(initial)
+        dialog = self.show(LiteratureSettingsDialog)
+        combo = dialog.impact_interval_combo
+        self.assertEqual(combo.currentData(), "monthly")
+        self.assertEqual(read_preferences(), initial)
+        for interval in ("weekly", "monthly", "six_months", "manual"):
+            combo.setCurrentIndex(combo.findData(interval))
+            self.assertEqual(read_preferences(), dict(initial, impact_check_interval=interval))
+        with patch("core.settings.os.replace", side_effect=PermissionError):
+            combo.setCurrentIndex(combo.findData("weekly"))
+        self.warning.assert_called_once()
+        self.assertEqual(combo.currentData(), "manual")
+        dialog.bibkey_mode_combo.setCurrentIndex(0)
+        dialog.close_btn.click()
+        reopened = self.show(LiteratureSettingsDialog)
+        self.assertEqual(reopened.impact_interval_combo.currentData(), "manual")
+        self.assertEqual(reopened.bibkey_mode_combo.currentData(), "short")
+        self.assertEqual(read_preferences()["other"], 42)
 
     def test_exclusions_commit_independently_of_pending_credentials_and_discard(self):
         write_preferences({"excluded_folders": ["旧库"], "api_key": "saved"})

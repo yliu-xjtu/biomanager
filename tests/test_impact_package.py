@@ -8,6 +8,7 @@ import time
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import QApplication
 
 from core.impact_package import fetch_catalog, needs_check
 from core.impact_update import HISTORICAL, JCR, PACKAGE, Catalog, proposed
+from core.settings import write_preferences
 from ui.impact_update import ImpactDialog
 
 
@@ -108,6 +110,58 @@ class PackageUpdateTests(unittest.TestCase):
         self.app.processEvents()
         self.session.get.assert_called_once()
         self.assertEqual(reopened.count, 1)
+
+    def test_check_intervals_use_calendar_months_and_successful_check_time(self):
+        cases = (
+            ("weekly", datetime(2026, 1, 3, 14), datetime(2026, 1, 10, 14)),
+            ("monthly", datetime(2024, 1, 31, 14), datetime(2024, 2, 29, 14)),
+            ("monthly", datetime(2025, 12, 31, 14), datetime(2026, 1, 31, 14)),
+            ("six_months", datetime(2025, 8, 31, 14), datetime(2026, 2, 28, 14)),
+        )
+        for interval, start, due in cases:
+            with self.subTest(interval=interval, start=start):
+                cached = replace(self.cached, checked_at=int(start.timestamp()))
+                with patch("core.impact_package.time.time", return_value=due.timestamp() - 1):
+                    self.assertFalse(needs_check(cached, interval))
+                with patch("core.impact_package.time.time", return_value=due.timestamp()):
+                    self.assertTrue(needs_check(cached, interval))
+        self.assertTrue(needs_check(replace(self.cached, checked_at=10**20)))
+        self.assertFalse(needs_check(self.cached, "manual"))
+
+    def test_manual_only_never_connects_on_open_even_without_cache(self):
+        write_preferences({"impact_check_interval": "manual"})
+        self._prepare()
+        dialog = self._dialog()
+        self.session.get.assert_not_called()
+        self.assertIn("检查更新", dialog.status.text())
+        self.assertFalse(dialog.submit.isEnabled())
+        dialog.check.click()
+        self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+        self.app.processEvents()
+        self.assertEqual(dialog.count, 1)
+        self.assertEqual(self.session.get.call_count, 2)
+        self.session.get.reset_mock()
+        write_preferences({"impact_check_interval": "weekly"})
+        self.assertEqual(self._dialog().count, 1)
+        self.session.get.assert_not_called()
+        write_preferences({"impact_check_interval": "manual"})
+        self.cached.save()
+        self.assertEqual(self._dialog().source.currentData(), self.cached)
+        self.session.get.assert_not_called()
+
+    def test_changing_frequency_reuses_existing_cache_and_success_resets_timer(self):
+        replace(self.cached, checked_at=int(time.time()) - 10 * 86400).save()
+        self._prepare()
+        for pref in ({}, {"impact_check_interval": []}, {"impact_check_interval": "six_months"}):
+            write_preferences(pref)
+            self._dialog()
+            self.session.get.assert_not_called()
+        write_preferences({"impact_check_interval": "weekly"})
+        self._dialog()
+        self.session.get.assert_called_once()
+        self.session.get.reset_mock()
+        self._dialog()
+        self.session.get.assert_not_called()
 
     def test_failed_refresh_keeps_cache_and_never_offers_undated_values(self):
         self.row["venue"] = "Nature"

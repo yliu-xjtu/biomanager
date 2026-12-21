@@ -71,6 +71,8 @@ class SettingsLanguageTests(unittest.TestCase):
         literature = self.dialog(LiteratureSettingsDialog)
         self.assertIn("Medium", literature.bibkey_mode_combo.currentText())
         self.assertEqual(literature.bibkey_mode_combo.currentData(), "medium")
+        self.assertEqual(literature.impact_interval_combo.currentText(), "Monthly")
+        self.assertEqual(literature.impact_interval_combo.itemText(3), "Manual only")
         proxy = self.dialog(ProxySettingsDialog)
         self.assertIn("Use proxy", proxy.proxy_enabled.currentText())
         self.assertEqual(proxy._configuration()["proxy_type"], "SOCKS4")
