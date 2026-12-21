@@ -67,21 +67,26 @@ def _many(values):
     return (values,) if isinstance(values, (str, os.PathLike)) else values
 
 
-def parse_favorites(data, kind):
+def parse_favorites(data, kind, *, origins=None):
     rows = data.get(kind, [])
     if not isinstance(rows, list):
         raise TypeError
     entries = [Entry(**row) for row in rows]
-    ids, paths = set(), set()
+    ids, paths = set(), {}
     for item in entries:
         _label(item.id)
         _label(item.name)
         _label(item.group, empty=True)
         key = _key(item.path)
-        if item.id in ids or key in paths:
+        # Previously distinct absolute and library-relative links can coincide
+        # after a move. Only an existing pair with both proven origins is valid.
+        origin = origins.get((kind, item.id, item.path)) if origins else None
+        if item.id in ids:
+            raise ValueError
+        if key in paths and (origin is None or None in paths[key] or origin in paths[key]):
             raise ValueError
         ids.add(item.id)
-        paths.add(key)
+        paths.setdefault(key, set()).add(origin)
     return entries
 
 
@@ -90,6 +95,7 @@ class Favorites:
         if kind not in ("folders", "files"):
             raise ValueError("未知的常用项类型。")
         self.kind = kind
+        self.db = db
         self._store = None
         if db is not None:
             from db.advanced import AdvancedStore
@@ -104,13 +110,16 @@ class Favorites:
 
     def matching_ids(self, paths):
         """用与添加时相同的路径规则，定位已经保存的快捷项。"""
+        from core.folder_mapping import folder_map
+        mapper = folder_map(self.db)
         keys = {_key(p) for p in paths if isinstance(p, (str, os.PathLike)) and local_path(os.fspath(p))}
-        return {entry.id for entry in self._entries if _key(entry.path) in keys}
+        return {entry.id for entry in self._entries if _key(mapper.local(entry.path)) in keys}
 
     def _read(self):
         if self._store is not None:
             data = self._store.snapshot()[_NAME]
-            return data, parse_favorites(data, self.kind)
+            # AdvancedStore has already validated the entries against their stored paths.
+            return data, [Entry(**row) for row in data.get(self.kind, [])]
         if self._path.is_symlink():
             raise ValueError("常用项配置文件是符号链接，请检查配置目录。")
         try:
@@ -165,9 +174,12 @@ class Favorites:
             raise ValueError("请选择现有的文件。")
 
     def add(self, paths, group=""):
+        from core.folder_mapping import folder_map
+        mapper = folder_map(self.db)
         group = _label(group, empty=True)
         added, duplicates, invalid = [], 0, 0
-        known = {_key(e.path) for e in self._entries}
+        known = {_key(mapper.local(e.path)) for e in self._entries}
+        saved = {_key(e.path) for e in self._entries}
         for value in _many(paths):
             try:
                 path = _absolute(value)
@@ -176,12 +188,14 @@ class Favorites:
             except (ValueError, OSError, TypeError):
                 invalid += 1
                 continue
-            key = _key(path)
-            if key in known:
+            shared = mapper.shared(path)
+            key = _key(mapper.local(shared))
+            if key in known or _key(shared) in saved:
                 duplicates += 1
                 continue
             known.add(key)
-            added.append(Entry(uuid4().hex, name, path, group))
+            saved.add(_key(shared))
+            added.append(Entry(uuid4().hex, name, shared, group))
         self._save(self._entries + added)
         return added, duplicates, invalid
 
@@ -193,12 +207,18 @@ class Favorites:
         return indices
 
     def edit(self, id, *, name, path, group):
+        from core.folder_mapping import folder_map
         index, = self._indices([id])
         entries = self.entries
-        if path != entries[index].path:
+        mapper = folder_map(self.db)
+        if path == entries[index].path or path == mapper.local(entries[index].path):
+            path = entries[index].path
+        else:
             path = _absolute(path)
             self._check(path)
-            if any(e.id != id and _key(e.path) == _key(path) for e in entries):
+            path = mapper.shared(path)
+            if any(e.id != id and (_key(e.path) == _key(path) or
+                    _key(mapper.local(e.path)) == _key(mapper.local(path))) for e in entries):
                 raise ValueError("该路径已在常用项中。")
         entries[index] = Entry(id, _label(name), path, _label(group, empty=True))
         self._save(entries)

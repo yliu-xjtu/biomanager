@@ -85,6 +85,35 @@ class ProjectEditorTests(unittest.TestCase):
         QTest.keyClick(editor.name, Qt.Key_S, Qt.ControlModifier)
         self.assertEqual(editor.saved, replace(self.project, tag="新标签", folder=str(self.root / "外接盘")))
 
+    def test_extra_folder_add_duplicate_cancel_and_unlink_leave_files_alone(self):
+        main = self.root / "主目录"
+        extra = self.root / "其他资料"
+        extra.mkdir()
+        proof = extra / "report.txt"
+        proof.write_text("unchanged")
+        editor = self.show(ProjectEditor(None, self.store, [], self.project))
+        editor.folder.setText(str(main))
+        self.assertFalse(editor.unlink_folder.isEnabled())
+        with patch.object(QFileDialog, "getExistingDirectory", side_effect=[str(main), str(extra), "", str(extra)]):
+            editor.add_folder.click()
+            self.assertTrue(editor.error.isVisible())
+            editor.add_folder.click()
+            self.assertTrue(editor.unlink_folder.isEnabled())
+            editor.add_folder.click()
+            editor.add_folder.click()
+        self.assertEqual(editor.extra_folders.count(), 1)
+        editor.save_button.click()
+        linked = replace(self.project, folder=str(main), extra_folders=(str(extra),))
+        self.assertEqual(editor.saved, linked)
+        for save in (False, True):
+            edit = self.show(ProjectEditor(None, self.store, [], linked))
+            edit.extra_folders.setCurrentRow(0)
+            edit.unlink_folder.click()
+            self.assertEqual(edit.extra_folders.count(), 0)
+            (edit.save_button if save else edit.cancel_button).click()
+            self.assertEqual(self.store.snapshot()[0], [replace(linked, extra_folders=()) if save else linked])
+            self.assertEqual(proof.read_text(), "unchanged")
+
     def test_stale_project_is_not_overwritten_and_cancel_does_not_save(self):
         editor = self.show(ProjectEditor(None, self.store, [], self.project))
         editor.name.setText("未提交")

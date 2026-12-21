@@ -173,7 +173,7 @@ class ProjectStoreTests(unittest.TestCase):
 
     def test_restore_and_rebuild_include_records_and_invalidate_previous_store(self):
         p, t = self.pair()
-        p = self.store.save_project(replace(p, short_name="年度 A"), p)
+        p = self.store.save_project(replace(p, short_name="年度 A", extra_folders=(str(self.root / "补充资料"),)), p)
         for extension in (".db", ".sql"):
             path = self.root / ("backup" + extension)
             save_backup(self.db, path)
@@ -224,6 +224,43 @@ class ProjectStoreTests(unittest.TestCase):
             current.save_project(replace(p, name="覆盖", short_name="简"), p)
         with self.db.connection() as conn:
             self.assertEqual(conn.execute("SELECT name FROM research_projects").fetchone()[0], p.name)
+
+    def test_optional_folders_are_unique_ordered_and_protected_against_stale_edits(self):
+        p, t = self.pair()
+        with self.db.connection() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='project_extra_folders'").fetchone())
+        for paths in (("",), ("relative",), ("/ab\0cd",), (p.folder,), ("/data", "/data/"),
+                      (r"D:\Report", "d:/report/"), (None,), "wrong"):
+            with self.subTest(paths=paths), self.assertRaises(ValueError):
+                self.store.save_project(replace(p, extra_folders=paths), p)
+        peer = ProjectStore(self.db)
+        paths = (str(self.root / "材料,年度"), r"E:\Work\Review", "/home/team/Notes")
+        linked = self.store.save_project(replace(p, extra_folders=paths), p)
+        self.assertEqual(linked.folders, (p.folder, *paths))
+        self.assertEqual(peer.snapshot(), ([linked], [t]))
+        with self.assertRaisesRegex(ValueError, "刷新"):
+            peer.save_project(replace(p, notes="stale"), p)
+        with self.assertRaisesRegex(ValueError, "刷新"):
+            peer.add_tasks(p, [Task(project_id=p.id, title="stale")])
+        reordered = peer.save_project(replace(linked, extra_folders=paths[::-1], archived=True), linked)
+        self.assertEqual(self.store.snapshot(), ([reordered], [t]))
+        self.store.save_project(p, reordered)
+        self.assertEqual(ProjectStore(self.db).snapshot(), ([p], [t]))
+
+    def test_extra_folder_failure_rolls_back_all_changes_and_invalid_data_cannot_be_overwritten(self):
+        p, t = self.pair()
+        changed = replace(p, name="编辑", short_name="别称", extra_folders=(str(self.root / "more"),))
+        with patch("db.projects.json.dumps", side_effect=ValueError), self.assertRaises(ValueError):
+            self.store.save_project(changed, p)
+        self.assertEqual(self.store.snapshot(), ([p], [t]))
+        self.store.save_project(changed, p)
+        for raw in ("[", '["../bad"]', '["biomanager-sync:/../bad"]', '["/etc", null]', '{}'):
+            with self.db.connection() as conn:
+                conn.execute("UPDATE project_extra_folders SET folders=?", (raw,))
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.store.snapshot()
+            with self.assertRaises(ValueError):
+                self.store.save_project(p, changed)
 
     def test_custom_relations_cannot_cascade_on_task_delete(self):
         p, t = self.pair()

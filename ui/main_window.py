@@ -594,6 +594,10 @@ class MainWindow(QMainWindow):
         proxy_action.triggered.connect(self._show_proxy_settings)
         settings_menu.addAction(proxy_action)
 
+        from ui.folder_mapping import populate_menu
+        self.folder_profiles_menu = settings_menu.addMenu(tr("目录配置", "Folder Profiles"))
+        self.folder_profiles_menu.aboutToShow.connect(lambda: populate_menu(self.folder_profiles_menu, self))
+
         advanced = settings_menu.addMenu(tr("高级功能", 'Advanced Features'))
         self.favorite_actions = {}
         prefs = read_preferences()
@@ -898,6 +902,21 @@ class MainWindow(QMainWindow):
         if self.project_page:
             self._show_projects()
             self.project_page.project_editor(name=entry.name, folder=entry.path)
+
+    def refresh_mapped_paths(self, db):
+        if db is not self.db:
+            return
+        for page in self._favorite_pages.values():
+            if page.store is not None:
+                page.refresh()
+        if self.project_page:
+            self.project_page.reload()
+        if self.ideas_page:
+            self.ideas_page.refresh_mapped_paths()
+        from core.folder_mapping import folder_map
+        from ui.folder_mapping import profile_label
+        name = profile_label(folder_map(db))
+        self.statusBar().showMessage(tr(f"当前目录配置 · {name}", f"Folder profile · {name}"), 5000)
 
     def _show_deadlines(self):
         if self.project_page:

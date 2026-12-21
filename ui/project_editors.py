@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.favorites import local_path
+from core.folder_mapping import folder_map
 from core.i18n import tr
 from db.projects import Project, Task
 
@@ -41,6 +44,7 @@ def project_error(exc):
         "请填写项目名称。": "Enter a project name.",
         "标签不能包含分号或特殊字符。": "Remove semicolons and special characters from the tag.",
         "请选择项目文件夹的完整路径。": "Enter the full path to the project folder.",
+        "该目录已关联到当前项目。": "This folder is already linked to the project.",
         "项目归档状态无效。": "Invalid project archive status.",
         "请填写任务名称。": "Enter a task name.",
         "请选择早于 9999-12-31 的截止日期，以便导出全天日历。": "Choose a due date before 9999-12-31 for calendar export.",
@@ -136,9 +140,9 @@ class _Editor(QDialog):
 
 
 class ProjectEditor(_Editor):
-    def __init__(self, parent, store, tags, original=None):
+    def __init__(self, parent, store, tags, original=None, *, folder=""):
         super().__init__(parent, store, original, tr("编辑项目", "Edit project") if original else tr("新建项目", "New project"))
-        project = original or Project()
+        project = original or Project(folder=folder)
         self.name = QLineEdit(project.name)
         self.name.setPlaceholderText(tr("必填", "Required"))
         self.form.addRow(tr("项目名称", "Project name"), self.name)
@@ -170,17 +174,43 @@ class ProjectEditor(_Editor):
                                       "Only exact matches count. Existing records and tags stay unchanged.")))
         row = QHBoxLayout()
         row.setSpacing(6)
-        self.folder = QLineEdit(project.folder)
-        self.folder.setAccessibleName(tr("项目文件夹", "Project folder"))
+        self.mapper = folder_map(store.db)
+        self._shared_folder = project.folder
+        self._original_path = self.mapper.local(project.folder)
+        self.folder = QLineEdit(self._original_path)
+        self.folder.setAccessibleName(tr("主目录", "Main folder"))
         self.folder.setPlaceholderText(tr("可选，输入路径或选择文件夹", "Optional path to a folder"))
         self.folder.setClearButtonEnabled(True)
         self.browse_button = _button(tr("选择…", "Browse…"), self._browse)
         row.addWidget(self.folder, 1)
         row.addWidget(self.browse_button)
-        self.form.addRow(tr("项目文件夹", "Project folder"), row)
-        self._add_notes(project, tr("文件夹路径和备注随文献库备份，文件夹内容需另行备份。",
-                                    "Library backups include the path and notes. Back up the folder contents separately."))
-        self.resize(self.width(), min(470, self.screen().availableGeometry().height() - 64))
+        self.form.addRow(tr("主目录", "Main folder"), row)
+        self.extra_folders = QListWidget()
+        self.extra_folders.setAccessibleName(tr("其他目录", "Other folders"))
+        self.extra_folders.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.extra_folders.setTextElideMode(Qt.ElideMiddle)
+        self.extra_folders.setFixedHeight(max(76, self.fontMetrics().lineSpacing() * 4))
+        for path in project.extra_folders:
+            self._append_folder(path)
+        self.add_folder = _button(tr("添加…", "Add…"), self._add_folder)
+        self.unlink_folder = _button(tr("移除", "Unlink"), self._unlink_folder)
+        self.unlink_folder.setToolTip(tr("只解除项目关联，保留文件夹和内容", "Unlink only. The folder and files stay in place."))
+        self.unlink_folder.setEnabled(False)
+        self.extra_folders.itemSelectionChanged.connect(
+            lambda: self.unlink_folder.setEnabled(bool(self.extra_folders.selectedItems())))
+        buttons = QVBoxLayout()
+        buttons.addWidget(self.add_folder)
+        buttons.addWidget(self.unlink_folder)
+        buttons.addStretch()
+        extras = QHBoxLayout()
+        extras.addWidget(self.extra_folders, 1)
+        extras.addLayout(buttons)
+        self.form.addRow(tr("其他目录", "Other folders"), extras)
+        self._add_notes(project, tr(
+            "目录关联和备注随库保存，文件需另行备份。只调整当前配置，请用「管理项目 → 在本机定位」。",
+            "Folder links and notes are shared with the library. Back up files separately. "
+            "To update just this profile, use Manage project → Locate on this device."))
+        self.resize(self.width(), min(570, self.screen().availableGeometry().height() - 64))
         self.name.setFocus()
 
     def _browse(self):
@@ -190,11 +220,46 @@ class ProjectEditor(_Editor):
         if path:
             self.folder.setText(path)
 
+    def _append_folder(self, original):
+        path = self.mapper.local(original)
+        item = QListWidgetItem(path)
+        item.setToolTip(escape(path))
+        item.setData(Qt.UserRole, original)
+        self.extra_folders.addItem(item)
+
+    def _add_folder(self):
+        current = self.folder.text()
+        path = QFileDialog.getExistingDirectory(self, tr("添加项目目录", "Link another folder"),
+                                                current if local_path(current) else "", QFileDialog.DontResolveSymlinks)
+        if not path:
+            return
+        if path == current or self.extra_folders.findItems(path, Qt.MatchExactly | Qt.MatchCaseSensitive):
+            self.error.setText(tr("该目录已关联到当前项目。", "This folder is already linked to the project."))
+            self.error.show()
+            return
+        try:
+            self._append_folder(self.mapper.shared(path))
+        except ValueError as exc:
+            self.error.setText(project_error(exc))
+            self.error.show()
+            return
+        self.error.hide()
+        self.extra_folders.setCurrentRow(self.extra_folders.count() - 1)
+
+    def _unlink_folder(self):
+        for item in self.extra_folders.selectedItems():
+            self.extra_folders.takeItem(self.extra_folders.row(item))
+        self.error.hide()
+
     def _save(self):
+        # Preserve shared paths during unrelated edits, even when a mapping is not reversible.
+        folder = (self._shared_folder if self.folder.text() == self._original_path
+                  else self.mapper.shared(os.path.expanduser(self.folder.text())))
+        extras = tuple(self.extra_folders.item(i).data(Qt.UserRole) for i in range(self.extra_folders.count()))
         project = replace(self.original or Project(), name=self.name.text().strip(),
                           short_name=self.short_name.text().strip(),
                           number=self.number.text().strip(), tag=self.tag.currentText().strip(),
-                          folder=os.path.expanduser(self.folder.text()), notes=self.notes.toPlainText())
+                          folder=folder, extra_folders=extras, notes=self.notes.toPlainText())
         return self.store.save_project(project, self.original)
 
 

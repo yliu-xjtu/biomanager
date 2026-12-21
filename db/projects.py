@@ -1,4 +1,5 @@
 """可选的项目台账。项目按标签名关联成果，不增删已有成果或标签。"""
+import json
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import date
@@ -19,10 +20,15 @@ class Project:
     notes: str = ""
     archived: bool = False
     short_name: str = ""
+    extra_folders: tuple[str, ...] = ()
 
     @property
     def display_name(self) -> str:
         return self.short_name or self.name
+
+    @property
+    def folders(self) -> tuple[str, ...]:
+        return ((self.folder,) if self.folder else ()) + self.extra_folders
 
 
 @dataclass(frozen=True)
@@ -57,12 +63,16 @@ _SCHEMA = {
         completed TEXT NOT NULL
     )""",
 }
-# Keep the original two table definitions intact. Older libraries need no
-# rewrite, and opening one without ever using a short name leaves it untouched.
+# Keep the two original tables intact. Each optional table is created on first use.
 _SHORT_NAMES = """CREATE TABLE project_short_names (
     project_id TEXT PRIMARY KEY NOT NULL REFERENCES research_projects(id),
     short_name TEXT NOT NULL
 )"""
+_EXTRA_FOLDERS = """CREATE TABLE project_extra_folders (
+    project_id TEXT PRIMARY KEY NOT NULL REFERENCES research_projects(id),
+    folders TEXT NOT NULL
+)"""
+_ALL_TABLES = {**_SCHEMA, "project_short_names": _SHORT_NAMES, "project_extra_folders": _EXTRA_FOLDERS}
 _STALE = "记录已变更或删除，请刷新项目台账后重试。"
 
 
@@ -70,23 +80,28 @@ def _schema_version(conn):
     # First use of optional tables must not invalidate other open editors.
     version = conn.execute("PRAGMA schema_version").fetchone()[0]
     optional = conn.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
-        AND name IN ('advanced_data', 'project_short_names')""")
+        AND name IN ('advanced_data', 'project_short_names', 'project_extra_folders', 'folder_profiles')""")
     return version - optional.fetchone()[0]
 
 
 def _tables(conn):
     tables = dict(conn.execute("""SELECT name, sql FROM sqlite_master
-        WHERE lower(name) IN ('research_projects', 'project_tasks', 'project_short_names')"""))
-    if tables and tables not in (_SCHEMA, {**_SCHEMA, "project_short_names": _SHORT_NAMES}):
+        WHERE lower(name) IN ('research_projects', 'project_tasks', 'project_short_names', 'project_extra_folders')"""))
+    if tables and not (_SCHEMA.items() <= tables.items() <= _ALL_TABLES.items()):
         raise ValueError("项目台账结构不兼容，请检查文献库版本。")
     return tables
 
 
 def _select_projects(tables):
+    fields = "p.*"
+    source = "research_projects p"
     if "project_short_names" in tables:
-        return """SELECT p.*, COALESCE(s.short_name, '') AS short_name
-            FROM research_projects p LEFT JOIN project_short_names s ON p.id = s.project_id"""
-    return "SELECT p.* FROM research_projects p"
+        fields += ", COALESCE(s.short_name, '') AS short_name"
+        source += " LEFT JOIN project_short_names s ON p.id = s.project_id"
+    if "project_extra_folders" in tables:
+        fields += ", f.folders AS folders_json"
+        source += " LEFT JOIN project_extra_folders f ON p.id = f.project_id"
+    return f"SELECT {fields} FROM {source}"
 
 
 def _clean(text, *, multiline=False):
@@ -112,11 +127,18 @@ def _project(new):
         raise ValueError("请填写项目名称。")
     if ";" in tag or "；" in tag or not new.tag.isprintable():
         raise ValueError("标签不能包含分号或特殊字符。")
-    folder = new.folder
-    if not isinstance(folder, str) or "\0" in folder or (
-        folder and not (PurePosixPath(folder).is_absolute() or PureWindowsPath(folder).is_absolute())
-    ):
+    if not isinstance(new.folder, str) or not isinstance(new.extra_folders, tuple) or "" in new.extra_folders:
         raise ValueError("请选择项目文件夹的完整路径。")
+    seen = set()
+    for folder in new.folders:
+        if not isinstance(folder, str) or "\0" in folder:
+            raise ValueError("请选择项目文件夹的完整路径。")
+        path = PurePosixPath(folder) if folder.startswith("/") else PureWindowsPath(folder)
+        if not path.is_absolute():
+            raise ValueError("请选择项目文件夹的完整路径。")
+        if path in seen:
+            raise ValueError("该目录已关联到当前项目。")
+        seen.add(path)
     if type(new.archived) is not bool:
         raise ValueError("项目归档状态无效。")
     return replace(new, name=name, short_name=_clean(new.short_name), tag=tag,
@@ -137,7 +159,17 @@ def _task(new):
 def _record(kind, row, library):
     values = dict(row)
     if kind is Project:
-        if isinstance(values["folder"], str) and values["folder"].startswith(PREFIX):
+        raw = values.pop("folders_json", None)
+        if raw is not None:
+            try:
+                folders = json.loads(raw)
+                if not isinstance(folders, list) or not all(isinstance(f, str) for f in folders):
+                    raise ValueError
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise ValueError("项目台账记录格式有误，请检查文献库。") from exc
+            values["extra_folders"] = tuple(folders)
+        paths = (values["folder"], *values.get("extra_folders", ()))
+        if any(isinstance(path, str) and path.startswith(PREFIX) for path in paths):
             values = decode_paths({"projects": [values]}, library.path.parent)["projects"][0]
         if values["archived"] not in (0, 1):
             raise ValueError("项目归档状态无效。")
@@ -156,6 +188,28 @@ def _check_original(conn, original, library, tables):
     row = conn.execute(select + " WHERE id = ?", (original.id,)).fetchone()
     if not row or _record(type(original), row, library) != original:
         raise ValueError(_STALE)
+    return row
+
+
+def _project_values(new, original, row, root):
+    values = asdict(new)
+    try:
+        values = encode_paths({"projects": [values]}, root)["projects"][0]
+    except ValueError:
+        # A share may have no portable library root. Keep its absolute paths.
+        pass
+    if original is not None:
+        # Moving the database next to a previously external folder must not turn
+        # that link into a library-relative one when editing unrelated fields.
+        if new.folder == original.folder:
+            values["folder"] = row["folder"]
+        if original.extra_folders:
+            # The optimistic check above already validated this JSON array.
+            saved = dict(zip(original.extra_folders, json.loads(row["folders_json"]), strict=True))
+            values["extra_folders"] = tuple(
+                saved.get(path, encoded) for path, encoded in zip(new.extra_folders, values["extra_folders"], strict=True)
+            )
+    return values
 
 
 def _active_project(conn, project_id):
@@ -226,18 +280,13 @@ class ProjectStore:
             raise ValueError(_STALE)
 
         with self._write() as (conn, tables):
-            if original:
-                _check_original(conn, original, self.library, tables)
-            values = asdict(new)
+            row = _check_original(conn, original, self.library, tables) if original else None
             if isinstance(new, Project):
-                # Keep legacy absolute paths usable on shares without a portable library root.
-                try:
-                    values = encode_paths({"projects": [values]}, self.library.path.parent)["projects"][0]
-                except ValueError:
-                    pass
+                values = _project_values(new, original, row, self.library.path.parent)
                 # Return exactly the decoded snapshot used for subsequent optimistic checks.
                 new = _record(Project, values, self.library)
                 values.pop("short_name")
+                extra_folders = values.pop("extra_folders")
                 # SQLite 允许 UNIQUE 字段存在多个 NULL，即多个项目可以暂不关联标签。
                 values["tag"] = new.tag or None
                 same = conn.execute("""SELECT name FROM research_projects
@@ -245,6 +294,7 @@ class ProjectStore:
                 if same:
                     raise ValueError("项目名称已存在。" if same["name"] == new.name else "该标签已关联其他项目。")
             else:
+                values = asdict(new)
                 _active_project(conn, new.project_id)
                 if original and original.project_id != new.project_id:
                     _active_project(conn, original.project_id)
@@ -259,6 +309,12 @@ class ProjectStore:
                 conn.execute("""INSERT INTO project_short_names (project_id, short_name) VALUES (?, ?)
                     ON CONFLICT (project_id) DO UPDATE SET short_name = excluded.short_name""",
                     (new.id, new.short_name))
+            if isinstance(new, Project) and new.extra_folders != (original.extra_folders if original else ()):
+                if "project_extra_folders" not in tables:
+                    conn.execute(_EXTRA_FOLDERS)
+                conn.execute("""INSERT INTO project_extra_folders (project_id, folders) VALUES (?, ?)
+                    ON CONFLICT (project_id) DO UPDATE SET folders = excluded.folders""",
+                    (new.id, json.dumps(extra_folders, ensure_ascii=False)))
         return new
 
     def save_project(self, new: Project, original: Project | None = None) -> Project:

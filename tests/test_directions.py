@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QLockFile
 
+from core.advanced_backup import export_backup, read_backup
 from core.directions import Direction, DirectionStore, Student
+from db.advanced import AdvancedStore
 from db.backup import save_backup
 from db.database import Database
 
@@ -63,6 +65,53 @@ class DirectionStoreTests(unittest.TestCase):
         stale.edit_student(student.id, "goal", "已提交")
         self.assertEqual(DirectionStore(db).directions[0].students[0].goal, "已提交")
         self.assertFalse(self.path.exists())
+
+    def test_graduate_keeps_data_in_both_backups_and_restores_in_place(self):
+        db = Database(str(self.root / "group.db"))
+        store = DirectionStore(db)
+        group = store.add_direction("研究方向")
+        senior = store.add_student(group.id, "大四同学", "undergrad")
+        store.edit_student(senior.id, "goal", "毕业设计")
+        store.edit_student(senior.id, "progress", "已答辩")
+        store.edit_student(senior.id, "archived", True)
+        with self.assertRaises(ValueError):
+            store.remove_direction(group.id)
+        expected = Student(senior.id, senior.name, "毕业设计", "已答辩", "undergrad", True)
+        backup = self.root / "copy.db"
+        save_backup(db, backup)
+        self.assertEqual(DirectionStore(Database(str(backup))).directions[0].students, (expected,))
+        target = self.root / "groups.json"
+        export_backup(target, store=AdvancedStore(db))
+        migrated = Database(str(self.root / "migrated.db"))
+        advanced = AdvancedStore(migrated)
+        advanced.replace(read_backup(target), expected=advanced.snapshot())
+        self.assertEqual(DirectionStore(migrated).directions[0].students, (expected,))
+        store.edit_student(senior.id, "archived", False)
+        self.assertEqual(DirectionStore(db).directions[0].students,
+                         (Student(senior.id, senior.name, "毕业设计", "已答辩", "undergrad"),))
+
+    def test_only_visible_students_reorder_and_invalid_archive_flag_is_rejected(self):
+        store = self.store
+        group = store.add_direction("甲")
+        a, b, c, d = [store.add_student(group.id, "同名").id for _ in range(4)]
+        for student in (b, d):
+            store.edit_student(student, "archived", True)
+        store.reorder_student(c, -1)
+        self.assertEqual([s.id for s in store.directions[0].students], [c, b, a, d])
+        store.reorder_student(d, -1)
+        store.reorder_student(d, -1)
+        self.assertEqual([s.id for s in DirectionStore().directions[0].students], [c, d, a, b])
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        students = data["directions"][0]["students"]
+        self.assertNotIn("archived", students[0])
+        self.assertIs(students[1]["archived"], True)
+        for bad in (0, 1, None, "false"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                store.edit_student(a, "archived", bad)
+            students[1]["archived"] = bad
+            self.path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "损坏"):
+                store.reload()
 
     def test_directions_order_and_immutable_snapshots(self):
         self.assertEqual(self.store.directions, ())

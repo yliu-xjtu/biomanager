@@ -42,7 +42,7 @@ def _read(path):
         raise ValueError(tr(f"无法读取 JSON 文件。\n{path}", f"Could not read JSON file.\n{path}")) from exc
 
 
-def _validate(data):
+def _validate(data, *, origins=None):
     if (not isinstance(data, dict) or set(data) != {"format", *_FILES}
             or data["format"] != _FORMAT):
         raise ValueError(tr("请选择完整的高级功能备份。", "Choose a complete advanced features backup."))
@@ -51,7 +51,7 @@ def _validate(data):
         if not isinstance(favorites, dict) or favorites.keys() - {"folders", "files"}:
             raise ValueError
         for kind in ("folders", "files"):
-            parse_favorites(favorites, kind)
+            parse_favorites(favorites, kind, origins=origins)
         parse_directions(data["research_directions.json"])
         parse_ideas(data["research_ideas.json"])
         # JSON can contain lone surrogates which the UTF-8 stores cannot write.

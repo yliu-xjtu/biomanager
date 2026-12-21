@@ -1,12 +1,13 @@
 """Store the optional tabs together in the selected library, without copying linked files."""
 import json
 import sqlite3
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
 from core.i18n import tr
-from core.sync_paths import decode_paths, encode_paths
+from core.sync_paths import PREFIX, decode_paths, encode_paths
 from db.maintenance import (
     library_file,
     maintenance_transaction,
@@ -44,11 +45,20 @@ def _generation(conn):
     # First use of optional tables is expected and must not invalidate another open tab.
     version = conn.execute("PRAGMA schema_version").fetchone()[0]
     optional = conn.execute("""SELECT count(*) FROM sqlite_master WHERE type = 'table'
-        AND name IN ('advanced_data', 'research_projects', 'project_tasks', 'project_short_names')""").fetchone()[0]
+        AND name IN ('advanced_data', 'research_projects', 'project_tasks', 'project_short_names',
+                     'project_extra_folders', 'folder_profiles')""").fetchone()[0]
     return version - optional
 
 
-def _read(conn, folder):
+def _origins(raw, decoded):
+    """Identify existing shortcuts by ID and unchanged path when folders coincide."""
+    return {(kind, entry["id"], entry["path"]): source["path"].startswith(PREFIX)
+            for kind in ("folders", "files")
+            for source, entry in zip(raw["favorites.json"].get(kind, []),
+                                     decoded["favorites.json"].get(kind, []), strict=True)}
+
+
+def _read(conn, folder, *, restoring=False):
     from core.advanced_backup import _FILES, _FORMAT, _unique, _validate
 
     schema = conn.execute("SELECT sql FROM sqlite_master WHERE lower(name) = 'advanced_data'").fetchall()
@@ -60,13 +70,38 @@ def _read(conn, folder):
     if len(rows) != 1 or rows[0][0] != 1 or not isinstance(rows[0][1], str):
         raise ValueError
     stored = json.loads(rows[0][1], object_pairs_hook=_unique)
-    return stored, _validate(decode_paths(stored, folder))
+    decoded = decode_paths(stored, folder)
+    # Keep explicit restores strict. A synced library already in use must remain
+    # readable if moving it happens to bring a shortcut next to its external twin.
+    origins = None if restoring else _origins(stored, decoded)
+    return stored, _validate(decoded, origins=origins)
 
 
 def validate_staged(conn, folder):
     """The staging directory is temporary. Check links as they would appear after restore."""
     with _errors():
-        _read(conn, folder)
+        _read(conn, folder, restoring=True)
+
+
+def _retain_links(name, raw, before, after, encoded):
+    """Reuse the on-disk spelling of unchanged links, even after reordering rows."""
+    if name == "favorites.json":
+        for kind in ("folders", "files"):
+            saved = {(old["id"], old["path"]): stored["path"]
+                     for old, stored in zip(before.get(kind, []), raw.get(kind, []), strict=True)}
+            for new, row in zip(after.get(kind, []), encoded.get(kind, []), strict=True):
+                row["path"] = saved.get((new["id"], new["path"]), row["path"])
+    elif name == "research_ideas.json":
+        # Distinct absolute and library-relative sources may decode to the same
+        # name on this computer. Preserve each occurrence in its original order.
+        sources = defaultdict(deque)
+        for old, stored in zip(before["ideas"], raw["ideas"], strict=True):
+            for path, value in zip(old["sources"], stored["sources"], strict=True):
+                sources[old["id"], path].append(value)
+        for new, row in zip(after["ideas"], encoded["ideas"], strict=True):
+            for index, path in enumerate(new["sources"]):
+                if values := sources.get((new["id"], path)):
+                    row["sources"][index] = values.popleft()
 
 
 class AdvancedStore:
@@ -127,10 +162,12 @@ class AdvancedStore:
                 WHERE m.type = 'table' AND lower(f."table") = 'advanced_data' LIMIT 1""").fetchone():
                 raise ValueError
             updated = data if name is None else {**current, name: data}
-            stored = encode_paths(_validate(updated), self.library.path.parent)
+            origins = _origins(original, current) if original is not None and name is not None else None
+            stored = encode_paths(_validate(updated, origins=origins), self.library.path.parent)
             if original is not None and name is not None:
                 # An absolute link from another device might now happen to sit inside
-                # this library folder. Do not rebase untouched tabs during a local edit.
+                # this library folder. Only rebase new or explicitly changed links.
+                _retain_links(name, original[name], previous, data, stored[name])
                 stored = {**original, name: stored[name]}
             payload = json.dumps(stored, ensure_ascii=False, allow_nan=False)
             backup = safety_backup(self.db, "advanced") if name is None else None

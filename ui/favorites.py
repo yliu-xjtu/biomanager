@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.favorites import Favorites, local_path
+from core.folder_mapping import folder_map
 from core.i18n import tr
 
 MAC = sys.platform == "darwin"
@@ -129,7 +130,7 @@ class _Editor(QDialog):
             self.name = QLineEdit(first.name)
             form.addRow(tr("显示名称", "Display name"), self.name)
             line = QHBoxLayout()
-            self.path = QLineEdit(first.path)
+            self.path = QLineEdit(page.mapper.local(first.path))
             self.path.setCursorPosition(0)
             line.addWidget(self.path)
             choose = QPushButton(tr("重新选择…", "Browse…"))
@@ -144,8 +145,14 @@ class _Editor(QDialog):
                                         "Select or enter a group. Leave blank to ungroup."))
         self.group.setCurrentText(first.group if all(e.group == first.group for e in entries) else "")
         form.addRow(tr("分组", "Group"), self.group)
-        form.addRow(QLabel(tr("更改仅对快捷项生效，原件的名称和位置不变。",
-                              "Only the shortcut changes. The original stays in place.")))
+        hint = QLabel(tr("更改仅对快捷项生效，原件的名称和位置不变。",
+                         "Only the shortcut changes. The original stays in place."))
+        if single and page.db is not None:
+            hint.setText(tr("修改路径会同步到其他电脑。只调整当前配置，请右键选“在本机定位”。",
+                            "Changing this path affects all computers. To update just this profile, "
+                            "right-click the shortcut and choose Locate on this computer."))
+        hint.setWordWrap(True)
+        form.addRow(hint)
         actions = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         actions.button(QDialogButtonBox.Save).setText(tr("保存", "Save"))
         actions.button(QDialogButtonBox.Cancel).setText(tr("取消", "Cancel"))
@@ -279,6 +286,7 @@ class FavoritesPage(QWidget):
         return sorted({entry.group for entry in self.store.entries if entry.group}, key=_fold)
 
     def reload(self):
+        self.mapper = folder_map(self.db)
         switched = self._bound_db is not self.db
         if switched:
             self._bound_db = self.db
@@ -296,6 +304,7 @@ class FavoritesPage(QWidget):
         self.refresh(set() if switched else None)
 
     def refresh(self, ids=None, *, clear=False):
+        self.mapper = folder_map(self.db)
         group = self.group.currentData()
         with QSignalBlocker(self.group), QSignalBlocker(self.search):
             self.group.clear()
@@ -325,14 +334,18 @@ class FavoritesPage(QWidget):
         with QSignalBlocker(self.table):
             self.table.setRowCount(0)
             self.rows = [e for e in entries if (group is None or e.group == group)
-                         and all(w in _fold(f"{e.name} {e.group} {e.path}") for w in words)]
+                         and all(w in _fold(f"{e.name} {e.group} {e.path} {self.mapper.local(e.path)}") for w in words)]
             self.table.setRowCount(len(self.rows))
             icon = self.style().standardIcon(QStyle.SP_DirIcon if self.kind == "folders" else QStyle.SP_FileIcon)
             for row, entry in enumerate(self.rows):
-                for col, text in enumerate((entry.name, entry.group or "—", entry.path)):
+                path = self.mapper.local(entry.path)
+                for col, text in enumerate((entry.name, entry.group or "—", path)):
                     item = QTableWidgetItem(text)
                     if col == 0:
                         item.setIcon(icon)
+                    if col == 2 and path != entry.path:
+                        item.setToolTip(tr(f"本机　{escape(path)}<br>库中　{escape(entry.path)}",
+                                           f"Local　{escape(path)}<br>Original　{escape(entry.path)}"))
                     self.table.setItem(row, col, item)
                 if entry.id in ids:
                     index = self.table.model().index(row, 0)
@@ -369,18 +382,19 @@ class FavoritesPage(QWidget):
         if self.db is not None:
             help_text = tr("双击打开，可批量拖入。快捷项自动保存到当前文献库，原件需单独备份。",
                            "Double-click to open. Shortcuts save to this library. Back up originals separately.")
-        if len(items) == 1 and not local_path(items[0].path):
+        path = self.mapper.local(items[0].path) if len(items) == 1 else ""
+        if path and not local_path(path):
             help_text = tr("这是其他系统的路径。双击重新选择本机原件。",
                            "Path from another system. Double-click to relink the original on this computer.")
         elif len(items) == 1:
-            help_text = items[0].path
+            help_text = path
         self.hint.setText(prefix + "    " + help_text)
         backup = tr("在“设置 → 高级功能 → 保存与备份”中备份快捷项。原件需单独备份。",
                     "Back up shortcuts in Settings → Advanced Features → Saving and backup. Back up originals separately.")
         if self.db is not None:
             backup = tr("换电脑后，若路径不同，请双击重新选择本机原件。",
                         "If the path differs on another computer, double-click to relink the original.")
-        self.hint.setToolTip("<qt>" + escape(items[0].path) + "</qt>" if len(items) == 1 else backup)
+        self.hint.setToolTip("<qt>" + escape(path) + "</qt>" if len(items) == 1 else backup)
 
     def choose(self):
         paths = _choose(self, self.kind, tr(f"添加{self.noun}", f"Add {self.noun}"), multi=True)
@@ -447,25 +461,37 @@ class FavoritesPage(QWidget):
 
     def open_entry(self, entry, reveal=False):
         valid = os.path.isdir if self.kind == "folders" else os.path.isfile
-        if not local_path(entry.path) or not valid(entry.path):
+        path = self.mapper.local(entry.path)
+        if not local_path(path) or not valid(path):
+            message = tr(f"原件可能在另一台电脑或已移动。要在本机重新选择{self.noun}吗？",
+                         f"The item may have moved. Relink the {self.noun} here?")
+            if self.db is not None:
+                message = tr(f"要在这台电脑上重新定位{self.noun}吗？只更新当前目录配置。",
+                             f"Locate this {self.noun} on this computer? Only this folder profile will change.")
             answer = QMessageBox.question(self, tr("路径不可用", "Path unavailable"),
-                tr(f"原件可能在另一台电脑或已移动。要在本机重新选择{self.noun}吗？\n{entry.path}",
-                   f"The item may be on another computer or have moved. Relink the {self.noun} here?\n{entry.path}"),
+                message + "\n" + path,
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer == QMessageBox.Yes:
+                if self.db is not None:
+                    self.locate(entry)
+                    return
                 paths = _choose(self, self.kind, tr("重新绑定快捷项", "Relink shortcut"))
                 if paths:
                     self._write(self.store.edit, {entry.id}, entry.id,
                                 name=entry.name, path=paths[0], group=entry.group)
             return
-        if not _launch(entry.path, reveal):
+        if not _launch(path, reveal):
             QMessageBox.warning(self, tr("无法打开", "Could not open item"), tr("请检查系统访问权限和默认打开程序。",
                                         "Check file permissions and the default application."))
+
+    def locate(self, entry):
+        from ui.folder_mapping import configure_folders
+        configure_folders(self, self.db, entry.path, file=self.kind == "files")
 
     def copy_paths(self):
         entries = self.selected()
         if entries:
-            QApplication.clipboard().setText("\n".join(e.path for e in entries))
+            QApplication.clipboard().setText("\n".join(self.mapper.local(e.path) for e in entries))
             self.hint.setText(tr(f"已复制 {len(entries)} 条完整路径", f"Copied full paths ({len(entries)})"))
 
     def edit(self):
@@ -506,7 +532,9 @@ class FavoritesPage(QWidget):
             self.table.selectRow(row)
         menu = QMenu(self)
         entries = self.selected()
-        if self.kind == "folders" and self.allow_projects and len(entries) == 1 and local_path(entries[0].path):
+        if len(entries) == 1 and self.db is not None:
+            menu.addAction(tr("在本机定位…", "Locate on this computer…"), lambda: self.locate(entries[0]))
+        if self.kind == "folders" and self.allow_projects and len(entries) == 1 and local_path(self.mapper.local(entries[0].path)):
             menu.addAction(tr("从此目录新建项目…", "New project from folder…"), lambda: self.project_requested.emit(entries[0]))
             menu.addSeparator()
         for button in (self.open_button, self.reveal_button, self.copy_button, None, self.edit_button,

@@ -76,6 +76,11 @@ def _map(data, folder, *, encode):
             idea["sources"] = type(sources)(_convert(s, root, encode) for s in sources)
         for project in result.get("projects", []):
             project["folder"] = _convert(project["folder"], root, encode)
+            if "extra_folders" in project:
+                folders = project["extra_folders"]
+                if not isinstance(folders, (list, tuple)):
+                    raise TypeError
+                project["extra_folders"] = type(folders)(_convert(p, root, encode) for p in folders)
     except (AttributeError, KeyError, TypeError) as exc:
         raise ValueError(tr("路径记录格式有误。", "Invalid path record.")) from exc
     return result

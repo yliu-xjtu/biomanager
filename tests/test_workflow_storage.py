@@ -157,7 +157,7 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertFalse(ideas.materials.count())
         self.assertFalse(IdeaStore(ideas.db).entries)
 
-    def test_foreign_shortcut_is_never_probed_and_can_be_relinked(self):
+    def test_foreign_shortcut_is_never_probed_and_local_link_preserves_shared_path(self):
         shortcut = Entry("id", "My paper", FOREIGN, "Lab")
         self.seed("favorites.json", {"files": [asdict(shortcut)]})
         page = self.page(FavoritesPage("files", db=self.db))
@@ -173,7 +173,16 @@ class WorkflowStorageTests(unittest.TestCase):
                 patch.object(QFileDialog, "getOpenFileName", return_value=(str(self.paper), "")):
             page.open_entry(page.rows[0])
         saved, = Favorites("files", self.db).entries
-        self.assertEqual(saved, replace(shortcut, name="Alias", path=str(self.paper)))
+        self.assertEqual(saved, replace(shortcut, name="Alias"))
+        self.assertEqual(page.table.item(0, 2).text(), str(self.paper))
+        with patch("ui.favorites.QDesktopServices.openUrl", return_value=True) as launch:
+            page.open_entry(page.rows[0])
+            self.assertEqual(launch.call_args.args[0].toLocalFile(), str(self.paper))
+        # Deliberate shared edits are separate from locating a file on one computer.
+        new = self.root / "other.pdf"
+        new.touch()
+        page.store.edit(shortcut.id, name="Alias", group="Lab", path=str(new))
+        self.assertEqual(Favorites("files", self.db).entries, [replace(saved, path=str(new))])
 
     def test_foreign_source_survives_note_edits_and_relink_preserves_other_sources(self):
         link = "https://example.org"

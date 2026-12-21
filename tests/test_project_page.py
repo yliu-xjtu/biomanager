@@ -114,6 +114,50 @@ class ProjectPageTests(unittest.TestCase):
         self.assertFalse(p.report.isEnabled())
         self.assertFalse(p.folder.isVisible())
 
+    def test_folder_menus_switch_back_to_direct_actions_when_only_one_folder_is_linked(self):
+        p = self.page
+        extra = self.root / "Ref & data"
+        extra.mkdir()
+        linked = self.store.save_project(replace(self.a, extra_folders=(str(extra),)), self.a)
+        separate = self.store.save_project(Project(name="C", extra_folders=(str(extra),)))
+        p.reload()
+        self.select_project(linked)
+        self.assertEqual([a.data() for a in p.folder.menu().actions()], list(linked.folders))
+        self.assertIn("主目录", p.folder.menu().actions()[0].text())
+        self.assertIn("&&", p.folder.menu().actions()[1].text())
+        self.select_project(self.b)
+        self.assertFalse(p.folder.isVisible())
+        self.assertFalse(p.locate_folder.isEnabled())
+        self.select_project(separate)
+        self.assertTrue(p.folder.isVisible())
+        self.assertIsNone(p.folder.menu())
+        self.assertIsNone(p.copy_folder.menu())
+        with patch("ui.project_page.QDesktopServices.openUrl", return_value=True) as launch:
+            p.folder.click()
+            self.assertEqual(Path(launch.call_args.args[0].toLocalFile()), extra)
+        self.select_project(linked)
+        with patch.object(QApplication, "clipboard") as clipboard:
+            p.copy_folder.menu().actions()[1].trigger()
+            clipboard.return_value.setText.assert_called_once_with(str(extra))
+
+    def test_missing_or_moved_folder_offers_only_device_local_relocation(self):
+        p = self.page
+        extra = str(self.root / "资料")
+        linked = self.store.save_project(replace(self.a, extra_folders=(extra,)), self.a)
+        p.reload()
+        self.select_project(linked)
+        with patch("ui.folder_mapping.configure_folders") as locate:
+            self.warning.return_value = QMessageBox.No
+            p.folder.menu().actions()[1].trigger()
+            locate.assert_not_called()
+            self.warning.return_value = QMessageBox.Yes
+            p.folder.menu().actions()[1].trigger()
+            locate.assert_called_once_with(p, self.db, extra)
+            locate.reset_mock()
+            p.locate_folder.menu().actions()[0].trigger()
+            locate.assert_called_once_with(p, self.db, linked.folder)
+        self.assertEqual(self.store.snapshot()[0][0], linked)
+
     def test_short_name_search_matches_even_projects_without_tasks_or_tags(self):
         p = self.page
         project = self.store.save_project(Project(name="新方向长期计划", short_name="Grid AI", number="AB-003"))

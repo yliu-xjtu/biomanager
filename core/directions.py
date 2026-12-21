@@ -17,6 +17,7 @@ class Student:
     goal: str = ""
     progress: str = ""
     degree: str = ""
+    archived: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,13 +40,20 @@ def _name(value):
 
 
 def _degree(value):
-    if value not in ("", "master", "phd"):
-        raise ValueError(tr("请选择硕士、博士或未填。", "Choose Master’s, PhD or Unset."))
+    if value not in ("", "master", "phd", "undergrad"):
+        raise ValueError(tr("请选择本科（大四）、硕士、博士或未填。",
+                            "Choose a final-year undergraduate, Master’s, PhD or Unset."))
+    return value
+
+
+def _archived(value):
+    if type(value) is not bool:
+        raise ValueError(tr("学生归档状态无效。", "Invalid student archive status."))
     return value
 
 
 def parse_directions(data) -> tuple[Direction, ...]:
-    """与备份校验共用。旧记录没有 degree，直接按未填读取。"""
+    """与备份校验共用。旧记录默认在读，未指定培养层次时留空。"""
     if not isinstance(data, dict) or set(data) != {"directions"} or not isinstance(data["directions"], list):
         raise ValueError
     directions = []
@@ -60,7 +68,7 @@ def parse_directions(data) -> tuple[Direction, ...]:
         names.add(name)
         students = []
         for item in row["students"]:
-            if not isinstance(item, dict) or set(item) - {"degree"} != {"id", "name", "goal", "progress"}:
+            if not isinstance(item, dict) or set(item) - {"degree", "archived"} != {"id", "name", "goal", "progress"}:
                 raise ValueError
             student_id = _name(item["id"])
             if student_id in student_ids:
@@ -68,7 +76,7 @@ def parse_directions(data) -> tuple[Direction, ...]:
             student_ids.add(student_id)
             students.append(Student(
                 student_id, _name(item["name"]), _text(item["goal"]), _text(item["progress"]),
-                _degree(item.get("degree", ""))
+                _degree(item.get("degree", "")), _archived(item.get("archived", False))
             ))
         directions.append(Direction(key, name, tuple(students)))
     return tuple(directions)
@@ -78,17 +86,21 @@ def _record(direction):
     data = asdict(direction)
     # 文献库会在序列化前校验 JSON 结构，学生列表不能保留为元组。
     data["students"] = list(data["students"])
-    # 未填时保留原字段集合，让未用培养层次的用户仍能用旧版打开。
+    # 可选字段未使用时保持旧版格式。
     for student in data["students"]:
         if not student["degree"]:
             del student["degree"]
+        if not student["archived"]:
+            del student["archived"]
     return data
 
 
-def _shift(items, index, offset):
+def _shift(items, index, offset, *, visible=None):
     if type(offset) is not int or offset not in (-1, 1):
         raise ValueError(tr("每次只能上移或下移一行。", "Move one row up or down at a time."))
     target = index + offset
+    while 0 <= target < len(items) and visible and not visible(items[target]):
+        target += offset
     if not 0 <= target < len(items):
         return items
     rows = list(items)
@@ -207,21 +219,23 @@ class DirectionStore:
         return student
 
     def edit_student(self, student_id, field, value):
-        if field not in ("name", "degree", "goal", "progress"):
-            raise ValueError(tr("只能修改姓名、培养层次、当前目标和进度。",
-                                "Only name, degree, goal and progress can be edited."))
+        validators = {"name": _name, "degree": _degree, "goal": _text, "progress": _text, "archived": _archived}
+        if field not in validators:
+            raise ValueError(tr("无法修改此学生字段。", "This student field cannot be edited."))
         i, j = self._locate(student_id)
         rows = list(self._directions)
         students = list(rows[i].students)
-        validate = {"name": _name, "degree": _degree}.get(field, _text)
-        students[j] = replace(students[j], **{field: validate(value)})
+        students[j] = replace(students[j], **{field: validators[field](value)})
         rows[i] = replace(rows[i], students=tuple(students))
         self._save(rows)
 
     def reorder_student(self, student_id, offset):
         i, j = self._locate(student_id)
         rows = list(self._directions)
-        rows[i] = replace(rows[i], students=_shift(rows[i].students, j, offset))
+        students = rows[i].students
+        # 只交换当前名单里可见的两人，另一份名单的位置不动。
+        ordered = _shift(students, j, offset, visible=lambda other: other.archived == students[j].archived)
+        rows[i] = replace(rows[i], students=ordered)
         self._save(rows)
 
     def _transfer(self, student_id, target):

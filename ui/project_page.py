@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from core.achievement_export import project_counts
 from core.favorites import local_path
+from core.folder_mapping import folder_map
 from core.i18n import tr
 from db.projects import ProjectStore
 from ui.project_editors import ProjectEditor, TaskEditor, project_error
@@ -115,12 +116,21 @@ class ProjectPage(QWidget):
         body.addLayout(header)
         self.heading = _line(header)
         self.heading.setStyleSheet("font-size: 17px; font-weight: bold;")
-        self.folder = _button(header, tr("打开目录", "Open folder"), self.open_folder)
+        self.folder = _button(header, tr("打开目录", "Open folder"), lambda: self.open_folder())
         self.manage = QPushButton(tr("管理项目", "Manage project"))
         self.menu = QMenu(self.manage)
         self.manage.setMenu(self.menu)
         self.edit_project = self.menu.addAction(tr("编辑项目…", "Edit project…"), lambda: self.project_editor(self.project))
-        self.copy_folder = self.menu.addAction(tr("复制目录路径", "Copy folder path"), self._copy_folder)
+        self.copy_folder = self.menu.addAction(tr("复制目录路径", "Copy folder path"), lambda: self._copy_folder())
+        self.locate_folder = self.menu.addAction(tr("在本机定位…", "Locate on this device…"), lambda: self._locate_folder())
+        self.locate_folder.setToolTip(tr("只更新当前目录配置，其他配置不变", "Only changes the selected folder profile"))
+        self.folder_menus = {}
+        for target, callback in ((self.folder, self.open_folder), (self.copy_folder, self._copy_folder),
+                                 (self.locate_folder, self._locate_folder)):
+            menu = QMenu(self)
+            menu.setToolTipsVisible(True)
+            menu.triggered.connect(lambda action, fn=callback: fn(action.data()))
+            self.folder_menus[target] = menu
         self.menu.addSeparator()
         self.archive = self.menu.addAction(tr("归档项目", "Archive project"), self._archive)
         header.addWidget(self.manage)
@@ -229,6 +239,7 @@ class ProjectPage(QWidget):
 
     def _load(self, project_id, task_id=None):
         self.today = _day()
+        self.mapper = folder_map(self.db)
         try:
             store = ProjectStore(self.db)
             projects, tasks = store.snapshot()
@@ -323,8 +334,7 @@ class ProjectPage(QWidget):
                                         f"Task overview · Projects ({len(scope)})"))
         self.heading.setToolTip(escape(_project_hint(project) if project else self.heading.text()))
         self.manage.setVisible(bool(project))
-        self.folder.setVisible(bool(project and project.folder))
-        self.copy_folder.setEnabled(bool(project and project.folder))
+        self._folder_actions(project)
         self.archive.setText(tr("恢复项目", "Restore project") if self.archived else tr("归档项目…", "Archive project…"))
         self.edit_project.setEnabled(not self.archived)
         self.report.setVisible(bool(project))
@@ -431,7 +441,8 @@ class ProjectPage(QWidget):
         if task:
             value = f"{task.title}  ·  {task.notes}" if task.notes else task.title
         elif self.project:
-            value = "  ·  ".join(s for s in (self.project.number, self.project.notes, self.project.folder) if s)
+            paths = tuple(self.mapper.local(path) for path in self.project.folders)
+            value = "  ·  ".join(s for s in (self.project.number, self.project.notes, *paths) if s)
         else:
             value = tr("选择一项任务查看备注，双击可编辑。", "Select a task to view notes or double-click to edit.")
         self.notes.setText(" ".join(value.splitlines()))
@@ -445,10 +456,9 @@ class ProjectPage(QWidget):
     def project_editor(self, original=None, *, name="", folder=""):
         if self.store is None or (original and original.archived):
             return
-        dialog = ProjectEditor(self, self.store, sorted(self.counts), original)
+        dialog = ProjectEditor(self, self.store, sorted(self.counts), original, folder=folder)
         if not original:
             dialog.name.setText(name)
-            dialog.folder.setText(folder)
         try:
             dialog.exec()
             if dialog.saved:
@@ -483,18 +493,60 @@ class ProjectPage(QWidget):
         self._clear_filters(all_projects=True)
         self._load(saved.id)
 
-    def _copy_folder(self):
-        if self.project and self.project.folder:
-            QApplication.clipboard().setText(self.project.folder)
+    def _folder_actions(self, project):
+        paths = project.folders if project else ()
+        multiple = len(paths) > 1
+        self.folder.setVisible(bool(paths))
+        self.folder.setText(tr(f"打开目录 ({len(paths)})", f"Open folder ({len(paths)})") if multiple
+                            else tr("打开目录", "Open folder"))
+        self.copy_folder.setEnabled(bool(paths))
+        self.locate_folder.setEnabled(bool(paths))
+        for target, menu in self.folder_menus.items():
+            target.setMenu(menu if multiple else None)
+            menu.clear()
+        if not multiple:
+            return
+        for original in paths:
+            path = self.mapper.local(original)
+            label = self.fontMetrics().elidedText(path, Qt.ElideMiddle, 400)
+            if original == project.folder:
+                label = tr("主目录 · ", "Main · ") + label
+            for menu in self.folder_menus.values():
+                item = menu.addAction(label.replace("&", "&&"))
+                item.setData(original)
+                item.setToolTip(escape(path))
+
+    def _folder_path(self, original):
+        paths = self.project.folders if self.project else ()
+        if original is None and len(paths) == 1:
+            return paths[0]
+        return original if original in paths else None
+
+    def _copy_folder(self, original=None):
+        original = self._folder_path(original)
+        if original:
+            QApplication.clipboard().setText(self.mapper.local(original))
             self.notes.setText(tr("已复制项目目录路径", "Project folder path copied"))
 
-    def open_folder(self):
-        if not self.project or not self.project.folder:
+    def _locate_folder(self, original=None):
+        original = self._folder_path(original)
+        if original:
+            from ui.folder_mapping import configure_folders
+            configure_folders(self, self.db, original)
+
+    def open_folder(self, original=None):
+        original = self._folder_path(original)
+        if not original:
             return
-        path = self.project.folder
+        path = self.mapper.local(original)
         if not local_path(path) or not os.path.isdir(path):
-            QMessageBox.warning(self, tr("项目目录不可用", "Project folder unavailable"), tr("请检查磁盘是否已连接，或编辑项目重新选择目录。",
-                                        "Check the disk connection or select a new folder in Edit project."))
+            answer = QMessageBox.warning(
+                self, tr("项目目录不可用", "Project folder unavailable"),
+                tr("在这台电脑上重新定位此目录？只更新当前目录配置。",
+                   "Locate this folder on this device? Only this folder profile will change."),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer == QMessageBox.Yes:
+                self._locate_folder(original)
         elif not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
             QMessageBox.warning(self, tr("无法打开目录", "Could not open folder"), tr("请检查目录访问权限。", "Check folder permissions."))
 

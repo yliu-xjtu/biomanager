@@ -1,11 +1,12 @@
 """研究想法。素材只记录路径或网页链接。"""
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from uuid import uuid4
 
 from PySide6.QtCore import QLockFile, QUrl
 
 from core import settings
 from core.favorites import local_path, stored_path
+from core.folder_mapping import folder_map
 
 STAGES = ("待验证", "进行中", "已搁置")
 _NAME = "research_ideas.json"
@@ -46,8 +47,8 @@ class Idea:
             return path.name if path else QUrl(source).host()
         return "未命名想法"
 
-    def matches(self, query):
-        text = "\n".join((self.title, self.note, self.analysis, self.stage, *self.sources)).casefold()
+    def matches(self, query, local_sources=()):
+        text = "\n".join((self.title, self.note, self.analysis, self.stage, *self.sources, *local_sources)).casefold()
         return all(word in text for word in query.casefold().split())
 
 
@@ -91,12 +92,19 @@ class IdeaStore:
 
     def save(self, idea):
         previous = self.entries.get(idea.id)
+        added = set(idea.sources).difference(previous.sources if previous else ())
+        # Only translate new local choices. Editing a note must never rebind earlier sources.
+        if added:
+            if any(not local_path(s) and not web_link(s) for s in added):
+                raise ValueError("请添加本机文件、文件夹或 HTTP(S) 网页链接。")
+            if self._store is not None:
+                mapper = folder_map(self._store.db)
+                idea = replace(idea, sources=tuple(
+                    mapper.shared(s) if s in added and local_path(s) else s for s in idea.sources
+                ))
         if previous != idea:
-            # An existing foreign path may survive edits, but a new source must work on this platform.
-            for source in set(idea.sources).difference(previous.sources if previous else ()):
-                if not local_path(source) and not web_link(source):
-                    raise ValueError("请添加本机文件、文件夹或 HTTP(S) 网页链接。")
             self._write(idea.id, idea)
+        return idea
 
     def remove(self, key):
         if key not in self.entries:

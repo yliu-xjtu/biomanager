@@ -1,7 +1,7 @@
 """研究想法的隔离存储、资料关联、草稿保护和分析交接。"""
 import os
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -10,9 +10,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QLockFile, QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QInputDialog,
+    QMessageBox,
+)
 
+from core.folder_mapping import save_mappings
 from core.ideas import Idea, IdeaStore, web_link
+from db.database import Database
 from ui.idea_analysis import IdeaAnalysisDialog
 from ui.ideas import IdeasPage
 
@@ -29,13 +37,78 @@ class IdeaTests(unittest.TestCase):
         self.file = self.root / "素材 & 说明.pdf"
         self.file.write_bytes(b"original")
 
-    def page(self):
-        page = IdeasPage()
+    def page(self, db=None):
+        page = IdeasPage(db=db)
         self.addCleanup(page.deleteLater)
         self.addCleanup(page.hide)
         page.show()
         self.app.processEvents()
         return page
+
+    def mapped_library(self):
+        directory = self.root / "library"
+        directory.mkdir()
+        db = Database(str(directory / "example.db"))
+        folder = self.root / "Local Materials"
+        folder.mkdir()
+        original = PurePosixPath("/Users/me/work") if os.name == "nt" else PureWindowsPath(r"D:\work")
+        return db, folder, original
+
+    def test_mapped_materials_are_local_for_actions_and_shared_on_disk(self):
+        db, folder, original = self.mapped_library()
+        save_mappings(db, [(str(original), str(folder))])
+        paper = folder / "sample.txt"
+        paper.write_text("Excerpt", encoding="utf-8")
+        url = "https://example.org/work/sample.txt"
+        page = self.page(db)
+        page._add_sources([str(paper), str(folder), url])
+        self.assertTrue(page.reload())
+        page._add_sources([str(paper)])
+        self.assertEqual(page.materials.count(), 3)
+        page.search.setText("Local Materials")
+        self.assertEqual(page.list.count(), 1)
+        page.materials.setCurrentRow(0)
+        self.assertEqual(page.materials.currentItem().text(), str(paper))
+        with patch("ui.ideas._launch", return_value=True) as launch:
+            page._open()
+            launch.assert_called_once_with(str(paper), False)
+            page.reveal.click()
+            launch.assert_called_with(str(paper), True)
+        with patch("ui.idea_excerpt.choose_excerpt", return_value="Excerpt") as excerpt:
+            page.excerpt.click()
+            excerpt.assert_called_once_with(page, str(paper))
+        saved, = IdeaStore(db).entries.values()
+        self.assertEqual(saved.sources, (str(original / paper.name), str(original), url))
+        self.assertEqual(saved.note, "Excerpt")
+        save_mappings(db, [])
+        page._show_materials()
+        self.assertEqual(page.materials.currentItem().text(), saved.sources[0])
+        self.assertFalse(page.excerpt.isEnabled())
+        self.assertFalse(page.reveal.isEnabled())
+        self.assertEqual(IdeaStore(db).entries[saved.id], saved)
+
+    def test_mapping_only_translates_new_links_and_explicit_relinks(self):
+        db, folder, original = self.mapped_library()
+        first, second = folder / "original.txt", folder / "replacement.txt"
+        first.touch()
+        second.touch()
+        page = self.page(db)
+        page._add_sources([str(first), str(self.file)])
+        save_mappings(db, [(str(original), str(folder))])
+        page._show_materials()
+        page.note.setPlainText("Keep old link")
+        self.assertTrue(page.finish_edit())
+        page.materials.setCurrentRow(1)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(second), "")):
+            page.relink_file.trigger()
+        saved, = IdeaStore(db).entries.values()
+        self.assertEqual(saved.sources, (str(first), str(original / second.name)))
+        self.assertEqual(page.materials.currentItem().text(), str(second))
+        page.materials.setCurrentRow(0)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(second), "")):
+            page.relink_file.trigger()
+        self.warning.assert_called_once()
+        self.assertEqual(IdeaStore(db).entries[saved.id], saved)
 
     def test_fast_capture_autosave_and_switch_before_timer(self):
         page = self.page()
